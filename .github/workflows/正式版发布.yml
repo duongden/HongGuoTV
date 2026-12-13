@@ -180,6 +180,12 @@ jobs:
             exit 1
           fi
 
+          # 固定设备身份提示：每次正式版发布都自动附加，避免 update.md 归档清空后遗漏。
+          NOTICE='> **设备身份提示：** 当首页信标显示异常亮红灯时，请进入「设置 → 数据」，选择「重置设备身份」或「轮换设备身份」。'
+          if ! printf '%s' "$NOTES" | grep -Fq '当首页信标显示异常亮红灯时'; then
+            NOTES="$(printf '%s\\n\\n%s' "$NOTICE" "$NOTES")"
+          fi
+
           if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
             echo "::error::正式版更新说明不能只有空白内容：$NOTES_FILE"
             exit 1
