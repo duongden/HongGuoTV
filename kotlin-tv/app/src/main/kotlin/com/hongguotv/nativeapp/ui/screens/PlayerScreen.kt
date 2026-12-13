@@ -1716,7 +1716,14 @@ fun PlayerScreen(
                 // 不需要两套状态互相打架。切段时 animateScrollToItem 不请求焦点，故焦点留在区间条。
                 val currentSegment by remember(segmentSize, segmentCount) {
                     derivedStateOf {
-                        (gridState.firstVisibleItemIndex / segmentSize).coerceIn(0, segmentCount - 1)
+                        if (!gridState.canScrollForward) {
+                            // 已滚到列表末尾：首项永远到不了最后一段的段首（后面行数不够把它顶到顶），
+                            // 单靠 firstVisibleItemIndex/segmentSize 会卡在倒数第二段（1000集显示925-966）。
+                            // 到底后直接认作最后一段，区间条范围随之修正为真正的末段。
+                            segmentCount - 1
+                        } else {
+                            (gridState.firstVisibleItemIndex / segmentSize).coerceIn(0, segmentCount - 1)
+                        }
                     }
                 }
                 fun gotoSegment(target: Int) {
@@ -1972,9 +1979,12 @@ fun PlayerScreen(
                     ) {
                         itemsIndexed(displayEpisodes) { index, _ ->
                             val isPlayingHere = index == playingIndexInPanel
+                            // 最后一排（末段最后一行）：向下键不再跳焦点，避免越界横跳。
+                            val lastRowStart = ((episodeCount - 1) / episodeColumns) * episodeColumns
                             EpisodeButton(
                                 index = index,
                                 active = isPlayingHere,
+                                consumeDown = index >= lastRowStart,
                                 progress = if (isPlayingHere && session.duration > 0L) {
                                     (session.position.toFloat() / session.duration).coerceIn(0f, 1f)
                                 } else if (!isPreviewing) {
@@ -3616,6 +3626,7 @@ private fun EpisodeButton(
     onClick: () -> Unit,
     progress: Float = 0f,
     focusRequester: FocusRequester? = null,
+    consumeDown: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -3624,6 +3635,13 @@ private fun EpisodeButton(
         Modifier
             // 焦点属性放在 clickable 之前（官方推荐顺序）。
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            // 最后一排的集：向下键在此消费掉，焦点原地不动。否则网格下方无节点，
+            // Compose 默认焦点搜索会跳到别的可聚焦项，再被焦点联动拉回，表现为左右横跳。
+            .onKeyEvent { e ->
+                consumeDown &&
+                    e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown &&
+                    e.key == Key.DirectionDown
+            }
             // 铺满自适应列宽：这是「集数框适配面板宽度」的关键，之前缺这句导致按内容宽度收缩。
             .fillMaxWidth()
             .height(d(46))
