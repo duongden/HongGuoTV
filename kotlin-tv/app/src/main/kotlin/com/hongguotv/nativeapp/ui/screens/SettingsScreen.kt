@@ -1837,7 +1837,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.networkPanel(
         val level = JsConcurrency.of(snapshot.jsConcurrency)
         SettingRow(
             title = "任务并发",
-            description = "同时请求接口的路数；越低越稳，越高越快，切换后立即生效",
+            description = "路数越多越快，但内存开销越大、稳定性越低；切换后立即生效",
             value = level.label,
             onClick = {
                 onChoice(
