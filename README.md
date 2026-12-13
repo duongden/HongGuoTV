@@ -57,10 +57,10 @@
 ### 正式版
 
 <!-- OFFICIAL_RELEASE_INFO_START -->
-- **当前版本：2.2.5**（versionCode：2026121101）
+- **当前版本：2.2.6**（versionCode：2026121301）
 - 应用包名：`com.x.hongguotv`
-- [下载正式版 APK：HongguoTV-2.2.5.apk](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.2.5/HongguoTV-2.2.5.apk)
-- [查看正式版 2.2.5 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.2.5)
+- [下载正式版 APK：HongguoTV-2.2.6.apk](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.2.6/HongguoTV-2.2.6.apk)
+- [查看正式版 2.2.6 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.2.6)
 <!-- OFFICIAL_RELEASE_INFO_END -->
 
 ### 测试版
