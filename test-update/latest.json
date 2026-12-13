@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "97f11af6547afe3477771c0de84ae4253acf9685",
-  "versionCode": 155,
-  "versionName": "0.0.155",
+  "sourceCommit": "145f246512c0d4e3889432250efeddcfd3302f74",
+  "versionCode": 156,
+  "versionName": "0.0.156",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.155",
+  "tag": "hongguotv-bate-v0.0.156",
   "apk": {
-    "name": "HongguoTV-0.0.155.apk",
-    "size": 6425175,
-    "sha256": "0e6f94a2b19f4562e00a7e0126115ecb0d83642832b4afa34d0295aac1fdc3cd",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.155/HongguoTV-0.0.155.apk"
+    "name": "HongguoTV-0.0.156.apk",
+    "size": 6474324,
+    "sha256": "8c2ffec858b3e631b0b4f84f6e40d74c94b55eba24c98d4a8da4752a0acb71cb",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.156/HongguoTV-0.0.156.apk"
   },
-  "notes": "【焦点与遥控器】\n- feat: 焦点弹幕×1→×N递增、热度框统一、账号页横滑跟随列数+焦点边界"
+  "notes": "【播放与播放器】\n- 修复首页信标播放叶子需播放过才亮\n【焦点与遥控器】\n- 修复 ChoiceDialog 打开即落焦并补充弹窗焦点沙箱测试\n- 完善弹幕评论焦点、选集信息卡与剧集评论接口\n【其他功能与问题修复】\n- 统一设备身份相关文案为「轮换设备身份」\n- 更新任务并发说明，补充内存开销权衡\n- 选集面板一屏行数改为四舍五入\n- 调暗无人观看变暗亮度\n- 所有改动"
 }
