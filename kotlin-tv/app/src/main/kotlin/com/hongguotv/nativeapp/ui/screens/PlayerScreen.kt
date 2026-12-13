@@ -155,6 +155,7 @@ import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1675,7 +1676,9 @@ fun PlayerScreen(
                 val rowHeightPx = with(LocalDensity.current) { (d(46) + gridGap).toPx() }
                 val topPadPx = with(LocalDensity.current) { d(10).toPx() }
                 val gridRows = if (gridHeightPx > topPadPx && rowHeightPx > 0f) {
-                    ((gridHeightPx - topPadPx) / rowHeightPx).toInt().coerceIn(1, 12)
+                    // 一屏行数用四舍五入而非向下截断：最下一排只要露出过半就计入本段，
+                    // 区间条范围与屏幕实际可见的集数一致（原来 7.88 行被截成 7，漏掉露出 88% 的整排）。
+                    ((gridHeightPx - topPadPx) / rowHeightPx).roundToInt().coerceIn(1, 12)
                 } else {
                     // 首帧高度未知，先用屏高兜底；测量到位后会立刻重算。
                     val screenHeightDp = LocalConfiguration.current.screenHeightDp
