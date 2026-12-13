@@ -468,7 +468,7 @@ fun SettingsScreen(
                 RotationDialogCopy("正在从云端设备身份池挑一个更不容易被限制的设备身份，请稍候…", "加载中…", false, null)
             is AppViewModel.RotationProgress.Success ->
                 RotationDialogCopy(
-                    "${p.message}\n设备身份轮换成功，${rotationCountdown} 秒后自动重启，或点「完成」立即重启",
+                    "${p.message}\n轮换设备身份成功，${rotationCountdown} 秒后自动重启，或点「完成」立即重启",
                     if (rotationCountdown > 0) "完成($rotationCountdown)" else "完成",
                     rotationCountdown >= 0,
                     null,
@@ -485,7 +485,7 @@ fun SettingsScreen(
             is AppViewModel.RotationProgress.Idle -> null
         }
         AppDialog(
-            title = "设备身份轮换",
+            title = "轮换设备身份",
             message = messageText,
             confirmText = confirmLabel,
             dismissText = dismissLabel,
@@ -2038,7 +2038,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.dataPanel(
     }
     item {
         SettingRow(
-            title = "设备身份轮换",
+            title = "轮换设备身份",
             description = if (rotation.last != null)
                 "从云端设备身份池换一个更不容易被限制的设备身份（已用 ${rotation.used} 台，上次 ${rotation.last}）"
             else
