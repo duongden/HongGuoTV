@@ -236,8 +236,32 @@ data class SettingsSnapshot(
     val danmakuFont: Int = 2,
     val danmakuSpeed: Int = 2,
     val danmakuRows: Int = 2,
-    /** 合并弹幕：同一文本 10 秒内的重复合并为一条并显示 ×N。默认开启。 */
+    /** 合并弹幕：同一文本 [danmakuWindowSec] 秒内的重复合并为一条。默认开启。 */
     val danmakuMergeRepeat: Boolean = true,
+    /** 滚动弹幕是否显示 ×N；焦点弹幕永远带 N，不受此项影响。 */
+    val danmakuShowN: Boolean = true,
+    /** 是否把刷屏文案升格为焦点弹幕。 */
+    val danmakuFocus: Boolean = true,
+    /** 统计时间窗（秒）：合并去重与焦点峰值共用。 */
+    val danmakuWindowSec: Int = com.hongguotv.core.DanmakuPrefs.WINDOW_SEC_DEFAULT,
+    /** 焦点升格条数（滑动窗峰值）。 */
+    val danmakuFocusThreshold: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_THRESHOLD_DEFAULT,
+    /** 焦点定格总时长步进（单位 0.5 秒）。 */
+    val danmakuHoldSteps: Int = com.hongguotv.core.DanmakuPrefs.HOLD_STEPS_DEFAULT,
+    /** 剧集评论是否参与互动补位（默认关闭；彩蛋档永不参与）。 */
+    val danmakuCommentFocus: Boolean = com.hongguotv.core.DanmakuPrefs.COMMENT_FOCUS_DEFAULT,
+    /** 焦点字号倍数档位（联动普通弹幕字号）。 */
+    val danmakuFocusScale: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_SCALE_DEFAULT,
+    /** 焦点同屏数量档位（1/2/3/4/全屏）。 */
+    val danmakuFocusSlots: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_SLOTS_DEFAULT,
+    /** 焦点位置样式档位（四面环绕/上方横排/左右两侧/随机铺满）。 */
+    val danmakuFocusPosition: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_POSITION_DEFAULT,
+    /** 焦点字体色模式（跟随原色/纯白/鎏金/暖白）。 */
+    val danmakuFocusFontColor: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_FONT_COLOR_DEFAULT,
+    /** 焦点背景配色（0 推荐 / 1..32 指定 / 33 随机）。 */
+    val danmakuFocusBg: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_BG_DEFAULT,
+    /** 焦点背景透明度档位（下标，默认 80%）。 */
+    val danmakuFocusBgAlpha: Int = com.hongguotv.core.DanmakuPrefs.FOCUS_BG_ALPHA_DEFAULT,
     /** 播控跟随画面旋转：播控与弹幕一起跟随画面转；关闭则只有画面转。默认开启。 */
     val controlFollowRotation: Boolean = true,
     val danmakuColor: Int = 0,

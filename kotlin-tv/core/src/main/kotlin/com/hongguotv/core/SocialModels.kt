@@ -60,3 +60,27 @@ data class ReviewPage(
     val hasMore: Boolean,
     val cursor: String,
 )
+
+/**
+ * 普通评论（按集 vid 维度，区别于弹幕 / 整剧剧评）。
+ * 能力由热更新脚本提供，宿主只承载归一化后的不可变数据。
+ */
+data class OfficialComment(
+    val id: String,
+    val text: String,
+    val author: String = "",
+    val avatar: String = "",
+    val createdAt: Long = 0L,
+    val likes: Int = 0,
+    val replies: Int = 0,
+    val liked: Boolean = false,
+    val own: Boolean = false,
+)
+
+/** 普通评论分页，游标 [nextCursor] 原样回传。 */
+data class OfficialCommentPage(
+    val items: List<OfficialComment>,
+    val total: Int = 0,
+    val hasMore: Boolean = false,
+    val nextCursor: String = "",
+)

@@ -25,6 +25,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,13 +35,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -76,6 +80,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -83,6 +89,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
@@ -97,12 +104,16 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -121,6 +132,7 @@ import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
 import com.hongguotv.nativeapp.ui.components.PulseDots
+import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.R
@@ -291,6 +303,8 @@ fun PlayerScreen(
     val rootFocus = remember { FocusRequester() }
     val episodeFocus = remember { FocusRequester() }
     val episodeFirstFocus = remember { FocusRequester() }
+    // 选集抽屉的区间条焦点：左右键切段时焦点稳定停在这里，可连续滚动区间。
+    val rangeFocus = remember { FocusRequester() }
     // 面板六行各一个 requester：首尾互相绕回，方向键不会跑到面板背后的播放控件上。
     val danmakuRowFocus = remember { List(6) { FocusRequester() } }
     // 弹幕面板底部「恢复默认 / 关闭」两个按钮，与设置行连成闭环焦点链。
@@ -462,7 +476,9 @@ fun PlayerScreen(
             PlaybackExtras.REMOTE_PLAY_PAUSE -> session.togglePlay()
             PlaybackExtras.REMOTE_EPISODES -> {
                 episodesOpen = true
-                revealControls = true
+                // 与弹幕/定时面板一致：面板弹出即收起播放状态栏，焦点由面板自己接管，
+                // 避免焦点串到背后的进度条/播放键上。
+                controlsVisible = false
             }
             PlaybackExtras.REMOTE_COMMENTS -> {
                 session.toggleDanmaku()
@@ -569,11 +585,12 @@ fun PlayerScreen(
         if (sleepOpen && session.error == null) return@LaunchedEffect
         // 预约提示卡弹出时焦点交给卡内确认按钮，本联动不插手，避免把焦点拉回播放键。
         if (session.seasonReservePrompt != null) return@LaunchedEffect
-        // 选集抽屉里优先落在当前集；当前集不在首屏时退回第一集，保证一定有落点。
+        // 选集抽屉里优先落在区间条（一进来左右键即可切段、下键进网格选集）；
+        // 区间条未 attach 时退回当前集/第一集，保证一定有落点。
         val targets = when {
             session.error != null -> listOf(errorPrimaryFocus)
             danmakuOpen -> danmakuRowFocus
-            episodesOpen -> listOf(episodeFocus, episodeFirstFocus)
+            episodesOpen -> listOf(rangeFocus, episodeFocus, episodeFirstFocus)
             controlsVisible -> listOf(playFocus)
             else -> listOf(rootFocus)
         }
@@ -622,11 +639,19 @@ fun PlayerScreen(
             .fillMaxSize()
             .background(Color.Black)
             .focusRequester(rootFocus)
-            .focusable()
+            // 选集抽屉打开时把根节点移出焦点树：配合控制层收起，此刻可聚焦节点只剩面板内部，
+            // 焦点在面板里按到边缘也不会溢出到外层的播放键/进度条上（它们已随控制层隐藏）。
+            // 面板关闭后恢复 focusable，重新由根节点承接「方向键=快进快退」的兜底焦点。
+            .focusable(enabled = !episodesOpen)
             // 用 preview 阶段拦截：控制层隐藏时方向键要立刻变成快进/快退，
             // 不能被 focusable 的默认焦点移动先吃掉。
             .onPreviewKeyEvent { event ->
                 if (event.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                // 选集抽屉打开期间，方向键/确定键一律交给面板内的焦点控件处理：
+                // 1) 不能被下面 !controlsVisible 分支当成快进快退/切剧消费，导致面板里方向键失灵；
+                // 2) 不能走确定键的 poke() 把控制层叫回来，让焦点串到背后的进度条/播放键上。
+                // 返回键不在这里，由 BackHandler 层关面板。
+                if (episodesOpen) return@onPreviewKeyEvent false
                 when (event.nativeKeyEvent.keyCode) {
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                         // 错误弹窗期间确定键交给弹窗按钮（重试/返回详情），不在这里 poke 出状态栏盖住弹窗。
@@ -832,7 +857,7 @@ fun PlayerScreen(
                             // 第一层导览可见时：轻点等同确定键，收起导览层进入纯播放；不弹出控制层。
                             // 与遥控器 KEYCODE_DPAD_CENTER 在第一层的行为保持一致。
                             // 控制层/错误弹窗已让导览隐藏时走 poke()，避免误关 introLayer。
-                            if (introLayer && !controlsVisible && session.error == null) {
+                            if (introLayer && !controlsVisible && !episodesOpen && session.error == null) {
                                 introLayer = false
                                 interaction++
                             } else {
@@ -840,7 +865,7 @@ fun PlayerScreen(
                             }
                         },
                         onDoubleTap = {
-                            if (introLayer && !controlsVisible && session.error == null) return@detectTapGestures
+                            if (introLayer && !controlsVisible && !episodesOpen && session.error == null) return@detectTapGestures
                             if (session.playing) {
                                 session.pause()
                                 seekHint = "暂停"
@@ -859,12 +884,12 @@ fun PlayerScreen(
                 // controlRotation 必须进 key：pointerInput 的 block 在 key 不变时不会重建，
                 // 旋转角度变了却还用旧闭包，手势会按上一个角度换算。
                 .pointerInput(
-                    introLayer && !controlsVisible && session.error == null,
+                    introLayer && !controlsVisible && !episodesOpen && session.error == null,
                     startupCategory,
                     activeCandidates.size,
                     controlRotation,
                 ) {
-                    if (!introLayer || controlsVisible || session.error != null) return@pointerInput
+                    if (!introLayer || controlsVisible || episodesOpen || session.error != null) return@pointerInput
                     var totalX = 0f
                     var totalY = 0f
                     val threshold = firstLayerSwipeThresholdPx
@@ -1068,7 +1093,9 @@ fun PlayerScreen(
             // ── 第一层（启动选剧）：电影感导览层，覆盖在播放画面上，不抢焦点、不打断播放 ──
             // 进入即自动播放当前剧；上下键在候选间切剧，确定键进入第二层完整控制层，返回键回首页。
             AnimatedVisibility(
-                visible = introLayer && !controlsVisible && session.error == null,
+                // 选集抽屉打开时也隐藏导览层：面板弹出会收起控制层（controlsVisible=false），
+                // 若只看 controlsVisible 会把第一层导览一起放出来，和面板叠在一起抢焦点。
+                visible = introLayer && !controlsVisible && !episodesOpen && session.error == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
@@ -1374,7 +1401,10 @@ fun PlayerScreen(
                             ) {
                                 IconChip(Icons.Rounded.SkipPrevious, "上一集") { session.previous() }
                                 IconChip(Icons.Rounded.SkipNext, "下一集") { session.next() }
-                                ControlChip("选集", Icons.AutoMirrored.Rounded.PlaylistPlay) { episodesOpen = true }
+                                ControlChip("选集", Icons.AutoMirrored.Rounded.PlaylistPlay) {
+                                    episodesOpen = true
+                                    controlsVisible = false
+                                }
                                 ControlChip(if (session.qualityLabel.isBlank()) "清晰度" else session.qualityLabel, Icons.Rounded.HighQuality) {
                                     qualityDialog = true
                                 }
@@ -1424,7 +1454,10 @@ fun PlayerScreen(
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(d(10)), verticalAlignment = Alignment.CenterVertically) {
                                     IconChip(Icons.Rounded.SkipPrevious, "上一集") { session.previous() }
                                     IconChip(Icons.Rounded.SkipNext, "下一集") { session.next() }
-                                    ControlChip("选集", Icons.AutoMirrored.Rounded.PlaylistPlay) { episodesOpen = true }
+                                    ControlChip("选集", Icons.AutoMirrored.Rounded.PlaylistPlay) {
+                                        episodesOpen = true
+                                        controlsVisible = false
+                                    }
                                     ControlChip(if (session.qualityLabel.isBlank()) "清晰度" else session.qualityLabel, Icons.Rounded.HighQuality) {
                                         qualityDialog = true
                                     }
@@ -1625,43 +1658,339 @@ fun PlayerScreen(
                 exit = slideOutHorizontally { it } + fadeOut(),
                 modifier = Modifier.align(Alignment.CenterEnd),
             ) {
+                // 面板宽度固定 470dp（播放页抽屉原始口径）。
+                val drawerWidth = d(470)
+                // 集数格按面板「可用宽度」自适应列数，不再写死 8/12：
+                // 内容宽 = 面板宽 − 外层左右 padding(14×2) − 内层左右 padding(20×2)。
+                // 目标格宽 50dp，间距 6dp，向下取整保证每格不小于目标宽、且铺满整行。
+                val gridGap = d(6)
+                val cellMinWidth = d(50)
+                val gridContentWidth = drawerWidth - d(14) * 2 - d(20) * 2
+                val episodeColumns = ((gridContentWidth + gridGap) / (cellMinWidth + gridGap)).toInt().coerceIn(3, 12)
+                // 一段 = 一屏：直接测量网格真实高度反推一屏能放几行。
+                // 之前用 screenHeightDp − 固定常量估算，常量一旦和实际顶部区高度对不上，
+                // 区间条范围就会和屏幕真正在显示的集数不一致（一屏 42 集却标成 1–35）。
+                // 行高 = 格高 46dp + 垂直间距 6dp；顶部 contentPadding 10dp 不承载格子。
+                var gridHeightPx by remember { mutableIntStateOf(0) }
+                val rowHeightPx = with(LocalDensity.current) { (d(46) + gridGap).toPx() }
+                val topPadPx = with(LocalDensity.current) { d(10).toPx() }
+                val gridRows = if (gridHeightPx > topPadPx && rowHeightPx > 0f) {
+                    ((gridHeightPx - topPadPx) / rowHeightPx).toInt().coerceIn(1, 12)
+                } else {
+                    // 首帧高度未知，先用屏高兜底；测量到位后会立刻重算。
+                    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+                    ((screenHeightDp - 410f) / 52f).toInt().coerceIn(4, 12)
+                }
+                val segmentSize = episodeColumns * gridRows
+
+                // 面板数据源：切季签只换这里的剧集列表，不动播放。
+                // 预览季有数据（详情已加载）就显示预览季；否则跟随正在播放的季。
+                val previewEntry = session.panelEntry
+                val isPreviewing = previewEntry != null
+                val displayEpisodes = if (previewEntry != null && session.panelEpisodes.isNotEmpty()) {
+                    session.panelEpisodes
+                } else {
+                    session.episodes
+                }
+                val displaySeries = if (previewEntry != null) previewEntry.series else session.series
+                // 正在预览别的季时，面板里没有「当前播放集」这个概念（播放仍是原来的季）。
+                val playingIndexInPanel = if (isPreviewing) -1 else session.index
+                val episodeCount = displayEpisodes.size
+                val segmentCount = if (episodeCount == 0) 1 else (episodeCount + segmentSize - 1) / segmentSize
+                val gridState = rememberLazyGridState()
+                val rangeScope = rememberCoroutineScope()
+
+                // 进入抽屉按需拉同系列季列表（换剧/换季时 series.id 变会重新拉）。
+                LaunchedEffect(episodesOpen, session.series.id) {
+                    if (episodesOpen) session.loadSeasons()
+                }
+                // 关闭面板后清掉预览态，下次打开回到「跟随播放季」。
+                LaunchedEffect(episodesOpen) {
+                    if (!episodesOpen) session.clearPanelPreview()
+                }
+
+                // 当前段单一数据源：由网格首个可见项派生。切段滚动、手动滚网格都会自动同步，
+                // 不需要两套状态互相打架。切段时 animateScrollToItem 不请求焦点，故焦点留在区间条。
+                val currentSegment by remember(segmentSize, segmentCount) {
+                    derivedStateOf {
+                        (gridState.firstVisibleItemIndex / segmentSize).coerceIn(0, segmentCount - 1)
+                    }
+                }
+                fun gotoSegment(target: Int) {
+                    val t = target.coerceIn(0, segmentCount - 1)
+                    rangeScope.launch { gridState.animateScrollToItem(t * segmentSize) }
+                }
+
+                // 打开抽屉 / 切换预览季：网格回到段首。
+                // 跟随播放季时滚到「当前集所在段」；预览季没有当前集，直接回到第 1 段。
+                LaunchedEffect(episodesOpen, session.displaySeriesId, segmentSize) {
+                    if (episodesOpen && episodeCount > 0) {
+                        val anchor = if (!isPreviewing && session.index >= 0) session.index else 0
+                        gridState.scrollToItem((anchor / segmentSize) * segmentSize)
+                    }
+                }
+
                 Column(
                     Modifier
-                        .width(d(470))
+                        .width(drawerWidth)
                         .fillMaxHeight()
-                        .background(Color(0xF20B0E14))
-                        .border(d(1f), Color(0x14FFFFFF), RoundedCornerShape(topStart = d(24), bottomStart = d(24)))
-                        .padding(d(24)),
+                        .padding(vertical = d(18), horizontal = d(14))
+                        .background(Color(0xF210141C), RoundedCornerShape(d(26)))
+                        .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(26)))
+                        .padding(horizontal = d(20), vertical = d(18)),
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("选集", style = MaterialTheme.typography.headlineSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.width(d(10)))
-                        Text("${session.episodes.size} 集", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
-                        Spacer(Modifier.weight(1f))
-                        CircleAction(Icons.Rounded.Close, "关闭", d(38)) { episodesOpen = false }
+                    // ① 剧集信息：海报 3:4 竖版（96×128），右侧三栏与海报等高：
+                    //    栏1 剧名 / 栏2 标签（第N季·爆剧或新剧·排行·热度·题材）/ 栏3 正在播放 第n集 + 进度条。
+                    // 关闭按钮浮在信息卡右上角（面板右上角），不占文字列宽度。
+                    val info = displaySeries
+                    val seasonText = previewEntry?.label?.takeIf { it.isNotBlank() }
+                        ?: com.hongguotv.core.seasonNumber(info.title)
+                            .takeIf { it > 0 && it != Int.MAX_VALUE }
+                            ?.let { com.hongguotv.core.seasonLabel(it) }
+                    // 剧名用原文完整显示（逗号按原样连写、不拆不换行），字号由 AutoFitTitle 自动缩放，永不省略。
+                    // 剧名无逗号（只有一行）时，把热度从标签行抽出单独成行补空。
+                    val titleText = info.title
+                    val hasComma = info.title.any { it == '，' || it == ',' }
+                    val heatText = info.heat.takeIf { it.isNotBlank() }?.replace("红果热度值", "热度").orEmpty()
+                    val heatAsOwnLine = !hasComma && heatText.isNotBlank()
+                    // 标签按「第N季 / 运营角标 / 排行 / 热度 / 题材」拼，缺项跳过，题材始终收尾。
+                    // 热度若已单独成行，标签行不再重复。
+                    val metaTags = buildList {
+                        seasonText?.let { add(it) }
+                        if (info.badgeInfo.text.isNotBlank()) add(info.badgeInfo.text)
+                        if (info.rank > 0) add("榜 No.${info.rank}")
+                        if (!heatAsOwnLine && heatText.isNotBlank()) add(heatText)
+                        if (info.tags.isNotBlank()) add(info.tags)
                     }
-                    Spacer(Modifier.height(d(16)))
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(6),
-                        horizontalArrangement = Arrangement.spacedBy(d(8)),
-                        verticalArrangement = Arrangement.spacedBy(d(8)),
+                    val playPulse by rememberInfiniteTransition().animateFloat(
+                        initialValue = 0.55f, targetValue = 1f,
+                        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
+                    )
+                    Box(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SmartImage(
+                                info.cover,
+                                Modifier
+                                    .size(width = d(96), height = d(128))
+                                    .clip(RoundedCornerShape(d(12))),
+                                fallbackTitle = info.title,
+                            )
+                            Spacer(Modifier.width(d(14)))
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(d(7)),
+                            ) {
+                                // 栏1：剧名原文完整显示、字号自动缩放、永不省略。无逗号时热度提到独立一行补空。
+                                // 右侧留出关闭按钮的位。
+                                Column(modifier = Modifier.padding(end = d(40))) {
+                                    AutoFitTitle(
+                                        text = titleText,
+                                        color = Gold.Bright,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 2,
+                                        maxSp = 20f,
+                                        minSp = 11f,
+                                    )
+                                    if (heatAsOwnLine) {
+                                        AutoFitTitle(
+                                            text = heatText,
+                                            color = Paper.Secondary,
+                                            fontWeight = FontWeight.Normal,
+                                            maxLines = 1,
+                                            maxSp = 13f,
+                                            minSp = 9f,
+                                        )
+                                    }
+                                }
+                                // 栏2：标签行，缺项自动跳过，题材始终显示。
+                                Row(horizontalArrangement = Arrangement.spacedBy(d(6))) {
+                                    metaTags.forEach { tag ->
+                                        EpisodeTag(tag, gold = tag == seasonText || tag == info.badgeInfo.text)
+                                    }
+                                }
+                                // 栏3：正在播放 第n集（原下方独立栏移入，去掉红框与背景），带呼吸红点和进度条。
+                                Column {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            Modifier
+                                                .size(d(8))
+                                                .clip(CircleShape)
+                                                .graphicsLayer { alpha = playPulse }
+                                                .background(Rouge.Bright),
+                                        )
+                                        Spacer(Modifier.width(d(8)))
+                                        Text("正在播放", style = MaterialTheme.typography.labelMedium, color = Rouge.Bright, fontWeight = FontWeight.Bold)
+                                        Spacer(Modifier.width(d(8)))
+                                        Text(
+                                            if (isPreviewing) "《${session.series.title}》第 ${session.index + 1} 集"
+                                            else "第 ${session.index + 1} 集",
+                                            style = MaterialTheme.typography.bodyMedium, color = Paper.Pure, fontWeight = FontWeight.Bold,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            if (session.duration > 0L) "${formatTimeShort(session.position)} / ${formatTimeShort(session.duration)}" else "",
+                                            style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(d(8)))
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(d(4))
+                                            .clip(RoundedCornerShape(d(99)))
+                                            .background(Color(0x22FFFFFF)),
+                                    ) {
+                                        val ratio = if (session.duration > 0L) (session.position.toFloat() / session.duration).coerceIn(0f, 1f) else 0f
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth(ratio)
+                                                .height(d(4))
+                                                .clip(RoundedCornerShape(d(99)))
+                                                .background(Brush.horizontalGradient(0f to Rouge.Core, 1f to Rouge.Bright)),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        // 关闭按钮：浮在信息卡右上角，即面板右上角。
+                        CircleAction(
+                            Icons.Rounded.Close, "关闭", d(34),
+                            modifier = Modifier.align(Alignment.TopEnd),
+                        ) { episodesOpen = false }
+                    }
+
+                    // ③ 选季：仅多季时显示。当前季红色高亮；可预约季可点（走预约，与详情页同链路）；
+                    // 纯待上线季暖色虚线不可点。订阅态实时读云端，预约成功后由 VM 刷新触发重组。
+                    if (session.seasons.size > 1) {
+                        Spacer(Modifier.height(d(14)))
+                        Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
+                            for (entry in session.seasons) {
+                                key(entry.series.id) {
+                                    SeasonChip(
+                                        entry = entry,
+                                        // 高亮跟随「面板当前看的季」：预览中高亮预览季，否则高亮正在播放的季。
+                                        isCurrent = entry.series.id == session.displaySeriesId,
+                                        reserved = isSeriesReserved(entry.series.id),
+                                        // 只切面板界面，不切播放；真正跳播发生在点某一集时。
+                                        onSelect = { session.previewSeason(entry) },
+                                        onReserve = { onToggleNextSeasonReserve(entry.series, entry.reservationId, entry.label) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // ④ 标题行：选集　共 N 集 · 第 X/Y 段。
+                    Spacer(Modifier.height(d(14)))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("选集", style = MaterialTheme.typography.titleMedium, color = Paper.Pure, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.width(d(10)))
+                        Text(
+                            if (session.panelLoading) "加载中…"
+                            else "共 $episodeCount 集 · 第 ${currentSegment + 1}/$segmentCount 段",
+                            style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary,
+                        )
+                    }
+
+                    // ⑤ 区间条：◀ [当前段范围] ▶，整行可聚焦，左右键切段且焦点不离开。
+                    Spacer(Modifier.height(d(8)))
+                    val rangeInteraction = remember { MutableInteractionSource() }
+                    val rangeFocused by rangeInteraction.collectIsFocusedAsState()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(d(12)))
+                            .background(Brush.verticalGradient(listOf(Color(0xFF151B26), Color(0xFF10141D))))
+                            .border(d(1f), if (rangeFocused) Rouge.Bright else Color(0x16FFFFFF), RoundedCornerShape(d(12)))
+                            .focusRequester(rangeFocus)
+                            .focusable(interactionSource = rangeInteraction)
+                            .onKeyEvent { e ->
+                                when (e.key) {
+                                    Key.DirectionRight -> { gotoSegment(currentSegment + 1); true }
+                                    Key.DirectionLeft -> { gotoSegment(currentSegment - 1); true }
+                                    else -> false
+                                }
+                            }
+                            .padding(horizontal = d(10), vertical = d(8)),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        itemsIndexed(session.episodes) { index, _ ->
+                        Box(
+                            Modifier
+                                .size(d(28))
+                                .clip(RoundedCornerShape(d(8)))
+                                .background(Color(0x0AFFFFFF))
+                                .clickable { gotoSegment(currentSegment - 1) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("◀", color = Rouge.Bright, fontSize = 14.sp) }
+                        Spacer(Modifier.weight(1f))
+                        val segStart = currentSegment * segmentSize + 1
+                        val segEnd = minOf((currentSegment + 1) * segmentSize, episodeCount)
+                        Text(
+                            "$segStart – $segEnd",
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                            color = Paper.Pure,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Box(
+                            Modifier
+                                .size(d(28))
+                                .clip(RoundedCornerShape(d(8)))
+                                .background(Color(0x0AFFFFFF))
+                                .clickable { gotoSegment(currentSegment + 1) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("▶", color = Rouge.Bright, fontSize = 14.sp) }
+                    }
+
+                    // ⑥ 图例：正在播放 / 已看 / 未看。
+                    Spacer(Modifier.height(d(10)))
+                    Row(horizontalArrangement = Arrangement.spacedBy(d(14))) {
+                        EpisodeLegend(Gold.Bright, "正在播放")
+                        EpisodeLegend(Rouge.Bright, "已看")
+                        EpisodeLegend(Paper.Tertiary, "未看")
+                    }
+
+                    Spacer(Modifier.height(d(8)))
+
+                    // ⑦ 集网格：单个无限滚动容器，8/12 列；切段精确顶对齐，滚网格反向联动段号。
+                    // 顶部留白：焦点态格子会上移 2dp 且带 1.2dp 红框，第一行若贴死容器顶会被裁掉上半框。
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(episodeColumns),
+                        state = gridState,
+                        contentPadding = PaddingValues(top = d(10)),
+                        horizontalArrangement = Arrangement.spacedBy(d(6)),
+                        verticalArrangement = Arrangement.spacedBy(d(6)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onSizeChanged { gridHeightPx = it.height }
+                            .clip(RoundedCornerShape(d(12)))
+                            .background(Color(0x0A000000)),
+                    ) {
+                        itemsIndexed(displayEpisodes) { index, _ ->
+                            val isPlayingHere = index == playingIndexInPanel
                             EpisodeButton(
                                 index = index,
-                                active = index == session.index,
-                                progress = if (index == session.index && session.duration > 0L) {
+                                active = isPlayingHere,
+                                progress = if (isPlayingHere && session.duration > 0L) {
                                     (session.position.toFloat() / session.duration).coerceIn(0f, 1f)
-                                } else {
+                                } else if (!isPreviewing) {
+                                    // 只有跟随播放季时进度才是本季的；预览季的 index 不能套用播放季进度。
                                     session.episodeProgress[index] ?: 0f
-                                },
+                                } else 0f,
                                 focusRequester = when (index) {
-                                    session.index -> episodeFocus
+                                    playingIndexInPanel -> episodeFocus
                                     0 -> episodeFirstFocus
                                     else -> null
                                 },
                                 onClick = {
-                                    session.selectEpisode(index)
+                                    // 预览其它季时点集：真正切季并跳到这一集；否则当季内切集。
+                                    val preview = session.panelEntry
+                                    if (preview != null) {
+                                        session.selectSeason(preview, index)
+                                    } else {
+                                        session.selectEpisode(index)
+                                    }
                                     episodesOpen = false
                                     poke()
                                 },
@@ -1754,8 +2083,8 @@ fun PlayerScreen(
                             onDown = { danmakuRowFocus[5].tryRequestFocus() },
                         )
                         DanmakuStepperRow(
-                            title = "合并弹幕",
-                            description = "十秒内相同的弹幕合并为一条，显示 ×N 条数",
+                            title = "启用弹幕合并",
+                            description = "按照设置中的弹幕规则合并相同的弹幕",
                             value = if (session.danmakuMergeRepeat) "开启" else "关闭",
                             focusRequester = danmakuRowFocus[5],
                             onLeft = { session.changeDanmakuMergeRepeat(!session.danmakuMergeRepeat) },
@@ -2048,6 +2377,53 @@ private fun DebugOverlayPanel(
     }
 }
 
+/**
+ * 剧名自适应字号：在可用宽度内，从 [maxSp] 到 [minSp] 由大到小试字号，取第一个能在
+ * [maxLines] 行内完整放下、不省略的最大值。文本按原文连写（逗号不拆不换行），任何长度都不出现省略号。
+ */
+@Composable
+private fun AutoFitTitle(
+    text: String,
+    color: Color,
+    fontWeight: FontWeight,
+    maxLines: Int,
+    maxSp: Float,
+    minSp: Float,
+    modifier: Modifier = Modifier,
+) {
+    if (text.isBlank()) return
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier = modifier) {
+        val maxWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.toInt().coerceAtLeast(1)
+        val baseStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = fontWeight)
+        // 由大到小试字号，第一个满足行数要求的即为最大可用字号；缓存避免每帧重复测量。
+        val chosenSp = remember(text, maxWidthPx, maxLines, maxSp, minSp, baseStyle) {
+            var found = minSp
+            var sp = maxSp
+            while (sp >= minSp) {
+                val layout = measurer.measure(
+                    text = text,
+                    style = baseStyle.copy(fontSize = sp.sp),
+                    constraints = Constraints(maxWidth = maxWidthPx),
+                )
+                if (layout.lineCount <= maxLines) {
+                    found = sp
+                    break
+                }
+                sp -= 0.5f
+            }
+            found
+        }
+        Text(
+            text = text,
+            style = baseStyle.copy(fontSize = chosenSp.sp),
+            color = color,
+            maxLines = maxLines,
+            overflow = TextOverflow.Clip, // 字号已缩到能完整放下，永不省略
+        )
+    }
+}
+
 @Composable
 private fun DebugInfoSection(section: DebugSection, isLast: Boolean) {
     Spacer(Modifier.height(d(9)))
@@ -2252,11 +2628,17 @@ private fun PlayPauseButton(
 }
 
 @Composable
-private fun CircleAction(icon: ImageVector, description: String, size: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
+private fun CircleAction(
+    icon: ImageVector,
+    description: String,
+    size: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Box(
-        Modifier
+        modifier
             .size(size)
             .clip(CircleShape)
             .background(if (focused) Color(0x33FFFFFF) else Color(0x1A000000))
@@ -2646,7 +3028,7 @@ private fun SleepTimerPanel(
                 Spacer(Modifier.width(d(10)))
                 Text("定时关闭", style = MaterialTheme.typography.headlineSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
-                CircleAction(Icons.Rounded.Close, "关闭", d(38), onDismiss)
+                CircleAction(Icons.Rounded.Close, "关闭", d(38), onClick = onDismiss)
             }
             Spacer(Modifier.height(d(6)))
             Text("左右键切模式 / 调数值 · 长按加速 · 立即生效", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
@@ -3143,6 +3525,87 @@ private fun StartupProgressRail(count: Int, current: Int) {
     }
 }
 
+/**
+ * 选季签（与详情页 SeasonChip 同一套三态语义）：
+ *  - 当前季：红色实底白字；
+ *  - 可预约季（reservable）：暖橙底，显示「立即预约 / 取消预约」，点击走预约链路（含未登录分流）；
+ *  - 纯待上线季（不可预约）：暖色虚线，不可点；
+ *  - 其它可播季：暗底，点击切季。
+ * 聚焦统一红色描边 + 微抬，与集格子焦点语言一致。
+ */
+@Composable
+private fun SeasonChip(
+    entry: com.hongguotv.core.SeasonEntry,
+    isCurrent: Boolean,
+    reserved: Boolean,
+    onSelect: () -> Unit,
+    onReserve: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(d(999))
+    val reservable = entry.reservable
+    val warm = reservable || entry.upcoming
+    val warmBg = Color(0xFFFFB300)
+    // 文案三态：可预约季按订阅态切「立即预约/取消预约」，纯待上线标「待上线」，可播季只显示季名。
+    val label = when {
+        reservable -> entry.label + if (reserved) " · 取消预约" else " · 立即预约"
+        entry.upcoming -> entry.label + " · 待上线"
+        else -> entry.label
+    }
+    // 点击：可预约→切换预约；可播且非当前→切季；当前季/纯待上线不响应。
+    val canClick = reservable || (!entry.upcoming && !isCurrent)
+    Box(
+        Modifier
+            .offset(y = if (focused) -d(2) else d(0))
+            .clip(shape)
+            .background(
+                when {
+                    focused -> Rouge.Core
+                    isCurrent -> Rouge.Core
+                    reservable -> warmBg.copy(if (reserved) 0.28f else 0.16f)
+                    entry.upcoming -> Color(0x12222A)
+                    else -> Color(0x14FFFFFF)
+                },
+                shape,
+            )
+            .border(
+                d(1.2f),
+                when {
+                    focused -> Rouge.Bright
+                    isCurrent -> Rouge.Bright
+                    reservable -> warmBg.copy(0.7f)
+                    entry.upcoming -> warmBg.copy(0.35f)
+                    else -> Color(0x20FFFFFF)
+                },
+                shape,
+            )
+            .clickable(interactionSource = interaction, indication = null) {
+                if (!canClick) return@clickable
+                if (reservable) onReserve() else onSelect()
+            }
+            .padding(horizontal = d(13), vertical = d(6)),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = when {
+                focused || isCurrent -> Color.White
+                warm -> warmBg
+                else -> Paper.Secondary
+            },
+            fontWeight = if (focused || isCurrent || reservable) FontWeight.ExtraBold else FontWeight.Medium,
+        )
+    }
+}
+
+/**
+ * 选集抽屉的剧集格子，三态语义：
+ *  - 当前播放：鎏金渐变底 + 金色描边，最醒目；
+ *  - 已看：普通底 + 底部红色进度下划线（不整格染色）；
+ *  - 未看：普通底。
+ * 焦点另算一层：加粗红色描边 + 微抬，覆盖三态，保证红色焦点框在任何状态下都清晰可见。
+ */
 @Composable
 private fun EpisodeButton(
     index: Int,
@@ -3153,41 +3616,106 @@ private fun EpisodeButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val corner = d(10)
     Box(
         Modifier
             // 焦点属性放在 clickable 之前（官方推荐顺序）。
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .height(d(42))
-            .clip(RoundedCornerShape(d(9)))
-            .background(
-                when {
-                    active -> Rouge.Core.copy(0.85f)
-                    focused -> Color(0x33FFFFFF)
-                    else -> Color(0x0FFFFFFF)
+            // 铺满自适应列宽：这是「集数框适配面板宽度」的关键，之前缺这句导致按内容宽度收缩。
+            .fillMaxWidth()
+            .height(d(46))
+            .offset(y = if (focused) -d(2) else d(0))
+            .clip(RoundedCornerShape(corner))
+            // Brush 与 Color 是两个不同的重载，必须在各自分支里调用，不能塞进同一个 when。
+            // 焦点态统一用红底（含 active 集），保证红色焦点框不被金色播放态吃掉。
+            .then(
+                if (focused) {
+                    Modifier.background(Rouge.Core.copy(0.42f), RoundedCornerShape(corner))
+                } else if (active) {
+                    Modifier.background(Brush.linearGradient(listOf(Gold.Core, Gold.Bright)), RoundedCornerShape(corner))
+                } else {
+                    Modifier.background(Color(0x12FFFFFF), RoundedCornerShape(corner))
                 },
             )
-            .border(d(1.2f), if (focused) Rouge.Bright else Color(0x14FFFFFF), RoundedCornerShape(d(9)))
+            .border(
+                d(1.2f),
+                when {
+                    focused -> Rouge.Bright
+                    active -> Gold.Bright
+                    else -> Color(0x14FFFFFF)
+                },
+                RoundedCornerShape(corner),
+            )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
         Text(
             (index + 1).toString(),
             style = MaterialTheme.typography.labelLarge,
-            color = if (active || focused) Color.White else Paper.Secondary,
+            color = when {
+                focused -> Color.White
+                active -> Color(0xFF0B0E14)
+                else -> Paper.Secondary
+            },
+            fontWeight = if (active || focused) FontWeight.Bold else FontWeight.Medium,
             modifier = Modifier.align(Alignment.Center),
         )
-        // 观看进度：底部一条细线标出已看比例。只看过一点（<3%）不画，避免一格小点干扰数字。
+        // 已看 / 当前播放：底部一条进度下划线。只看过一点（<3%）不画，避免一格小点干扰数字。
         if (progress >= 0.03f) {
             Box(
                 Modifier
                     .align(Alignment.BottomStart)
-                    .padding(horizontal = d(6), vertical = d(3))
+                    .padding(start = d(5), bottom = d(3))
                     .fillMaxWidth(progress.coerceIn(0f, 1f))
                     .height(d(2))
                     .clip(RoundedCornerShape(d(99)))
-                    .background(if (active || focused) Gold.Bright else Rouge.Bright.copy(0.8f)),
+                    .background(if (active) Color(0xFF0B0E14) else Rouge.Bright),
             )
         }
     }
+}
+
+/** 选集信息卡里的迷你角标（热播 / 榜 No.N / 热度）。 */
+@Composable
+private fun EpisodeTag(text: String, gold: Boolean) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(d(999)))
+            .background(if (gold) Gold.Core else Rouge.Core.copy(0.16f))
+            .border(d(1f), if (gold) Color.Transparent else Rouge.Core.copy(0.3f), RoundedCornerShape(d(999)))
+            .padding(horizontal = d(7), vertical = d(2)),
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = if (gold) Color(0xFF0B0E14) else Rouge.Bright,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 选集图例的单枚色点 + 文字。 */
+@Composable
+private fun EpisodeLegend(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(d(7))
+                .clip(RoundedCornerShape(d(2)))
+                .background(color),
+        )
+        Spacer(Modifier.width(d(5)))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+    }
+}
+
+/** 正在播放栏的短时间码 mm:ss（超过一小时用 h:mm:ss）。 */
+private fun formatTimeShort(ms: Long): String {
+    val total = (ms / 1000L).coerceAtLeast(0L)
+    val h = total / 3600L
+    val m = (total % 3600L) / 60L
+    val s = total % 60L
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
 
 @Composable

@@ -861,6 +861,8 @@ private fun PlayerRoute(
             extras = vm.extras,
             // 退出播放节点上报进度到云端（心跳不触发），换设备续播更及时。
             onProgressReport = vm::reportPlaybackProgress,
+            // 焦点弹幕的评论来源：当前集普通评论按点赞降序，VM 走 JS 门面拉取。
+            loadCommentFocus = { seriesId, vid -> vm.loadCommentFocusItems(seriesId, vid) },
             initialSeries = route.series,
             initialEpisodes = route.episodes,
             initialIndex = route.episodeIndex,

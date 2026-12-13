@@ -104,6 +104,23 @@ interface JsAccountGateway {
     /** 剧评列表（commentList）；[cursor] 首屏传空，之后原样回传上一页的 cursor。 */
     fun commentList(seriesId: String, cursor: String, count: Int): ReviewPage
 
+    // ---- 普通评论（按集 vid 维度，能力由热更新脚本提供） ----
+
+    /** 某集的普通评论列表（sort=1 首条最热）；[vid] 为该集 id，[cursor] 首屏传 "0"。 */
+    fun officialComments(seriesId: String, vid: String, cursor: String = "0"): OfficialCommentPage
+
+    /** 某条评论的回复列表；[cursor] 首屏传 "0"。 */
+    fun officialReplies(seriesId: String, vid: String, commentId: String, cursor: String = "0"): OfficialCommentPage
+
+    /** 发表评论，返回新评论 id；需要登录态。 */
+    fun officialCommentPublish(seriesId: String, vid: String, text: String): String
+
+    /** 回复某条评论，返回新回复 id；需要登录态。 */
+    fun officialCommentReply(seriesId: String, vid: String, commentId: String, text: String): String
+
+    /** 点赞 / 取消点赞某条评论；需要登录态。 */
+    fun officialCommentSetLiked(seriesId: String, commentId: String, liked: Boolean)
+
     /** 关注 / 取关作者（creatorFollow），需要登录态。 */
     fun creatorFollow(userId: String, relativeType: Int, follow: Boolean, credentials: AccountCredentials)
 

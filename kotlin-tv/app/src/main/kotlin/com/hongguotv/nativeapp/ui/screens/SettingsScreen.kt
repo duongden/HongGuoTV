@@ -24,6 +24,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,9 +32,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -41,6 +44,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dashboard
@@ -176,6 +182,8 @@ fun SettingsScreen(
         }
     }
     var choice by remember { mutableStateOf<ChoiceRequest?>(null) }
+    var showMergeRules by remember { mutableStateOf(false) }
+    var showFocusDetail by remember { mutableStateOf(false) }
     var showRotationDialog by remember { mutableStateOf(false) }
     // 设备身份轮换专用弹窗：拉取耗时，点确定后不关闭，内部走「确定→加载中→完成/失败」。
     var showDeviceRotation by remember { mutableStateOf(false) }
@@ -339,7 +347,7 @@ fun SettingsScreen(
             LazyColumn(verticalArrangement = Arrangement.spacedBy(d(8))) {
                 when (section) {
                     SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm) { choice = it }
-                    SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it })
+                    SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
                     SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }, { slider = it }) { showRotationDialog = true }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
@@ -389,6 +397,24 @@ fun SettingsScreen(
             onDismiss = { showRotationDialog = false },
         )
     }
+    if (showMergeRules) {
+        MergeRulesDialog(
+            snapshot = snapshot,
+            vm = vm,
+            onChoice = { choice = it },
+            onOpenFocusDetail = { showFocusDetail = true },
+            onDismiss = { showMergeRules = false },
+        )
+    }
+    if (showFocusDetail) {
+        FocusDetailDialog(
+            snapshot = snapshot,
+            vm = vm,
+            onChoice = { choice = it },
+            onSlider = { slider = it },
+            onDismiss = { showFocusDetail = false },
+        )
+    }
     choice?.let { request ->
         ChoiceDialog(
             title = request.title,
@@ -410,6 +436,7 @@ fun SettingsScreen(
             step = request.step,
             format = request.format,
             onPreview = request.onPreview,
+            stepLabel = request.stepLabel,
             onDismiss = {
                 request.onDismiss()
                 slider = null
@@ -683,6 +710,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     onChoice: (ChoiceRequest) -> Unit,
     onBlockedWords: () -> Unit,
     onConfirm: (ConfirmRequest) -> Unit,
+    onMergeRules: () -> Unit,
 ) {
     item {
         SettingRow(
@@ -694,17 +722,17 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     }
     item {
         SettingRow(
-            title = "合并弹幕",
-            description = "十秒内相同的弹幕合并为一条，显示 ×N 条数",
-            toggle = snapshot.danmakuMergeRepeat,
-            onToggle = { vm.setDanmakuMergeRepeat(it) },
+            title = "弹幕合并",
+            description = "刷屏弹幕聚合去重，可自定义时间窗、条数与焦点高亮",
+            value = if (snapshot.danmakuMergeRepeat) "已开启" else "已关闭",
+            onClick = onMergeRules,
         )
     }
 
     item {
         SettingRow(
             title = "不透明度",
-            description = "弹幕压在画面上，太高会挡字幕",
+            description = "越大越挡画面，越小越淡越清爽",
             value = "${snapshot.danmakuOpacity}%",
             onClick = {
                 onChoice(
@@ -720,7 +748,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "字号",
-            description = "大屏距离远，可以适当调大",
+            description = "越大看得越清但越挡画面，越小越省画面",
             value = DanmakuPrefs.fontLabel(snapshot.danmakuFont),
             onClick = {
                 onChoice(
@@ -753,7 +781,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "移动速度",
-            description = "太快来不及看，太慢会堆在一起",
+            description = "越大滚动越快、弹幕丢失越少，但停留越短",
             value = DanmakuPrefs.speedLabel(snapshot.danmakuSpeed),
             onClick = {
                 onChoice(
@@ -769,7 +797,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "展示行数",
-            description = "同时在屏幕上滚动的轨道数量",
+            description = "越多同屏越满但压画面，越少越清爽",
             value = "${snapshot.danmakuRows} 行",
             onClick = {
                 onChoice(
@@ -799,6 +827,343 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
                 onConfirm(ConfirmRequest("恢复弹幕默认", "弹幕显示效果会恢复为默认值，屏蔽词不会删除。") { vm.resetDanmakuPreferences() })
             },
         )
+    }
+}
+
+/**
+ * 弹幕合并主面板（方案 C 的第一层）：只保留最核心的三个开关与统计时间窗，
+ * 焦点弹幕的全部细节收进二级「焦点设置」弹窗，主界面保持清爽。
+ * - 合并弹幕：是否把同文案弹幕聚合去重；关闭后每条独立显示。
+ * - 统计时间窗：合并去重与焦点峰值共用的窗口，两开关全关也生效。
+ * - 滚动 ×N：只控制滚动弹幕；焦点弹幕永远带 ×N，不受此项影响。
+ * - 焦点弹幕：是否把刷屏文案升格定格；开时可进二级面板调细节。
+ */
+@Composable
+private fun MergeRulesDialog(
+    snapshot: SettingsSnapshot,
+    vm: AppViewModel,
+    onChoice: (ChoiceRequest) -> Unit,
+    onOpenFocusDetail: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val focusOn = snapshot.danmakuFocus
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier
+                .widthIn(min = d(480), max = d(600))
+                .clip(RoundedCornerShape(d(24)))
+                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
+                .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
+                .padding(horizontal = d(24), vertical = d(22)),
+        ) {
+            Text("弹幕合并", style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(d(4)))
+            Text(
+                "刷屏文案聚合去重，焦点高亮与定格时长可单独调",
+                style = MaterialTheme.typography.bodySmall,
+                color = Paper.Tertiary,
+            )
+            Spacer(Modifier.height(d(16)))
+            // 初始焦点落在第一行选项，而不是底部「完成」按钮。
+            val firstRowFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            SettingRow(
+                title = "合并弹幕",
+                description = "关闭后完全不合并，每条弹幕独立显示",
+                toggle = snapshot.danmakuMergeRepeat,
+                onToggle = { vm.setDanmakuMergeRepeat(it) },
+                focusRequester = firstRowFocus,
+            )
+            SettingRow(
+                title = "统计时间窗",
+                description = "越大越容易攒够刷屏条数，越小越严格",
+                value = "${snapshot.danmakuWindowSec} 秒",
+                onClick = {
+                    onChoice(
+                        ChoiceRequest(
+                            "统计时间窗",
+                            DanmakuPrefs.WINDOW_SEC_OPTIONS.map { Choice(it.toString(), "$it 秒") },
+                            snapshot.danmakuWindowSec.toString(),
+                        ) { vm.setDanmakuWindowSec(it.toIntOrNull() ?: DanmakuPrefs.WINDOW_SEC_DEFAULT) },
+                    )
+                },
+            )
+            SettingRow(
+                title = "滚动弹幕 ×N",
+                description = "仅在滚动弹幕显示条数；焦点弹幕不受影响",
+                toggle = snapshot.danmakuShowN,
+                onToggle = { vm.setDanmakuShowN(it) },
+            )
+            SettingRow(
+                title = "焦点弹幕",
+                description = "刷屏文案居中放大定格，始终带 ×N",
+                toggle = focusOn,
+                onToggle = { vm.setDanmakuFocus(it) },
+            )
+            // 焦点弹幕关闭时整行隐藏，打开时才显示入口。
+            if (focusOn) {
+                Spacer(Modifier.height(d(12)))
+                SettingRow(
+                    title = "焦点弹幕设置",
+                    description = "触发条数、字号、配色等高亮细节",
+                    value = "进入 ››",
+                    onClick = onOpenFocusDetail,
+                )
+            }
+            Spacer(Modifier.height(d(14)))
+            val doneInteraction = remember { MutableInteractionSource() }
+            val doneFocused by doneInteraction.collectIsFocusedAsState()
+            val doneFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(d(13)))
+                    .background(if (doneFocused) Rouge.Core else Color(0x14FFFFFF))
+                    .border(d(1f), if (doneFocused) Rouge.Bright else Color(0x1AFFFFFF), RoundedCornerShape(d(13)))
+                    .clickable(interactionSource = doneInteraction, indication = null, onClick = onDismiss)
+                    .focusRequester(doneFocus)
+                    .focusable(interactionSource = doneInteraction)
+                    .padding(vertical = d(11)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("完成", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            }
+            // 打开弹窗时焦点落在第一行选项，不再抢占底部「完成」。
+            LaunchedEffect(Unit) { runCatching { firstRowFocus.requestFocus() } }
+        }
+    }
+}
+
+/**
+ * 焦点设置面板（方案 C 的第二层 + 方案 A 的卡片分组）：把焦点相关的 6 项
+ * 按「触发与节奏 / 外观」分成两张卡片，用 01/02 编号与左侧金线建立层级。
+ * 整个内容区可滚动，界面缩放放大时也不会顶出屏幕；焦点项自动 bringIntoView。
+ */
+@Composable
+private fun FocusDetailDialog(
+    snapshot: SettingsSnapshot,
+    vm: AppViewModel,
+    onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier
+                .widthIn(min = d(500), max = d(640))
+                .fillMaxHeight(0.86f)
+                .clip(RoundedCornerShape(d(24)))
+                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
+                .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
+                .padding(horizontal = d(24), vertical = d(22)),
+        ) {
+            Text("焦点弹幕设置", style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(d(4)))
+            Text(
+                "刷屏文案居中放大定格，调出你要的高亮效果",
+                style = MaterialTheme.typography.bodySmall,
+                color = Paper.Tertiary,
+            )
+            Spacer(Modifier.height(d(14)))
+            // 初始焦点落在第一行选项（触发条数），而不是底部「完成」按钮。
+            val firstRowFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(d(12)),
+            ) {
+                // ---- 卡片 01：触发与节奏 ----
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(d(16)))
+                        .background(Color(0x0AFFFFFF))
+                        .border(d(1f), Color(0x1AFFFFFF), RoundedCornerShape(d(16)))
+                        .padding(horizontal = d(14), vertical = d(12)),
+                ) {
+                    Text(
+                        "触发与节奏",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFD4AF6E),
+                        modifier = Modifier.padding(bottom = d(6)),
+                    )
+                    SettingRow(
+                        title = "触发条数",
+                        description = "彩蛋全部升格；越小焦点越多，越大越少",
+                        value = DanmakuPrefs.focusThresholdLabel(snapshot.danmakuFocusThreshold),
+                        onClick = {
+                            onChoice(
+                                ChoiceRequest(
+                                    "焦点触发条数",
+                                    DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS.map { Choice(it.toString(), DanmakuPrefs.focusThresholdLabel(it)) },
+                                    snapshot.danmakuFocusThreshold.toString(),
+                                ) { vm.setDanmakuFocusThreshold(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_THRESHOLD_DEFAULT) },
+                            )
+                        },
+                        focusRequester = firstRowFocus,
+                    )
+                    SettingRow(
+                        title = "定格时长",
+                        description = "越大停留越久越醒目，越小越跟得上画面",
+                        value = DanmakuPrefs.holdLabel(snapshot.danmakuHoldSteps),
+                        onClick = {
+                            onChoice(
+                                ChoiceRequest(
+                                    "焦点定格时长",
+                                    (DanmakuPrefs.HOLD_STEPS_MIN..DanmakuPrefs.HOLD_STEPS_MAX).map { Choice(it.toString(), DanmakuPrefs.holdLabel(it)) },
+                                    snapshot.danmakuHoldSteps.toString(),
+                                ) { vm.setDanmakuHoldSteps(it.toIntOrNull() ?: DanmakuPrefs.HOLD_STEPS_DEFAULT) },
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "剧集评论参与互动",
+                        description = "焦点弹幕量少时，可以补充上屏",
+                        toggle = snapshot.danmakuCommentFocus,
+                        onToggle = { vm.setDanmakuCommentFocus(it) },
+                    )
+                }
+
+                // ---- 卡片 02：外观 ----
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(d(16)))
+                        .background(Color(0x0AFFFFFF))
+                        .border(d(1f), Color(0x1AFFFFFF), RoundedCornerShape(d(16)))
+                        .padding(horizontal = d(14), vertical = d(12)),
+                ) {
+                    Text(
+                        "外观",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFD4AF6E),
+                        modifier = Modifier.padding(bottom = d(6)),
+                    )
+                    SettingRow(
+                        title = "焦点字号",
+                        description = "越大越醒目但越挡画面，越小越低调",
+                        value = DanmakuPrefs.focusScaleLabel(snapshot.danmakuFocusScale),
+                        onClick = {
+                            onSlider(
+                                SliderRequest(
+                                    title = "焦点字号",
+                                    value = snapshot.danmakuFocusScale,
+                                    min = 0,
+                                    max = DanmakuPrefs.FOCUS_SCALE_OPTIONS.lastIndex,
+                                    step = 1,
+                                    format = { DanmakuPrefs.focusScaleLabel(it) },
+                                    onPreview = { vm.setDanmakuFocusScale(it) },
+                                    onDismiss = {},
+                                    stepLabel = "0.1×",
+                                ),
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "同屏数量",
+                        description = "越多越热闹但越挡画面，越少越清爽",
+                        value = DanmakuPrefs.focusSlotsLabel(snapshot.danmakuFocusSlots),
+                        onClick = {
+                            onChoice(
+                                ChoiceRequest(
+                                    "同屏焦点数量",
+                                    DanmakuPrefs.FOCUS_SLOTS_OPTIONS.indices.map { i -> Choice(i.toString(), DanmakuPrefs.focusSlotsLabel(i)) },
+                                    snapshot.danmakuFocusSlots.toString(),
+                                ) { vm.setDanmakuFocusSlots(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_SLOTS_DEFAULT) },
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "位置样式",
+                        description = "四面环绕均衡，随机铺满最热闹也最挡画面",
+                        value = DanmakuPrefs.focusPositionLabel(snapshot.danmakuFocusPosition),
+                        onClick = {
+                            onChoice(
+                                ChoiceRequest(
+                                    "焦点位置样式",
+                                    DanmakuPrefs.FOCUS_POSITION_LABELS.indices.map { i -> Choice(i.toString(), DanmakuPrefs.focusPositionLabel(i)) },
+                                    snapshot.danmakuFocusPosition.toString(),
+                                ) { vm.setDanmakuFocusPosition(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_POSITION_DEFAULT) },
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "字体颜色",
+                        description = "跟随原色可保留弹幕自身颜色",
+                        value = DanmakuPrefs.FOCUS_FONT_COLOR_LABELS.getOrElse(snapshot.danmakuFocusFontColor) { "默认" },
+                        onClick = {
+                            onChoice(
+                                ChoiceRequest(
+                                    "焦点字体颜色",
+                                    DanmakuPrefs.FOCUS_FONT_COLOR_LABELS.mapIndexed { i, l -> Choice(i.toString(), l) },
+                                    snapshot.danmakuFocusFontColor.toString(),
+                                ) { vm.setDanmakuFocusFontColor(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_FONT_COLOR_DEFAULT) },
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "背景配色",
+                        description = "推荐 / 随机 / 32 组渐变",
+                        value = DanmakuPrefs.FOCUS_BG_LABELS.getOrElse(snapshot.danmakuFocusBg) { "默认" },
+                        onClick = {
+                            // 鎏金字配暖色底对比偏低，用 hint 提醒但不强制禁止（用户偏好自由组合）。
+                            val gold = DanmakuPrefs.focusFontColor(snapshot.danmakuFocusFontColor) == 2
+                            val warmIdx = setOf(0, 1, 2, 3, 4, 5, 6, 19, 21, 22, 30, 32)
+                            onChoice(
+                                ChoiceRequest(
+                                    "焦点背景配色",
+                                    DanmakuPrefs.FOCUS_BG_DISPLAY_ORDER.map { i ->
+                                        Choice(i.toString(), DanmakuPrefs.FOCUS_BG_LABELS[i], if (gold && i in warmIdx) "鎏金字对比偏低" else null)
+                                    },
+                                    snapshot.danmakuFocusBg.toString(),
+                                ) { vm.setDanmakuFocusBg(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_BG_DEFAULT) },
+                            )
+                        },
+                    )
+                    SettingRow(
+                        title = "背景透明度",
+                        description = "越大底色越实，越小越通透，均不影响文字",
+                        value = DanmakuPrefs.focusBgAlphaLabel(snapshot.danmakuFocusBgAlpha),
+                        onClick = {
+                            onSlider(
+                                SliderRequest(
+                                    title = "背景透明度",
+                                    value = snapshot.danmakuFocusBgAlpha,
+                                    min = 0,
+                                    max = DanmakuPrefs.FOCUS_BG_ALPHA_OPTIONS.lastIndex,
+                                    step = 1,
+                                    format = { DanmakuPrefs.focusBgAlphaLabel(it) },
+                                    onPreview = { vm.setDanmakuFocusBgAlpha(it) },
+                                    onDismiss = {},
+                                    stepLabel = "10%",
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(d(14)))
+            val doneInteraction = remember { MutableInteractionSource() }
+            val doneFocused by doneInteraction.collectIsFocusedAsState()
+            val doneFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(d(13)))
+                    .background(if (doneFocused) Rouge.Core else Color(0x14FFFFFF))
+                    .border(d(1f), if (doneFocused) Rouge.Bright else Color(0x1AFFFFFF), RoundedCornerShape(d(13)))
+                    .clickable(interactionSource = doneInteraction, indication = null, onClick = onDismiss)
+                    .focusRequester(doneFocus)
+                    .focusable(interactionSource = doneInteraction)
+                    .padding(vertical = d(11)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("完成", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            }
+            // 打开弹窗时焦点落在第一行选项，不再抢占底部「完成」。
+            LaunchedEffect(Unit) { runCatching { firstRowFocus.requestFocus() } }
+        }
     }
 }
 
@@ -1779,6 +2144,8 @@ private data class SliderRequest(
     val format: (Int) -> String,
     val onPreview: (Int) -> Unit,
     val onDismiss: () -> Unit,
+    /** 左右键每档真实变化文案；档位型滑块传它，避免刻度提示把档位当成百分比。 */
+    val stepLabel: String? = null,
 )
 
 private data class ConfirmRequest(
@@ -1863,6 +2230,7 @@ private fun SettingRow(
     toggle: Boolean? = null,
     onClick: (() -> Unit)? = null,
     onToggle: ((Boolean) -> Unit)? = null,
+    focusRequester: FocusRequester? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -1870,6 +2238,8 @@ private fun SettingRow(
     Row(
         Modifier
             .fillMaxWidth()
+            // 焦点属性放在 clickable 之前（官方推荐顺序）；仅弹窗首行需要外部指定初始焦点。
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(RoundedCornerShape(d(13)))
             .background(
                 when {

@@ -751,8 +751,9 @@ private fun EpisodeSection(
                 subtitle = listOfNotNull(seasonLabel, "共 ${episodes.size} 集").joinToString(" · "),
             )
             // 「展开全部」做成标题内联小标签：平时灰字融入排版，聚焦才点亮；
-            // 去掉 weight 占位，标签紧跟副标题，读起来是一句话，且正落在第 1 格上方。
+            // 与副标题留出间距，避免聚焦红框贴住「共 N 集」。
             if (hasToggle) {
+                Spacer(Modifier.width(d(18)))
                 ExpandToggleInline(
                     expanded = expanded,
                     onClick = onToggleExpand,
@@ -794,7 +795,8 @@ private fun EpisodeSection(
         // 展开后几十集会把顶部那颗「收起」推出屏幕，末尾再给一个：
         // 不然用户收起前要先滚回选集开头，几十行的滚动在电视上很折磨。
         // 这颗按钮收起后会跟着消失，所以先把焦点交给顶部那颗，再切状态。
-        if (expanded && episodes.size > shown) {
+        // 注意：展开时 shown == episodes.size，不能用 episodes.size > shown 判断，否则恒假不显示。
+        if (expanded && hasToggle) {
             Spacer(Modifier.height(d(14)))
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 TvButton(

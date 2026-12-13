@@ -117,6 +117,11 @@ class PlayerSession(
      * 本地进度已由 [save] 落盘，这里只做云端上行，避免每 5 秒心跳都起一个 JS Runtime。
      */
     private val onProgressReport: ((com.hongguotv.core.BackupProgress) -> Unit)? = null,
+    /**
+     * 焦点弹幕的评论来源：按当前集拉取普通评论文本（已按点赞降序由 VM 排好）。
+     * 由 HongguoApp 注入 VM 实现；返回空列表表示本集不弹评论焦点（如 JS 脚本未实现该 action）。
+     */
+    private val loadCommentFocus: suspend (seriesId: String, vid: String) -> List<com.hongguotv.core.CommentFocusItem> = { _, _ -> emptyList() },
     initialSeries: Series,
     initialEpisodes: List<String>,
     initialIndex: Int,
@@ -2500,6 +2505,22 @@ class PlayerSession(
         view.applyPrefs(library.danmakuOpacity, library.danmakuFont, library.danmakuSpeed, library.danmakuRows)
         view.setColorMode(extras.danmakuColorMode)
         view.setMergeRepeat(library.danmakuMergeRepeat)
+        view.setMergeRules(
+            showN = library.danmakuShowN,
+            focus = library.danmakuFocus,
+            windowSec = library.danmakuWindowSec,
+            threshold = library.danmakuFocusThreshold,
+            holdSteps = library.danmakuHoldSteps,
+        )
+        view.setFocusAppearance(
+            scaleIdx = library.danmakuFocusScale,
+            slotsIdx = library.danmakuFocusSlots,
+            fontColorMode = library.danmakuFocusFontColor,
+            bgMode = library.danmakuFocusBg,
+            bgAlphaIdx = library.danmakuFocusBgAlpha,
+            posIdx = library.danmakuFocusPosition,
+        )
+        view.setCommentFocus(library.danmakuCommentFocus)
     }
 
     // --- 播放页内联弹幕面板 ---
@@ -2549,11 +2570,11 @@ class PlayerSession(
         applyDanmakuPrefs()
     }
 
-    /** 合并弹幕开关（相同文本合并并显示 ×N），切换后立刻下发渲染器重排当前窗口。 */
+    /** 合并弹幕总开关，切换后统一下发渲染器重排当前窗口（含全部合并规则）。 */
     fun changeDanmakuMergeRepeat(value: Boolean) {
         danmakuMergeRepeat = value
         library.danmakuMergeRepeat = value
-        danmakuView?.setMergeRepeat(value)
+        applyDanmakuPrefs()
     }
 
     fun resetDanmakuStyle() {
@@ -2595,6 +2616,17 @@ class PlayerSession(
         )
         scope.launch(Dispatchers.IO) {
             runCatching { loader.loadUpTo(position) }
+        }
+        // 当前集普通评论 → 焦点弹幕来源。异步拉取，完成后确认仍是本集、view 仍是当前实例，
+        // 避免切集/旋转的迟到结果把旧集评论灌进新集。失败/空列表则本集不弹评论焦点。
+        val focusSeriesId = series.id
+        val focusVid = currentEpisodeId
+        scope.launch(Dispatchers.IO) {
+            val items = runCatching { loadCommentFocus(focusSeriesId, focusVid) }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                if (danmakuKey != key || danmakuView !== view || items.isEmpty()) return@withContext
+                view.submitCommentFocus(items)
+            }
         }
     }
 
@@ -3027,6 +3059,8 @@ class PlayerSession(
         val target = ms.coerceIn(0L, if (duration > 0) duration else Long.MAX_VALUE)
         exo.seekTo(target)
         position = target
+        // 同步弹幕层：把焦点水位线移到落点、清掉在途槽位，避免跳转后连播一串历史焦点。
+        runCatching { danmakuView?.seekTo(target) }
     }
 
     fun seekBy(deltaMs: Long) {
@@ -3112,6 +3146,123 @@ class PlayerSession(
 
     /** 清除跨季提示（UI 提示展示完后调用）。 */
     fun clearSeasonNotice() { seasonNotice = null }
+
+    // ── 选集抽屉·选季 ─────────────────────────────────────────────────────────
+    // 同系列的全部季，供选集抽屉顶部的季签展示；进入抽屉时按需加载一次。
+    // 只列可播季与可预约季（upcoming），与详情页季签口径一致。
+    var seasons by mutableStateOf<List<com.hongguotv.core.SeasonEntry>>(emptyList())
+        private set
+
+    /**
+     * 按需加载当前剧所属系列的全部季。换剧/换季后 series.id 变化，重复调用会用最新 id 重新取。
+     * 异步 IO，不阻塞首帧；失败时保留空表，抽屉退化成「只有当前季」。
+     */
+    fun loadSeasons() {
+        if (released) return
+        val seriesId = series.id
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { repository.seasons(seriesId) }.getOrDefault(emptyList())
+            }
+            // 取季期间用户可能已切剧，id 变了就丢弃迟到结果。
+            if (!released && series.id == seriesId) seasons = loaded
+        }
+    }
+
+    /**
+     * 真正切到目标季并起播（面板里点某一集时走这里）。复用跨季连播的 prepare 通道，不闪屏。
+     * [targetIndex] 让切季直接落在用户点的那一集，而不是永远从第 1 集开始。
+     * 待上线季（upcoming）不可播，直接忽略（预约由详情页/季末弹窗负责）。
+     */
+    fun selectSeason(entry: com.hongguotv.core.SeasonEntry, targetIndex: Int = 0) {
+        if (released || entry.upcoming || entry.series.id == series.id) return
+        if (crossSeasonJob?.isActive == true) return
+        val token = ++crossSeasonToken
+        val expectedId = series.id
+        crossSeasonJob = scope.launch {
+            val detail = withContext(Dispatchers.IO) {
+                runCatching { repository.detail(entry.series.id) }.getOrNull()
+            }
+            // 取季期间用户可能已切剧/切集，令牌或剧集变了就放弃，绝不覆盖当前播放。
+            if (released || crossSeasonToken != token || series.id != expectedId) {
+                crossSeasonJob = null
+                return@launch
+            }
+            if (detail == null || detail.episodes.isEmpty()) {
+                crossSeasonJob = null
+                return@launch
+            }
+            discardQueue()
+            clearStandby("选季切换")
+            completedIndex = -1
+            position = 0L
+            duration = 0L
+            nonAlignedDowngraded = false
+            autoDowngraded = false
+            qualityOverride = null
+            error = null
+            series = detail.series
+            episodes = detail.episodes
+            reloadEpisodeProgress()
+            seasonNotice = "已切换到《${detail.series.title}》"
+            // 真正切季播放后清掉面板预览态：面板跟随新的播放季。
+            clearPanelPreview()
+            prepare(targetIndex.coerceIn(0, detail.episodes.lastIndex), 0L, allowStandbyWait = false)
+            crossSeasonJob = null
+        }
+    }
+
+    // ── 选集抽屉·季预览（只切面板界面，不切播放）───────────────────────────
+    // 点季签只把面板剧集列表换成目标季的内容，播放中的剧/集/进度一概不动；
+    // 只有用户在预览季里点了具体某一集，才走 selectSeason(entry, index) 真正跳播。
+    /** 面板当前预览的季；null 表示跟随正在播放的季（未预览其它季）。 */
+    var panelEntry by mutableStateOf<com.hongguotv.core.SeasonEntry?>(null)
+        private set
+    /** 面板预览季的剧集列表；仅 [panelEntry] != null 时有效。 */
+    var panelEpisodes by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** 预览季详情加载中：面板据此显示占位，避免旧列表闪一下。 */
+    var panelLoading by mutableStateOf(false)
+        private set
+    private var panelPreviewToken = 0
+
+    /**
+     * 点季签：只切面板剧集列表，不动播放。
+     * 点回当前正在播放的季、或待上线季，直接清空预览态回到「跟随播放」。
+     */
+    fun previewSeason(entry: com.hongguotv.core.SeasonEntry) {
+        if (released || entry.upcoming) return
+        if (entry.series.id == series.id) {
+            clearPanelPreview()
+            return
+        }
+        val token = ++panelPreviewToken
+        val sid = entry.series.id
+        panelLoading = true
+        scope.launch {
+            val detail = withContext(Dispatchers.IO) {
+                runCatching { repository.detail(sid) }.getOrNull()
+            }
+            // 预览期间用户可能又点了别的季/关了面板，令牌作废就丢弃迟到结果。
+            if (released || panelPreviewToken != token) return@launch
+            panelLoading = false
+            if (detail != null && detail.episodes.isNotEmpty()) {
+                panelEntry = entry
+                panelEpisodes = detail.episodes
+            }
+        }
+    }
+
+    /** 关面板 / 换剧时清掉预览态，面板回到跟随当前播放季。 */
+    fun clearPanelPreview() {
+        panelPreviewToken++
+        panelEntry = null
+        panelEpisodes = emptyList()
+        panelLoading = false
+    }
+
+    /** 面板剧集列表使用的季 id（预览中=预览季，否则=播放季），供 UI 判断高亮/切集。 */
+    val displaySeriesId: String get() = panelEntry?.series?.id ?: series.id
 
     /**
      * 启动选剧第一层的上下切剧：在同一会话内把整部剧换成候选剧，复用当前播放器与画面层，

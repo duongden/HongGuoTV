@@ -3356,6 +3356,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 播放页选集面板第三栏：取一条最热评论文本。
+     *
+     * [useReview]=true 走整剧剧评（切季/非当前集场景，取 sort=1 第一条即最高赞）；
+     * 否则走按集普通评论（当前集场景，取点赞最高的一条）。失败返回空串，面板自动隐藏该行。
+     */
+    suspend fun loadPanelComment(seriesId: String, vid: String, useReview: Boolean): String {
+        if (seriesId.isBlank()) return ""
+        return runCatching {
+            detailIoRequest {
+                if (useReview) {
+                    jsAccount.commentList(seriesId, "", 1).items.firstOrNull()?.text.orEmpty()
+                } else {
+                    if (vid.isBlank()) "" else
+                        jsAccount.officialComments(seriesId, vid).items.maxByOrNull { it.likes }?.text.orEmpty()
+                }
+            }
+        }.getOrDefault("")
+    }
+
+    /**
+     * 焦点弹幕的评论来源：当前集普通评论（正文 + 真实点赞数），按点赞从高到低。
+     * 点赞数作为热度值由渲染层换算成 ×N；只取脚本首页，避免多次起 JS Runtime；
+     * 失败返回空列表（本集不弹评论焦点）。
+     */
+    suspend fun loadCommentFocusItems(seriesId: String, vid: String): List<com.hongguotv.core.CommentFocusItem> {
+        if (seriesId.isBlank() || vid.isBlank()) return emptyList()
+        return runCatching {
+            detailIoRequest {
+                jsAccount.officialComments(seriesId, vid)
+                    .items
+                    .sortedByDescending { it.likes }
+                    .map { com.hongguotv.core.CommentFocusItem(it.text, it.likes) }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     /** 剧评翻页：游标原样回传。 */
     fun loadMoreReviews() {
         val current = _state.value.reviews
@@ -4500,6 +4537,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuSpeed = library.danmakuSpeed,
         danmakuRows = library.danmakuRows,
         danmakuMergeRepeat = library.danmakuMergeRepeat,
+        danmakuShowN = library.danmakuShowN,
+        danmakuFocus = library.danmakuFocus,
+        danmakuWindowSec = library.danmakuWindowSec,
+        danmakuFocusThreshold = library.danmakuFocusThreshold,
+        danmakuHoldSteps = library.danmakuHoldSteps,
+        danmakuCommentFocus = library.danmakuCommentFocus,
+        danmakuFocusScale = library.danmakuFocusScale,
+        danmakuFocusSlots = library.danmakuFocusSlots,
+        danmakuFocusPosition = library.danmakuFocusPosition,
+        danmakuFocusFontColor = library.danmakuFocusFontColor,
+        danmakuFocusBg = library.danmakuFocusBg,
+        danmakuFocusBgAlpha = library.danmakuFocusBgAlpha,
         controlFollowRotation = library.controlFollowRotation,
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
@@ -4552,6 +4601,78 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuMergeRepeat = value
         touchSettings()
         toast(if (value) "合并弹幕已开启" else "合并弹幕已关闭")
+    }
+
+    fun setDanmakuShowN(value: Boolean) {
+        library.danmakuShowN = value
+        touchSettings()
+        toast(if (value) "滚动弹幕 ×N 已开启" else "滚动弹幕 ×N 已关闭，焦点仍显示条数")
+    }
+
+    fun setDanmakuFocus(value: Boolean) {
+        library.danmakuFocus = value
+        touchSettings()
+        toast(if (value) "焦点弹幕已开启" else "焦点弹幕已关闭")
+    }
+
+    fun setDanmakuWindowSec(value: Int) {
+        library.danmakuWindowSec = value
+        touchSettings()
+        toast("统计时间窗 · ${value} 秒")
+    }
+
+    fun setDanmakuFocusThreshold(value: Int) {
+        library.danmakuFocusThreshold = value
+        touchSettings()
+        toast("焦点触发 · ${DanmakuPrefs.focusThresholdLabel(value)}")
+    }
+
+    fun setDanmakuHoldSteps(value: Int) {
+        library.danmakuHoldSteps = value
+        touchSettings()
+        toast("定格时长 · ${DanmakuPrefs.holdLabel(value)}")
+    }
+
+    fun setDanmakuCommentFocus(value: Boolean) {
+        library.danmakuCommentFocus = value
+        touchSettings()
+        toast(if (value) "剧集评论参与互动已开启" else "剧集评论参与互动已关闭")
+    }
+
+    fun setDanmakuFocusScale(value: Int) {
+        library.danmakuFocusScale = value
+        touchSettings()
+        toast("焦点字号 · ${DanmakuPrefs.focusScaleLabel(value)}")
+    }
+
+    fun setDanmakuFocusSlots(value: Int) {
+        library.danmakuFocusSlots = value
+        touchSettings()
+        toast("同屏焦点 · ${DanmakuPrefs.focusSlotsLabel(value)}")
+    }
+
+    fun setDanmakuFocusPosition(value: Int) {
+        library.danmakuFocusPosition = value
+        touchSettings()
+        toast("焦点位置 · ${DanmakuPrefs.focusPositionLabel(value)}")
+    }
+
+    fun setDanmakuFocusFontColor(value: Int) {
+        library.danmakuFocusFontColor = value
+        touchSettings()
+        toast("焦点字体色 · ${DanmakuPrefs.FOCUS_FONT_COLOR_LABELS.getOrElse(DanmakuPrefs.focusFontColor(value)) { "默认" }}")
+    }
+
+    fun setDanmakuFocusBg(value: Int) {
+        library.danmakuFocusBg = value
+        touchSettings()
+        toast("焦点底色 · ${DanmakuPrefs.FOCUS_BG_LABELS.getOrElse(DanmakuPrefs.focusBg(value)) { "默认" }}")
+    }
+
+    fun setDanmakuFocusBgAlpha(value: Int) {
+        library.danmakuFocusBgAlpha = value
+        touchSettings()
+        toast("背景透明度 · ${DanmakuPrefs.focusBgAlphaLabel(value)}")
     }
 
     fun setControlFollowRotation(value: Boolean) {
@@ -4795,6 +4916,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuSpeed = DanmakuPrefs.SPEED_DEFAULT
         library.danmakuRows = DanmakuPrefs.ROWS_DEFAULT
         library.danmakuMergeRepeat = true
+        library.danmakuShowN = true
+        library.danmakuFocus = true
+        library.danmakuWindowSec = DanmakuPrefs.WINDOW_SEC_DEFAULT
+        library.danmakuFocusThreshold = DanmakuPrefs.FOCUS_THRESHOLD_DEFAULT
+        library.danmakuHoldSteps = DanmakuPrefs.HOLD_STEPS_DEFAULT
+        library.danmakuCommentFocus = DanmakuPrefs.COMMENT_FOCUS_DEFAULT
+        library.danmakuFocusScale = DanmakuPrefs.FOCUS_SCALE_DEFAULT
+        library.danmakuFocusSlots = DanmakuPrefs.FOCUS_SLOTS_DEFAULT
+        library.danmakuFocusPosition = DanmakuPrefs.FOCUS_POSITION_DEFAULT
+        library.danmakuFocusFontColor = DanmakuPrefs.FOCUS_FONT_COLOR_DEFAULT
+        library.danmakuFocusBg = DanmakuPrefs.FOCUS_BG_DEFAULT
+        library.danmakuFocusBgAlpha = DanmakuPrefs.FOCUS_BG_ALPHA_DEFAULT
         library.controlFollowRotation = true
         extras.danmakuColorMode = 0
         toast("弹幕效果已恢复默认")

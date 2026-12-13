@@ -20,6 +20,8 @@ import com.hongguotv.core.CreatorWorksPage
 import com.hongguotv.core.ImageUrls
 import com.hongguotv.core.Review
 import com.hongguotv.core.ReviewPage
+import com.hongguotv.core.OfficialComment
+import com.hongguotv.core.OfficialCommentPage
 import com.hongguotv.core.JsAccountGateway
 import com.hongguotv.core.RelatedWork
 import com.hongguotv.core.Series
@@ -419,6 +421,85 @@ class HongguoJsAccount(
             hasMore = data.optBoolean("hasMore"),
             cursor = data.optString("cursor"),
         )
+    }
+
+    // ---- 普通评论（按集 vid 维度；请求/签名/解析在 JS 脚本内完成，这里只映射） ----
+
+    /** 把脚本归一化后的评论行映射成 [OfficialComment]。 */
+    private fun JSONObject.toOfficialComment(): OfficialComment? {
+        val id = optString("id")
+        if (id.isBlank()) return null
+        return OfficialComment(
+            id = id,
+            text = optString("text"),
+            author = optString("author").ifBlank { "红果用户" },
+            avatar = optString("avatar"),
+            createdAt = optLong("createdAt"),
+            likes = optInt("likes").coerceAtLeast(0),
+            replies = optInt("replies").coerceAtLeast(0),
+            liked = optBoolean("liked"),
+            own = optBoolean("own"),
+        )
+    }
+
+    override fun officialComments(seriesId: String, vid: String, cursor: String): OfficialCommentPage {
+        val payload = JSONObject()
+            .put("bookId", seriesId)
+            .put("vid", vid)
+            .put("cursor", cursor.ifBlank { "0" })
+        val data = call("officialComments", payload)
+        return data.toOfficialCommentPage()
+    }
+
+    override fun officialReplies(seriesId: String, vid: String, commentId: String, cursor: String): OfficialCommentPage {
+        val payload = JSONObject()
+            .put("bookId", seriesId)
+            .put("vid", vid)
+            .put("commentId", commentId)
+            .put("cursor", cursor.ifBlank { "0" })
+        val data = call("officialReplies", payload)
+        return data.toOfficialCommentPage()
+    }
+
+    private fun JSONObject.toOfficialCommentPage(): OfficialCommentPage {
+        val rows = optJSONArray("list") ?: return OfficialCommentPage(emptyList())
+        val items = ArrayList<OfficialComment>(rows.length())
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            row.toOfficialComment()?.let { items += it }
+        }
+        return OfficialCommentPage(
+            items = items,
+            total = optInt("total", items.size),
+            hasMore = optBoolean("hasMore"),
+            nextCursor = optString("nextCursor"),
+        )
+    }
+
+    override fun officialCommentPublish(seriesId: String, vid: String, text: String): String {
+        val payload = JSONObject()
+            .put("bookId", seriesId)
+            .put("vid", vid)
+            .put("text", text)
+        val data = call("officialCommentPublish", payload)
+        return data.optString("id")
+    }
+
+    override fun officialCommentReply(seriesId: String, vid: String, commentId: String, text: String): String {
+        val payload = JSONObject()
+            .put("bookId", seriesId)
+            .put("vid", vid)
+            .put("commentId", commentId)
+            .put("text", text)
+        val data = call("officialCommentReply", payload)
+        return data.optString("id")
+    }
+
+    override fun officialCommentSetLiked(seriesId: String, commentId: String, liked: Boolean) {
+        val payload = JSONObject()
+            .put("commentId", commentId)
+            .put("liked", liked)
+        call("officialCommentSetLiked", payload)
     }
 
     override fun creatorFollow(userId: String, relativeType: Int, follow: Boolean, credentials: AccountCredentials) {

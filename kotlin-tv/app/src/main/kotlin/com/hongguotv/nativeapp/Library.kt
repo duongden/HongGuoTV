@@ -313,10 +313,65 @@ class Library(context: Context) {
     var danmakuRows: Int
         get() = state().settings.danmakuRows
         set(value) { val next = DanmakuPrefs.rows(value); if (next != danmakuRows) { state().settings = state().settings.copy(danmakuRows = next); put("danmakuRows", next) } }
-    /** 合并弹幕：同一文本 10 秒内的重复合并为一条并显示 ×N。设备本地显示偏好，默认开启。 */
+    /** 合并弹幕：同一文本 [danmakuWindowSec] 秒内的重复合并为一条。设备本地显示偏好，默认开启。 */
     var danmakuMergeRepeat: Boolean
         get() = prefs.getBoolean("danmakuMergeRepeat", true)
         set(value) { prefs.edit().putBoolean("danmakuMergeRepeat", value).apply() }
+    /**
+     * 合并规则（全部设备本地偏好，不进备份协议）：
+     * - danmakuShowN：滚动弹幕是否显示 ×N。焦点弹幕永远带 N，不受此项影响。
+     * - danmakuFocus：是否把刷屏文案升格为焦点弹幕。
+     * - danmakuWindowSec：统计时间窗，合并去重与焦点峰值共用；两开关全关也仍生效。
+     * - danmakuFocusThreshold：焦点升格条数（滑动窗峰值）。
+     * - danmakuHoldSteps：定格总时长，单位 0.5 秒（见 [DanmakuPrefs.holdSteps]）。
+     * - danmakuCommentFocus：剧集评论是否参与互动补位（默认关闭；彩蛋档永不参与）。
+     */
+    var danmakuShowN: Boolean
+        get() = prefs.getBoolean("danmakuShowN", true)
+        set(value) { prefs.edit().putBoolean("danmakuShowN", value).apply() }
+    var danmakuFocus: Boolean
+        get() = prefs.getBoolean("danmakuFocus", true)
+        set(value) { prefs.edit().putBoolean("danmakuFocus", value).apply() }
+    var danmakuWindowSec: Int
+        get() = DanmakuPrefs.windowSec(prefs.getInt("danmakuWindowSec", DanmakuPrefs.WINDOW_SEC_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuWindowSec", DanmakuPrefs.windowSec(value)).apply() }
+    var danmakuFocusThreshold: Int
+        get() = DanmakuPrefs.focusThreshold(prefs.getInt("danmakuFocusThreshold", DanmakuPrefs.FOCUS_THRESHOLD_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusThreshold", DanmakuPrefs.focusThreshold(value)).apply() }
+    var danmakuHoldSteps: Int
+        get() = DanmakuPrefs.holdSteps(prefs.getInt("danmakuHoldSteps", DanmakuPrefs.HOLD_STEPS_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuHoldSteps", DanmakuPrefs.holdSteps(value)).apply() }
+    var danmakuCommentFocus: Boolean
+        get() = prefs.getBoolean("danmakuCommentFocus", DanmakuPrefs.COMMENT_FOCUS_DEFAULT)
+        set(value) { prefs.edit().putBoolean("danmakuCommentFocus", value).apply() }
+
+    /**
+     * 焦点外观（全部设备本地偏好，不进备份协议，全部存档位下标/模式值）：
+     * - danmakuFocusScale：字号倍数档位（联动普通弹幕字号）。
+     * - danmakuFocusSlots：同屏数量档位（1/2/3/4/全屏）。
+     * - danmakuFocusPosition：位置样式档位（四面环绕/上方横排/左右两侧/随机铺满）。
+     * - danmakuFocusFontColor：字体色模式（跟随原色/纯白/鎏金/暖白）。
+     * - danmakuFocusBg：背景配色（0 推荐 / 1..32 指定 / 33 随机）。
+     * - danmakuFocusBgAlpha：背景透明度档位（下标，默认 80%）。
+     */
+    var danmakuFocusScale: Int
+        get() = DanmakuPrefs.focusScaleIdx(prefs.getInt("danmakuFocusScale", DanmakuPrefs.FOCUS_SCALE_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusScale", DanmakuPrefs.focusScaleIdx(value)).apply() }
+    var danmakuFocusSlots: Int
+        get() = DanmakuPrefs.focusSlotsIdx(prefs.getInt("danmakuFocusSlots", DanmakuPrefs.FOCUS_SLOTS_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusSlots", DanmakuPrefs.focusSlotsIdx(value)).apply() }
+    var danmakuFocusPosition: Int
+        get() = DanmakuPrefs.focusPosition(prefs.getInt("danmakuFocusPosition", DanmakuPrefs.FOCUS_POSITION_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusPosition", DanmakuPrefs.focusPosition(value)).apply() }
+    var danmakuFocusFontColor: Int
+        get() = DanmakuPrefs.focusFontColor(prefs.getInt("danmakuFocusFontColor", DanmakuPrefs.FOCUS_FONT_COLOR_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusFontColor", DanmakuPrefs.focusFontColor(value)).apply() }
+    var danmakuFocusBg: Int
+        get() = DanmakuPrefs.focusBg(prefs.getInt("danmakuFocusBg", DanmakuPrefs.FOCUS_BG_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusBg", DanmakuPrefs.focusBg(value)).apply() }
+    var danmakuFocusBgAlpha: Int
+        get() = DanmakuPrefs.focusBgAlphaIdx(prefs.getInt("danmakuFocusBgAlpha", DanmakuPrefs.FOCUS_BG_ALPHA_DEFAULT))
+        set(value) { prefs.edit().putInt("danmakuFocusBgAlpha", DanmakuPrefs.focusBgAlphaIdx(value)).apply() }
     /**
      * 播控跟随画面旋转：开启后进度条、剧名、选项行、信息行、面板与弹幕都跟着画面一起转，
      * 关掉则只有画面转、播控始终横排。设备本地显示偏好，默认开启。

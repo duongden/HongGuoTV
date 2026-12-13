@@ -16,6 +16,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -179,31 +182,43 @@ fun ChoiceDialog(
     val initialFocus = remember { FocusRequester() }
     val selectedIndex = choices.indexOfFirst { it.key == selected }.coerceAtLeast(0)
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(
-            Modifier
-                .then(
-                    if (rotation != 0) Modifier.graphicsLayer { rotationZ = rotation.toFloat() } else Modifier
-                )
-                .widthIn(min = d(360), max = d(460))
-                .clip(RoundedCornerShape(d(24)))
-                // 无人观看：独立 Window，跟主窗口一起压暗，并回报按键唤醒。
-                .idleAware()
-                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
-                .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
-                .padding(d(26)),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(d(16)))
-            Column(verticalArrangement = Arrangement.spacedBy(d(8))) {
-                choices.forEachIndexed { index, choice ->
-                    val active = choice.key == selected
-                    ChoiceRow(choice, active, if (index == selectedIndex) initialFocus else null) {
-                        onSelect(choice.key)
+        BoxWithConstraints {
+            // 选项数量差异极大（3~35 项，例如 32 组焦点配色）。给选项区一个随屏幕自适应的
+            // 高度上限：内容未超限时保持紧凑卡片，超出时在容器内滚动；焦点项由 Compose
+            // scrollable 的默认 bringIntoView 自动滚入视口，遥控器不会够不到底部选项。
+            val listMaxHeight = (maxHeight - d(150)).coerceAtLeast(d(140))
+            Column(
+                Modifier
+                    .then(
+                        if (rotation != 0) Modifier.graphicsLayer { rotationZ = rotation.toFloat() } else Modifier
+                    )
+                    .widthIn(min = d(360), max = d(460))
+                    .clip(RoundedCornerShape(d(24)))
+                    // 无人观看：独立 Window，跟主窗口一起压暗，并回报按键唤醒。
+                    .idleAware()
+                    .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
+                    .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
+                    .padding(d(26)),
+            ) {
+                Text(title, style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(d(16)))
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = listMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(d(8)),
+                ) {
+                    choices.forEachIndexed { index, choice ->
+                        val active = choice.key == selected
+                        ChoiceRow(choice, active, if (index == selectedIndex) initialFocus else null) {
+                            onSelect(choice.key)
+                        }
                     }
                 }
+                Spacer(Modifier.height(d(12)))
+                TextButtonRow("关闭", onDismiss)
             }
-            Spacer(Modifier.height(d(12)))
-            TextButtonRow("关闭", onDismiss)
         }
         LaunchedEffect(Unit) { initialFocus.tryRequestFocus() }
     }
@@ -744,6 +759,8 @@ fun SliderDialog(
     format: (Int) -> String,
     onPreview: (Int) -> Unit,
     onDismiss: () -> Unit,
+    /** 左右键每档的真实变化文案；为空时回退到 step%。档位型滑块每档不是 1% 时要显式传入。 */
+    stepLabel: String? = null,
 ) {
     var current by remember(value) { mutableIntStateOf(value) }
     val trackFocus = remember { FocusRequester() }
@@ -840,9 +857,10 @@ fun SliderDialog(
                         .border(d(2f), Rouge.Core, CircleShape),
                 )
             }
-            // 刻度提示
+            // 刻度提示：档位型滑块每档未必是 1%，用调用方传入的真实变化文案。
+            val hint = stepLabel ?: "$step%"
             Text(
-                "◀ 左键 −$step%　　右键 +$step% ▶",
+                "◀ 左键 −$hint　　右键 +$hint ▶",
                 style = MaterialTheme.typography.bodySmall,
                 color = Paper.Tertiary,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
