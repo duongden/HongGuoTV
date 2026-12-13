@@ -40,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -220,7 +221,15 @@ fun ChoiceDialog(
                 TextButtonRow("关闭", onDismiss)
             }
         }
-        LaunchedEffect(Unit) { initialFocus.tryRequestFocus() }
+        // BoxWithConstraints 是 SubcomposeLayout：选项行在测量阶段才子组合、焦点节点才 attach，
+        // 而本 effect 在父组合阶段就执行，单次请求会落空（与选集抽屉首次进入同一个坑）。
+        // 跨帧重试直到节点 attach，落点仍是当前选中项，不改变焦点规则。
+        LaunchedEffect(Unit) {
+            repeat(12) {
+                if (initialFocus.tryRequestFocus()) return@LaunchedEffect
+                withFrameNanos { }
+            }
+        }
     }
 }
 
