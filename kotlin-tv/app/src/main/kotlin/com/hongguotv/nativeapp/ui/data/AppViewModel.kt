@@ -5928,12 +5928,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "home" -> "返回 ${repository.home(1, ContentType.SHORT).items.size} 条内容"
                 "search" -> "返回 ${repository.search("修仙", 1, ContentType.SHORT).items.size} 条结果"
                 "play" -> {
-                    val latest = library.history().maxByOrNull { it.updatedAt }
-                    if (latest == null) {
-                        return ApiProbe(key, label, ApiProbeStatus.UNKNOWN, "暂无观看记录，无法验证播放地址", 0L, System.currentTimeMillis())
+                    // 探测的是「播放地址接口通不通」，不该绑死在「有没有观看历史」上：
+                    // 全新安装没播过 → 原本直接 UNKNOWN，播放那片叶子永远不亮。
+                    // 依次取一部带 vid 的剧：历史最近一部 → 内存候选池 → 磁盘缓存；
+                    // 剧卡的 Series.episodes 与历史的 episodeId 同为去前缀纯 vid，stream() 一律按
+                    // seriesId:videoId 解析，格式一致可直接复用。三者都没有才 UNKNOWN。
+                    val probeId = library.history().maxByOrNull { it.updatedAt }
+                        ?.takeIf { it.episodeId.isNotBlank() }
+                        ?.let { "${it.series.id}:${it.episodeId}" }
+                        ?: (_startupCandidates.value + library.cachedStartupFeed())
+                            .asSequence()
+                            .mapNotNull { s ->
+                                s.episodes.firstOrNull()?.takeIf { it.isNotBlank() && s.id.isNotBlank() }
+                                    ?.let { vid -> "${s.id}:$vid" }
+                            }
+                            .firstOrNull()
+                    if (probeId == null) {
+                        return ApiProbe(key, label, ApiProbeStatus.UNKNOWN, "暂无可用剧集，无法验证播放地址", 0L, System.currentTimeMillis())
                     }
                     val stream = getApplication<Application>().playbackStreamSource(repository.http)
-                        .stream("${latest.series.id}:${latest.episodeId}", library.maxQuality)
+                        .stream(probeId, library.maxQuality)
                     "已获取播放地址 · ${stream.quality}"
                 }
                 else -> "返回 ${repository.probeTheater()} 个剧场条目"
