@@ -342,7 +342,7 @@ class ComposeActivity : ComponentActivity() {
         const val IDLE_TICK_MS = 5_000L
 
         /** 变暗阶段的窗口亮度。交给系统后不再改动，也不压到 0——不做全黑。 */
-        const val DIM_BRIGHTNESS = 0.25f
+        const val DIM_BRIGHTNESS = 0.16f
 
         /** 变暗唤醒时吞掉按键的时间窗：覆盖一次按下+抬起，超时自动失效，避免永久吞键。 */
         const val WAKE_SWALLOW_MS = 800L

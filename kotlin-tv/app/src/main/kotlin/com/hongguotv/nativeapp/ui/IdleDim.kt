@@ -109,5 +109,7 @@ fun Modifier.idleAware(): Modifier {
 
 private fun IdleStage.maskAlpha(): Float = when (this) {
     IdleStage.NONE -> 0f
-    IdleStage.DIM -> 0.55f
+    // 压暗遮罩：与窗口亮度一起调暗。0.75 black 叠加 0.16 窗口亮度，画面仅透出约 4%，
+    // 隐约可见但不刺眼；仍保留轮廓，不做纯黑（纯黑会被误判为崩屏/电视坏）。
+    IdleStage.DIM -> 0.75f
 }
