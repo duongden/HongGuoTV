@@ -640,6 +640,7 @@ class HongguoJsAccount(
                 .filter { it.isNotBlank() }
                 .joinToString(" · ")
             is String -> tagsRaw
+            null -> ""
             else -> ""
         }
         return Series(

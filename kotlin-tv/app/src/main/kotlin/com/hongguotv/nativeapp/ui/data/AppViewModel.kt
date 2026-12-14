@@ -2895,20 +2895,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val seriesId = data.series.id
         coroutineScope {
             if (detailSeasonsReadyId != seriesId) launch {
-                val seasons = try {
-                    RequestScope().runSuspending {
-                        withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                // 本次详情生命周期内的有限退避重试：网络波动那一次若拿到空季，不当成「成功」
+                // 上屏并标记 ready（那样同剧返回/重启前都不会再拉），而是原地重试几次。
+                // 空结果既不写入 state.seasons，也不写 JS 缓存、不标记 ready——下一次全新
+                // 打开仍可再拉。generation 守卫确保切剧/离开时立即放弃，不污染别的剧。
+                var seasons: List<com.hongguotv.core.SeasonEntry>? = null
+                var failed = false
+                var usedAttempt = 0
+                for (attempt in 0..SEASONS_RETRY_TIMES) {
+                    usedAttempt = attempt
+                    if (generation != detailGeneration || _state.value.detail.series?.id != seriesId) return@launch
+                    if (attempt > 0) {
+                        PlaybackDiagnostics.event(
+                            "DETAIL_SEASONS_EMPTY_RETRY", "系列剧为空，本次退避重试",
+                            mapOf("seriesId" to seriesId, "attempt" to attempt),
+                        )
+                        delay(SEASONS_RETRY_DELAY_MS)
+                        if (generation != detailGeneration || _state.value.detail.series?.id != seriesId) return@launch
                     }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    PlaybackDiagnostics.event(
-                        "DETAIL_SEASONS_FAIL", "系列剧数据加载失败",
-                        mapOf("seriesId" to seriesId, "error" to (error.message ?: error.javaClass.simpleName)),
-                    )
-                    null
+                    val fetched = try {
+                        RequestScope().runSuspending {
+                            withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        PlaybackDiagnostics.event(
+                            "DETAIL_SEASONS_FAIL", "系列剧数据加载失败",
+                            mapOf("seriesId" to seriesId, "attempt" to attempt, "error" to (error.message ?: error.javaClass.simpleName)),
+                        )
+                        failed = true
+                        null
+                    }
+                    if (fetched != null && fetched.isNotEmpty()) {
+                        seasons = fetched
+                        failed = false
+                        break
+                    }
                 }
-                if (seasons != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                // 仅非空成功才落状态 + 标记 ready；空/失败都留空，交给下一次打开重试。
+                if (!failed && seasons != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
                     val sameName = seasons.map { it.series }.filter { it.id != seriesId }
                     // 当前剧若就是某个待上线季（预约榜进来的剧普遍如此），用它的官方 item_id 作预约凭证。
                     val currentReserveId = seasons.firstOrNull { it.series.id == seriesId && it.reservable }?.reservationId
@@ -2928,7 +2954,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                     detailSeasonsReadyId = seriesId
-                    PlaybackDiagnostics.event("DETAIL_SEASONS_READY", "系列剧数据就绪", mapOf("seriesId" to seriesId, "count" to seasons.size))
+                    PlaybackDiagnostics.event("DETAIL_SEASONS_READY", "系列剧数据就绪", mapOf("seriesId" to seriesId, "count" to seasons.size, "attempts" to usedAttempt))
                 }
             }
 
@@ -6815,6 +6841,14 @@ private const val INDICATOR_FEED_MAX_PAGES = 2
 
 /** 翻页补分集时的并发档位：整页并发会塞满 JS 串行闸门，挤压正在播的取流。 */
 private const val DETAIL_FILL_CONCURRENCY = 4
+
+/**
+ * 详情选季在本生命周期内的空结果重试次数（不含首次）。网络抖动偶发返回空季时，
+ * 首次 + 最多 3 次退避重试，覆盖秒级抖动；只在这一种异常情形下多拉几次。
+ * 每次都受 generation 守卫，切剧/离开即停，不会积压到 JS 串行闸门。
+ */
+private const val SEASONS_RETRY_TIMES = 3
+private const val SEASONS_RETRY_DELAY_MS = 1_000L
 
 /** 开机自动播放缓存被去重滤空时，最多翻几页凑首屏。 */
 private const val CONSUME_FEED_MAX_PAGES = 2

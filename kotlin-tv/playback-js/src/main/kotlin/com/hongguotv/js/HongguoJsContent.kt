@@ -162,8 +162,13 @@ class HongguoJsContent(
         val result = runBlockingCall("seasons", sourceId)
         if (!result.ok) return emptyList()
         val raw = result.data ?: ""
-        cache.put(key, raw, SEASONS_TTL_MS)
-        return parseSeasons(raw)
+        val parsed = parseSeasons(raw)
+        // 空结果绝不入缓存：同 home() 的空页保护。网络抖动/风控偶发返回空季时，
+        // 若把 "[]" 缓存 10 分钟，这期间每次全新打开详情都拿到空，选季入口消失且
+        // 只能靠轮换身份/重启清空缓存才恢复。只缓存真正有季的结果，让下一次进入自愈。
+        // 本次的即时恢复由 VM 侧 enrichDetail 的有限次退避重试负责（见 AppViewModel）。
+        if (parsed.isNotEmpty()) cache.put(key, raw, SEASONS_TTL_MS)
+        return parsed
     }
 
     override fun related(seriesId: String, genre: String, limit: Int): List<Series> {
@@ -354,6 +359,7 @@ class HongguoJsContent(
                 is String -> tagsValue.split(Regex("[\\s/·・‧•,，、|]+"))
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
+                null -> emptyList()
                 else -> emptyList()
             }
             // 官方 contentType（真机 100+ 部实跑、以演员表为判据）：1=真人短剧，1004=漫剧。
