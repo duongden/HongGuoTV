@@ -1758,6 +1758,18 @@ fun PlayerScreen(
                         ?: com.hongguotv.core.seasonNumber(info.title)
                             .takeIf { it > 0 && it != Int.MAX_VALUE }
                             ?.let { com.hongguotv.core.seasonLabel(it) }
+                    // 「正在播放」永远指真实在播的那一集：预览季只换面板列表、不动播放。
+                    // 季号优先取系列季表里匹配在播剧的那一条（最可靠），退回剧名解析；
+                    // 用紧凑的「第N季第N集」替代原先预览时的冗长完整剧名。
+                    val playingSeasonNo = session.seasons
+                        .firstOrNull { it.series.id == session.series.id }?.number
+                        ?.takeIf { it in 1..99 }
+                        ?: com.hongguotv.core.seasonNumber(session.series.title).takeIf { it in 1..99 }
+                    val playingEpisodeText = if (playingSeasonNo != null) {
+                        "第${playingSeasonNo}季 · 第${session.index + 1}集"
+                    } else {
+                        "第 ${session.index + 1} 集"
+                    }
                     // 剧名用原文完整显示（逗号按原样连写、不拆不换行），字号由 AutoFitTitle 自动缩放，永不省略。
                     // 剧名无逗号（只有一行）时，把热度从标签行抽出单独成行补空。
                     val titleText = info.title
@@ -1833,8 +1845,7 @@ fun PlayerScreen(
                                         Text("正在播放", style = MaterialTheme.typography.labelMedium, color = Rouge.Bright, fontWeight = FontWeight.Bold)
                                         Spacer(Modifier.width(d(8)))
                                         Text(
-                                            if (isPreviewing) "《${session.series.title}》第 ${session.index + 1} 集"
-                                            else "第 ${session.index + 1} 集",
+                                            playingEpisodeText,
                                             style = MaterialTheme.typography.bodyMedium, color = Paper.Pure, fontWeight = FontWeight.Bold,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
@@ -2034,6 +2045,8 @@ fun PlayerScreen(
                         .clip(RoundedCornerShape(d(22)))
                         .background(Color(0xF20B0E14))
                         .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(22)))
+                        // 面板内部点击自己吃掉，不穿透到底层遮罩（否则手动点一下面板就关了）。
+                        .pointerInput(Unit) { detectTapGestures(onTap = {}) }
                         .padding(d(22)),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2915,6 +2928,13 @@ private fun DanmakuStepperRow(
                 }
             }
             .focusable(interactionSource = interaction)
+            // 触摸调档：点左半区减一档、右半区加一档（与遥控器左右键一致）；
+            // detectTapGestures 会消费点击，不会穿透到面板底下的遮罩关闭面板。
+            .pointerInput(onLeft, onRight) {
+                detectTapGestures { offset ->
+                    if (offset.x < size.width / 2f) onLeft() else onRight()
+                }
+            }
             .padding(horizontal = d(16), vertical = d(12)),
         verticalAlignment = Alignment.CenterVertically,
     ) {

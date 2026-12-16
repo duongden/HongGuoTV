@@ -709,7 +709,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
                         step = 1,
                         format = { "${PlaybackExtras.SEEK_STEPS[it]} 秒" },
                         onPreview = { vm.previewSeekStep(PlaybackExtras.SEEK_STEPS[it]) },
-                        onDismiss = { vm.setSeekStep(snapshot.seekStepSeconds) },
+                        onDismiss = { vm.commitSeekStep() },
                         stepLabel = "一档",
                     ),
                 )

@@ -5070,6 +5070,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
     }
 
+    /** 快进步长滑块关闭时确认：按当前落盘值 toast，避免用点击时捕获的旧快照值回退预览。 */
+    fun commitSeekStep() {
+        toast("快进步长 · ${extras.seekStepSeconds} 秒")
+    }
+
     /** 启动自动播放只消费一次：一次开机内返回首页不会重播。 */
     private var startupConsumed = false
 
