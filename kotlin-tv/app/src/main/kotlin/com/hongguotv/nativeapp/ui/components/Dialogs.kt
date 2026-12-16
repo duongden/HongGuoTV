@@ -770,6 +770,8 @@ fun SliderDialog(
     onDismiss: () -> Unit,
     /** 左右键每档的真实变化文案；为空时回退到 step%。档位型滑块每档不是 1% 时要显式传入。 */
     stepLabel: String? = null,
+    /** 播控旋转角度，含义同 [AppDialog.rotation]；播放页在旋转画面下调节倍速时对齐方向。 */
+    rotation: Int = 0,
 ) {
     var current by remember(value) { mutableIntStateOf(value) }
     val trackFocus = remember { FocusRequester() }
@@ -788,6 +790,9 @@ fun SliderDialog(
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier
+                .then(
+                    if (rotation != 0) Modifier.graphicsLayer { rotationZ = rotation.toFloat() } else Modifier
+                )
                 .widthIn(min = d(360), max = d(480))
                 .clip(RoundedCornerShape(d(24)))
                 // 无人观看：独立 Window，跟随全局阶段压暗并吞掉唤醒用的第一下输入。

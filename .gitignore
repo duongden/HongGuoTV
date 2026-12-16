@@ -81,3 +81,6 @@ keystore.properties
 !.trae/skills/hongguotv-release/
 !.trae/skills/hongguotv-stats/
 !.trae/skills/*/SKILL.md
+
+# 解密后的本地脚本明文，不入库（仅本地留存）
+decrypted-script/*.js

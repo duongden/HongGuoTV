@@ -82,7 +82,43 @@ interface JsContentGateway {
      * 当前用于「启动自动播放」选取推荐内容：[page] 传 1、[scope] 传固定键即可取第一页。
      */
     fun feed(page: Int, scope: String): CatalogPage
+
+    /**
+     * 「猜你喜欢」分页（main.js API-COMPAT-V2 新增导出 guessFeed）。
+     *
+     * 与 [feed] 同源于脚本的 discovery 流，但用独立的 `guess` scope + 调用方持有的
+     * [seen] 去重窗口，跨调用不会与首页/启动放映串会话。返回 [GuessFeedPage] 带
+     * nextPage / seen，供调用方原样回传续页。
+     *
+     * 旧脚本没有 guessFeed 导出时，实现层会按 MISSING_EXPORT 优雅回退到
+     * `feed(page, "guess")`，行为与接入前一致，不会中断推荐放映。
+     */
+    fun guessFeed(page: Int, seen: List<String>): GuessFeedPage
+
+    /**
+     * 账号个性化「猜你喜欢」（main.js API-COMPAT-V2 新增导出 guessFeedPersonalized）。
+     *
+     * 契约见脚本注释：入参/出参 state 同构，调用方把返回的 state 原样回传即可跨 runtime 续接。
+     * [stateJson] 为 state 的 JSON 文本（owner/page/seen/reset/restore/recent/checkpoint），
+     * 返回同构的 JSON 文本 + 解析好的 items。旧脚本缺导出时回退到 [guessFeed]。
+     */
+    fun guessFeedPersonalized(stateJson: String): GuessFeedPage
 }
+
+/**
+ * 「猜你喜欢」一页结果，对应 main.js guessFeed / guessFeedPersonalized 的返回契约。
+ *
+ * [nextPage] = 0 表示没有下一页；[cursorJson] / [stateJson] 为调用方下次续页要原样回传的
+ * 透传字段（guessFeed 用 cursor，guessFeedPersonalized 用 state），二者至少有一个非空。
+ */
+data class GuessFeedPage(
+    val items: List<Series>,
+    val hasMore: Boolean,
+    val page: Int,
+    val nextPage: Int,
+    val cursorJson: String = "",
+    val stateJson: String = "",
+)
 
 /** 进程内门面注册表。 */
 object JsContent {

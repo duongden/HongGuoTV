@@ -61,6 +61,16 @@ class SwipedStore(context: Context) {
         return true
     }
 
+    /** 去重窗口内划过的剧 ID（供 main.js guessFeed 的 seen 参数使用）。 */
+    fun recentIds(): List<String> {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
+        return marks.entries
+            .filter { now - it.value in 0..TTL_MS }
+            .sortedByDescending { it.value }
+            .map { it.key }
+    }
+
     companion object {
         /** 记录保留 3 天（仅用于排查/统计，当前不参与 feed 过滤）。 */
         private const val TTL_MS = 3L * 24 * 60 * 60 * 1000

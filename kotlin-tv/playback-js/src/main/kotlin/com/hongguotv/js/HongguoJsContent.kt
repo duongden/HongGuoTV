@@ -14,6 +14,7 @@ import com.hongguotv.core.DanmakuWindow
 import com.hongguotv.core.Detail
 import com.hongguotv.core.DramaBadge
 import com.hongguotv.core.ImageUrls
+import com.hongguotv.core.GuessFeedPage
 import com.hongguotv.core.JsContentGateway
 import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
@@ -217,6 +218,57 @@ class HongguoJsContent(
         return CatalogPage(
             data.optJSONArray("items").mapDramas(),
             data.optBoolean("hasMore"),
+        )
+    }
+
+    override fun guessFeed(page: Int, seen: List<String>): GuessFeedPage {
+        // main.js API-COMPAT-V2 新增导出 guessFeed(cursor, seen)：cursor 兼容数字（目标页码），
+        // seen 为调用方持有的去重窗口。旧脚本返回 MISSING_EXPORT，此时降级到 feed(page,"guess")
+        // 保持接入前行为，绝不因能力缺失中断推荐放映。
+        val result = runBlockingCall("guessFeed", page.coerceAtLeast(1), seen)
+        val data: JSONObject? = if (result.ok) {
+            runCatching { JSONObject(result.data ?: "{}") }.getOrNull()
+        } else null
+        if (data == null) {
+            val fallback = call("feed", page.coerceAtLeast(1), "guess")
+            return GuessFeedPage(
+                items = fallback.optJSONArray("items").mapDramas(),
+                hasMore = fallback.optBoolean("hasMore"),
+                page = page.coerceAtLeast(1),
+                nextPage = if (fallback.optBoolean("hasMore")) page.coerceAtLeast(1) + 1 else 0,
+            )
+        }
+        return GuessFeedPage(
+            items = data.optJSONArray("items").mapDramas(),
+            hasMore = data.optBoolean("hasMore"),
+            page = data.optInt("page", page.coerceAtLeast(1)),
+            nextPage = data.optInt("nextPage", 0),
+            cursorJson = runCatching { data.optJSONObject("cursor")?.toString() }.getOrNull().orEmpty(),
+        )
+    }
+
+    override fun guessFeedPersonalized(stateJson: String): GuessFeedPage {
+        // main.js API-COMPAT-V2 新增导出 guessFeedPersonalized(state)：入参/出参同构，
+        // 调用方把返回的 state JSON 原样回传即可跨 runtime 续接。旧脚本缺导出时按
+        // MISSING_EXPORT 降级到 guessFeed（保留去重与分页，只是没有账号级个性化调度）。
+        val state = runCatching { JSONObject(stateJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        val result = runBlockingCall("guessFeedPersonalized", state)
+        val data: JSONObject? = if (result.ok) {
+            runCatching { JSONObject(result.data ?: "{}") }.getOrNull()
+        } else null
+        if (data == null) {
+            val page = state.optInt("page", 1)
+            val seen = state.optJSONArray("seen")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }
+            }.orEmpty()
+            return guessFeed(page, seen)
+        }
+        return GuessFeedPage(
+            items = data.optJSONArray("items").mapDramas(),
+            hasMore = data.optBoolean("hasMore"),
+            page = data.optInt("page", 1),
+            nextPage = data.optInt("nextPage", 0),
+            stateJson = runCatching { data.optJSONObject("state")?.toString() }.getOrNull().orEmpty(),
         )
     }
 

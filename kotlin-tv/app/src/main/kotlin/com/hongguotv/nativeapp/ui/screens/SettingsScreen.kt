@@ -346,8 +346,8 @@ fun SettingsScreen(
             Spacer(Modifier.height(d(16)))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(d(8))) {
                 when (section) {
-                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm) { choice = it }
-                    SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
+                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm, { choice = it }, { slider = it })
+                    SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { slider = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
                     SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }, { slider = it }) { showRotationDialog = true }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
@@ -402,6 +402,7 @@ fun SettingsScreen(
             snapshot = snapshot,
             vm = vm,
             onChoice = { choice = it },
+            onSlider = { slider = it },
             onOpenFocusDetail = { showFocusDetail = true },
             onDismiss = { showMergeRules = false },
         )
@@ -623,6 +624,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
 ) {
     item {
         SettingRow(
@@ -649,13 +651,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     item {
         SettingRow(
             title = "默认倍速",
-            description = "不影响已开始的播放",
+            description = "左右键逐档调节 · 不影响已开始的播放",
             value = PlaybackSpeed.label(snapshot.speed),
             onClick = {
-                onChoice(
-                    ChoiceRequest("默认倍速", PlaybackSpeed.options.map { Choice(it.toString(), PlaybackSpeed.label(it)) }, snapshot.speed.toString()) {
-                        vm.setSpeed(it.toFloatOrNull() ?: 1f)
-                    },
+                onSlider(
+                    SliderRequest(
+                        title = "默认倍速",
+                        value = PlaybackSpeed.indexOf(snapshot.speed),
+                        min = 0,
+                        max = PlaybackSpeed.options.lastIndex,
+                        step = 1,
+                        format = { PlaybackSpeed.label(PlaybackSpeed.valueAt(it)) },
+                        onPreview = { vm.previewSpeed(PlaybackSpeed.valueAt(it)) },
+                        onDismiss = { vm.commitSpeed() },
+                        stepLabel = "0.25×",
+                    ),
                 )
             },
         )
@@ -687,15 +697,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     item {
         SettingRow(
             title = "快进步长",
-            description = "播放时左右键单次快进的秒数",
+            description = "左右键逐档调节 · 单次快进的秒数",
             value = "${snapshot.seekStepSeconds} 秒",
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "快进步长",
-                        PlaybackExtras.SEEK_STEPS.map { Choice(it.toString(), "$it 秒") },
-                        snapshot.seekStepSeconds.toString(),
-                    ) { vm.setSeekStep(it.toIntOrNull() ?: 10) },
+                onSlider(
+                    SliderRequest(
+                        title = "快进步长",
+                        value = PlaybackExtras.SEEK_STEPS.indexOf(snapshot.seekStepSeconds).coerceAtLeast(0),
+                        min = 0,
+                        max = PlaybackExtras.SEEK_STEPS.lastIndex,
+                        step = 1,
+                        format = { "${PlaybackExtras.SEEK_STEPS[it]} 秒" },
+                        onPreview = { vm.previewSeekStep(PlaybackExtras.SEEK_STEPS[it]) },
+                        onDismiss = { vm.setSeekStep(snapshot.seekStepSeconds) },
+                        stepLabel = "一档",
+                    ),
                 )
             },
         )
@@ -708,6 +724,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
     onBlockedWords: () -> Unit,
     onConfirm: (ConfirmRequest) -> Unit,
     onMergeRules: () -> Unit,
@@ -732,15 +749,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "不透明度",
-            description = "越大越挡画面，越小越淡越清爽",
+            description = "左右键逐档调节 · 越大越挡画面，越小越淡越清爽",
             value = "${snapshot.danmakuOpacity}%",
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "弹幕不透明度",
-                        (25..100 step 5).map { Choice(it.toString(), "$it%") },
-                        snapshot.danmakuOpacity.toString(),
-                    ) { vm.setDanmakuOpacity(it.toIntOrNull() ?: DanmakuPrefs.OPACITY_DEFAULT) },
+                onSlider(
+                    SliderRequest(
+                        title = "弹幕不透明度",
+                        value = snapshot.danmakuOpacity,
+                        min = 25,
+                        max = 100,
+                        step = 5,
+                        format = { "$it%" },
+                        onPreview = { vm.setDanmakuOpacity(it, silent = true) },
+                        onDismiss = { vm.commitSliderSetting() },
+                        stepLabel = "5%",
+                    ),
                 )
             },
         )
@@ -748,15 +771,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "字号",
-            description = "越大看得越清但越挡画面，越小越省画面",
+            description = "左右键逐档调节 · 越大看得越清但越挡画面",
             value = DanmakuPrefs.fontLabel(snapshot.danmakuFont),
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "弹幕字号",
-                        DanmakuPrefs.FONT_LABELS.mapIndexed { index, label -> Choice(index.toString(), label) },
-                        snapshot.danmakuFont.toString(),
-                    ) { vm.setDanmakuFont(it.toIntOrNull() ?: DanmakuPrefs.FONT_DEFAULT) },
+                onSlider(
+                    SliderRequest(
+                        title = "弹幕字号",
+                        value = snapshot.danmakuFont,
+                        min = 0,
+                        max = DanmakuPrefs.FONT_LABELS.lastIndex,
+                        step = 1,
+                        format = { DanmakuPrefs.fontLabel(it) },
+                        onPreview = { vm.setDanmakuFont(it, silent = true) },
+                        onDismiss = { vm.commitSliderSetting() },
+                        stepLabel = "一档",
+                    ),
                 )
             },
         )
@@ -781,15 +810,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "移动速度",
-            description = "越大滚动越快、弹幕丢失越少，但停留越短",
+            description = "左右键逐档调节 · 越大滚动越快、弹幕丢失越少",
             value = DanmakuPrefs.speedLabel(snapshot.danmakuSpeed),
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "弹幕速度",
-                        DanmakuPrefs.SPEED_LABELS.mapIndexed { index, label -> Choice(index.toString(), label) },
-                        snapshot.danmakuSpeed.toString(),
-                    ) { vm.setDanmakuSpeed(it.toIntOrNull() ?: DanmakuPrefs.SPEED_DEFAULT) },
+                onSlider(
+                    SliderRequest(
+                        title = "弹幕速度",
+                        value = snapshot.danmakuSpeed,
+                        min = 0,
+                        max = DanmakuPrefs.SPEED_LABELS.lastIndex,
+                        step = 1,
+                        format = { DanmakuPrefs.speedLabel(it) },
+                        onPreview = { vm.setDanmakuSpeed(it, silent = true) },
+                        onDismiss = { vm.commitSliderSetting() },
+                        stepLabel = "一档",
+                    ),
                 )
             },
         )
@@ -797,15 +832,21 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     item {
         SettingRow(
             title = "展示行数",
-            description = "越多同屏越满但压画面，越少越清爽",
+            description = "左右键逐档调节 · 越多同屏越满但压画面",
             value = "${snapshot.danmakuRows} 行",
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "弹幕行数",
-                        (DanmakuPrefs.ROWS_MIN..DanmakuPrefs.ROWS_MAX).map { Choice(it.toString(), "$it 行") },
-                        snapshot.danmakuRows.toString(),
-                    ) { vm.setDanmakuRows(it.toIntOrNull() ?: DanmakuPrefs.ROWS_DEFAULT) },
+                onSlider(
+                    SliderRequest(
+                        title = "弹幕行数",
+                        value = snapshot.danmakuRows,
+                        min = DanmakuPrefs.ROWS_MIN,
+                        max = DanmakuPrefs.ROWS_MAX,
+                        step = 1,
+                        format = { "$it 行" },
+                        onPreview = { vm.setDanmakuRows(it, silent = true) },
+                        onDismiss = { vm.commitSliderSetting() },
+                        stepLabel = "一行",
+                    ),
                 )
             },
         )
@@ -843,6 +884,7 @@ private fun MergeRulesDialog(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
     onOpenFocusDetail: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -875,15 +917,21 @@ private fun MergeRulesDialog(
             )
             SettingRow(
                 title = "统计时间窗",
-                description = "越大越容易攒够刷屏条数，越小越严格",
+                description = "左右键逐档调节 · 越大越容易攒够刷屏条数",
                 value = "${snapshot.danmakuWindowSec} 秒",
                 onClick = {
-                    onChoice(
-                        ChoiceRequest(
-                            "统计时间窗",
-                            DanmakuPrefs.WINDOW_SEC_OPTIONS.map { Choice(it.toString(), "$it 秒") },
-                            snapshot.danmakuWindowSec.toString(),
-                        ) { vm.setDanmakuWindowSec(it.toIntOrNull() ?: DanmakuPrefs.WINDOW_SEC_DEFAULT) },
+                    onSlider(
+                        SliderRequest(
+                            title = "统计时间窗",
+                            value = DanmakuPrefs.WINDOW_SEC_OPTIONS.indexOf(snapshot.danmakuWindowSec).coerceAtLeast(0),
+                            min = 0,
+                            max = DanmakuPrefs.WINDOW_SEC_OPTIONS.lastIndex,
+                            step = 1,
+                            format = { "${DanmakuPrefs.WINDOW_SEC_OPTIONS[it]} 秒" },
+                            onPreview = { vm.setDanmakuWindowSec(DanmakuPrefs.WINDOW_SEC_OPTIONS[it], silent = true) },
+                            onDismiss = { vm.commitSliderSetting() },
+                            stepLabel = "一档",
+                        ),
                     )
                 },
             )
@@ -990,30 +1038,42 @@ private fun FocusDetailDialog(
                     )
                     SettingRow(
                         title = "触发条数",
-                        description = "彩蛋全部升格；越小焦点越多，越大越少",
+                        description = "左右键逐档调节 · 越小焦点越多，越大越少",
                         value = DanmakuPrefs.focusThresholdLabel(snapshot.danmakuFocusThreshold),
                         onClick = {
-                            onChoice(
-                                ChoiceRequest(
-                                    "焦点触发条数",
-                                    DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS.map { Choice(it.toString(), DanmakuPrefs.focusThresholdLabel(it)) },
-                                    snapshot.danmakuFocusThreshold.toString(),
-                                ) { vm.setDanmakuFocusThreshold(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_THRESHOLD_DEFAULT) },
+                            onSlider(
+                                SliderRequest(
+                                    title = "焦点触发条数",
+                                    value = DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS.indexOf(snapshot.danmakuFocusThreshold).coerceAtLeast(0),
+                                    min = 0,
+                                    max = DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS.lastIndex,
+                                    step = 1,
+                                    format = { DanmakuPrefs.focusThresholdLabel(DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS[it]) },
+                                    onPreview = { vm.setDanmakuFocusThreshold(DanmakuPrefs.FOCUS_THRESHOLD_OPTIONS[it], silent = true) },
+                                    onDismiss = { vm.commitSliderSetting() },
+                                    stepLabel = "一档",
+                                ),
                             )
                         },
                         focusRequester = firstRowFocus,
                     )
                     SettingRow(
                         title = "定格时长",
-                        description = "越大停留越久越醒目，越小越跟得上画面",
+                        description = "左右键逐档调节 · 越大停留越久越醒目",
                         value = DanmakuPrefs.holdLabel(snapshot.danmakuHoldSteps),
                         onClick = {
-                            onChoice(
-                                ChoiceRequest(
-                                    "焦点定格时长",
-                                    (DanmakuPrefs.HOLD_STEPS_MIN..DanmakuPrefs.HOLD_STEPS_MAX).map { Choice(it.toString(), DanmakuPrefs.holdLabel(it)) },
-                                    snapshot.danmakuHoldSteps.toString(),
-                                ) { vm.setDanmakuHoldSteps(it.toIntOrNull() ?: DanmakuPrefs.HOLD_STEPS_DEFAULT) },
+                            onSlider(
+                                SliderRequest(
+                                    title = "焦点定格时长",
+                                    value = snapshot.danmakuHoldSteps,
+                                    min = DanmakuPrefs.HOLD_STEPS_MIN,
+                                    max = DanmakuPrefs.HOLD_STEPS_MAX,
+                                    step = 1,
+                                    format = { DanmakuPrefs.holdLabel(it) },
+                                    onPreview = { vm.setDanmakuHoldSteps(it, silent = true) },
+                                    onDismiss = { vm.commitSliderSetting() },
+                                    stepLabel = "0.5 秒",
+                                ),
                             )
                         },
                     )
@@ -1062,15 +1122,21 @@ private fun FocusDetailDialog(
                     )
                     SettingRow(
                         title = "同屏数量",
-                        description = "越多越热闹但越挡画面，越少越清爽",
+                        description = "左右键逐档调节 · 越多越热闹但越挡画面",
                         value = DanmakuPrefs.focusSlotsLabel(snapshot.danmakuFocusSlots),
                         onClick = {
-                            onChoice(
-                                ChoiceRequest(
-                                    "同屏焦点数量",
-                                    DanmakuPrefs.FOCUS_SLOTS_OPTIONS.indices.map { i -> Choice(i.toString(), DanmakuPrefs.focusSlotsLabel(i)) },
-                                    snapshot.danmakuFocusSlots.toString(),
-                                ) { vm.setDanmakuFocusSlots(it.toIntOrNull() ?: DanmakuPrefs.FOCUS_SLOTS_DEFAULT) },
+                            onSlider(
+                                SliderRequest(
+                                    title = "同屏焦点数量",
+                                    value = snapshot.danmakuFocusSlots,
+                                    min = 0,
+                                    max = DanmakuPrefs.FOCUS_SLOTS_OPTIONS.lastIndex,
+                                    step = 1,
+                                    format = { DanmakuPrefs.focusSlotsLabel(it) },
+                                    onPreview = { vm.setDanmakuFocusSlots(it, silent = true) },
+                                    onDismiss = { vm.commitSliderSetting() },
+                                    stepLabel = "一档",
+                                ),
                             )
                         },
                     )
@@ -1189,15 +1255,22 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     item {
         SettingRow(
             title = "海报列数",
-            description = "剧场与首页每行放几部，自动会跟随屏幕宽度",
+            description = "左右键逐档调节 · 剧场与首页每行放几部，自动跟随屏幕宽度",
             value = if (snapshot.posterColumns == 0) "自动" else "${snapshot.posterColumns} 列",
             onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "海报列数",
-                        listOf(Choice("0", "自动")) + (3..8).map { Choice(it.toString(), "$it 列") },
-                        snapshot.posterColumns.toString(),
-                    ) { vm.setPosterColumns(it.toIntOrNull() ?: 0) },
+                val options = listOf(0) + (3..8).toList()
+                onSlider(
+                    SliderRequest(
+                        title = "海报列数",
+                        value = options.indexOf(snapshot.posterColumns).coerceAtLeast(0),
+                        min = 0,
+                        max = options.lastIndex,
+                        step = 1,
+                        format = { if (options[it] == 0) "自动" else "${options[it]} 列" },
+                        onPreview = { vm.setPosterColumns(options[it], silent = true) },
+                        onDismiss = { vm.commitSliderSetting() },
+                        stepLabel = "一档",
+                    ),
                 )
             },
         )

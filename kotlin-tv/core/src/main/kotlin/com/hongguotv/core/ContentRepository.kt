@@ -27,6 +27,21 @@ open class ContentRepository(
         return js.feed(page, scope)
     }
 
+    /**
+     * 「猜你喜欢」分页（main.js API-COMPAT-V2 的 guessFeed）。
+     * [seen] 为调用方持有的去重窗口，原样回传脚本返回的 cursor 即可续页；旧脚本自动降级到 feed。
+     */
+    open fun guessFeed(page: Int = 1, seen: List<String> = emptyList()): GuessFeedPage {
+        require(page in 1..100)
+        return js.guessFeed(page, seen)
+    }
+
+    /**
+     * 账号个性化「猜你喜欢」（main.js API-COMPAT-V2 的 guessFeedPersonalized）。
+     * [stateJson] 为上一页返回的 state 原样回传；旧脚本自动降级到 [guessFeed]。
+     */
+    open fun guessFeedPersonalized(stateJson: String): GuessFeedPage = js.guessFeedPersonalized(stateJson)
+
     fun comicRanking(page: Int = 1)=ranking(RankBoard.COMIC,page)
     fun realRanking(page: Int = 1)=ranking(RankBoard.REAL,page)
 

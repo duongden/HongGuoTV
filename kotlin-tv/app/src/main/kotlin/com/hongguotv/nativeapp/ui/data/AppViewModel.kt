@@ -3079,6 +3079,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun freshForFeed(items: List<com.hongguotv.core.Series>): List<com.hongguotv.core.Series> = items
 
+    /** 推荐放映一页结果：items 已过滤到可播；hasMore 供游标到底判断。 */
+    private data class RecommendPage(val items: List<com.hongguotv.core.Series>, val hasMore: Boolean)
+
+    /**
+     * 「开机推荐放映」「首页信标」「起播后台补齐」三条路径的统一取数入口
+     * （main.js API-COMPAT-V2 猜你喜欢接入点）。
+     *
+     * 三条路径原本都走 feed(page,"startup")，共享 [_startupCandidates] 池与 [feedCursor] 游标——
+     * 本质是同一条信息流的三个触发点，必须走同一会话，否则会串页/重复。现在统一到
+     * guessFeed(cursor, seen)：脚本内部固定用 "guess" scope + 划过窗口去重，三条路径共用。
+     * 旧脚本返回 MISSING_EXPORT 时门面层自动降级到 feed(page,"guess")，行为与接入前一致。
+     *
+     * 返回 items 已过 [freshForFeed] 并过滤掉空 ID / 无分集的剧（拿不到就能播）。
+     */
+    private fun recommendPage(page: Int): RecommendPage {
+        val p = page.coerceAtLeast(1)
+        val seen = swipedStore.recentIds()
+        val result = runCatching { repository.guessFeed(p, seen) }.getOrNull()
+        val items: List<com.hongguotv.core.Series>
+        val hasMore: Boolean
+        if (result != null) {
+            items = result.items
+            hasMore = result.hasMore
+        } else {
+            val fallback = runCatching { repository.feed(p, "guess") }.getOrNull()
+            items = fallback?.items ?: emptyList()
+            hasMore = fallback?.hasMore == true
+        }
+        return RecommendPage(
+            freshForFeed(items).filter { it.id.isNotBlank() && it.episodes.isNotEmpty() },
+            hasMore,
+        )
+    }
+
+    /**
+     * 账号个性化「猜你喜欢」取数入口。登录态用稳定的 owner key 隔离会话，未登录用固定游客串。
+     * [stateJson] 原样回传上一页返回的 state 即可跨调用续接；旧脚本自动降级到 guessFeed。
+     */
+    fun recommendPersonalized(stateJson: String): com.hongguotv.core.GuessFeedPage =
+        runCatching { repository.guessFeedPersonalized(stateJson) }.getOrDefault(com.hongguotv.core.GuessFeedPage(emptyList(), false, 1, 0))
+
     /**
      * 从首页信标「再进放映」时把池旋转到「第一部没看过的剧」打头，看过的整体挪到队尾。
      *
@@ -4608,6 +4649,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast("默认倍速 · ${PlaybackSpeed.label(library.playbackSpeed)}")
     }
 
+    /** 倍速滑块拖动时的静默实时预览：只落盘，不弹 toast，避免逐档刷屏。 */
+    fun previewSpeed(value: Float) {
+        library.playbackSpeed = PlaybackSpeed.normalize(value)
+    }
+
+    /** 倍速滑块关闭时刷新设置页快照 + 弹一次确认 toast。 */
+    fun commitSpeed() {
+        _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
+        toast("默认倍速 · ${PlaybackSpeed.label(library.playbackSpeed)}")
+    }
+
+    /**
+     * 数值滑块（不透明度/字号/时间窗等）关闭时统一刷新设置页快照。
+     * 逐档预览走各 setter 的 silent=true，只落盘不刷 toast；关闭时刷新一次，
+     * 让 SettingRow 右侧数值显示更新为最新档位（滑块内部已实时显示 format，无需逐档重组）。
+     */
+    fun commitSliderSetting() {
+        touchSettings()
+    }
+
     fun setAutoNext(value: Boolean) {
         library.autoNext = value
         toast(if (value) "自动连播已开启" else "自动连播已关闭")
@@ -4641,22 +4702,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (value) "焦点弹幕已开启" else "焦点弹幕已关闭")
     }
 
-    fun setDanmakuWindowSec(value: Int) {
+    /** [silent] 用于滑块逐档预览：只落盘不弹 toast，关闭滑块时由 [commitSliderSetting] 统一刷新。 */
+    fun setDanmakuWindowSec(value: Int, silent: Boolean = false) {
         library.danmakuWindowSec = value
-        touchSettings()
-        toast("统计时间窗 · ${value} 秒")
+        if (!silent) {
+            touchSettings()
+            toast("统计时间窗 · ${value} 秒")
+        }
     }
 
-    fun setDanmakuFocusThreshold(value: Int) {
+    fun setDanmakuFocusThreshold(value: Int, silent: Boolean = false) {
         library.danmakuFocusThreshold = value
-        touchSettings()
-        toast("焦点触发 · ${DanmakuPrefs.focusThresholdLabel(value)}")
+        if (!silent) {
+            touchSettings()
+            toast("焦点触发 · ${DanmakuPrefs.focusThresholdLabel(value)}")
+        }
     }
 
-    fun setDanmakuHoldSteps(value: Int) {
+    fun setDanmakuHoldSteps(value: Int, silent: Boolean = false) {
         library.danmakuHoldSteps = value
-        touchSettings()
-        toast("定格时长 · ${DanmakuPrefs.holdLabel(value)}")
+        if (!silent) {
+            touchSettings()
+            toast("定格时长 · ${DanmakuPrefs.holdLabel(value)}")
+        }
     }
 
     fun setDanmakuCommentFocus(value: Boolean) {
@@ -4671,10 +4739,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast("焦点字号 · ${DanmakuPrefs.focusScaleLabel(value)}")
     }
 
-    fun setDanmakuFocusSlots(value: Int) {
+    fun setDanmakuFocusSlots(value: Int, silent: Boolean = false) {
         library.danmakuFocusSlots = value
-        touchSettings()
-        toast("同屏焦点 · ${DanmakuPrefs.focusSlotsLabel(value)}")
+        if (!silent) {
+            touchSettings()
+            toast("同屏焦点 · ${DanmakuPrefs.focusSlotsLabel(value)}")
+        }
     }
 
     fun setDanmakuFocusPosition(value: Int) {
@@ -4899,24 +4969,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- 弹幕细化 ----
 
-    fun setDanmakuOpacity(value: Int) {
+    /** 滑块逐档预览：只落盘不弹 toast，关闭滑块时由 [commitSliderSetting] 统一刷新快照。 */
+    fun setDanmakuOpacity(value: Int, silent: Boolean = false) {
         library.danmakuOpacity = value
-        toast("弹幕不透明度 · ${library.danmakuOpacity}%")
+        if (!silent) toast("弹幕不透明度 · ${library.danmakuOpacity}%")
     }
 
-    fun setDanmakuFont(value: Int) {
+    fun setDanmakuFont(value: Int, silent: Boolean = false) {
         library.danmakuFont = value
-        toast("弹幕字号 · ${DanmakuPrefs.fontLabel(library.danmakuFont)}")
+        if (!silent) toast("弹幕字号 · ${DanmakuPrefs.fontLabel(library.danmakuFont)}")
     }
 
-    fun setDanmakuSpeed(value: Int) {
+    fun setDanmakuSpeed(value: Int, silent: Boolean = false) {
         library.danmakuSpeed = value
-        toast("弹幕速度 · ${DanmakuPrefs.speedLabel(library.danmakuSpeed)}")
+        if (!silent) toast("弹幕速度 · ${DanmakuPrefs.speedLabel(library.danmakuSpeed)}")
     }
 
-    fun setDanmakuRows(value: Int) {
+    fun setDanmakuRows(value: Int, silent: Boolean = false) {
         library.danmakuRows = value
-        toast("弹幕行数 · ${library.danmakuRows} 行")
+        if (!silent) toast("弹幕行数 · ${library.danmakuRows} 行")
     }
 
     fun setDanmakuColor(value: Int) {
@@ -4991,6 +5062,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setSeekStep(seconds: Int) {
         extras.seekStepSeconds = seconds
         toast("快进步长 · $seconds 秒")
+    }
+
+    /** 快进步长滑块静默预览：只落盘，关闭时再 toast。 */
+    fun previewSeekStep(seconds: Int) {
+        extras.seekStepSeconds = seconds
+        _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
     }
 
     /** 启动自动播放只消费一次：一次开机内返回首页不会重播。 */
@@ -5070,13 +5147,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             collected.size < STARTUP_FIRST_PAGE_TAKE &&
             page < startPage + CONSUME_FEED_MAX_PAGES
         ) {
-            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
-            val items = pageData?.items ?: emptyList()
-            freshForFeed(items)
-                .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-                .forEach { collected.putIfAbsent(it.id, it) }
-            emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
-            reachedEnd = pageData?.hasMore == false
+            // 开机推荐放映同样接入 guessFeed，与信标/后台补齐共用同一会话。
+            val result = recommendPage(page)
+            result.items.forEach { collected.putIfAbsent(it.id, it) }
+            emptyPages = if (result.items.isEmpty()) emptyPages + 1 else 0
+            reachedEnd = !result.hasMore
             page++
             if (emptyPages >= 2 || reachedEnd) break
         }
@@ -5176,15 +5251,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             collected.size < STARTUP_TARGET_CANDIDATES &&
             page < startPage + INDICATOR_FEED_MAX_PAGES
         ) {
-            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
-            val items = pageData?.items ?: emptyList()
-            freshForFeed(items)
-                .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-                .forEach { collected.putIfAbsent(it.id, it) }
+            // 推荐放映接入 main.js guessFeed（猜你喜欢），与开机/后台补齐共用同一 guess 会话。
+            val result = recommendPage(page)
+            result.items.forEach { collected.putIfAbsent(it.id, it) }
             page++
             // 空页不立即判死：偶发空页不代表到底，连续两页真空才停。
-            emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
-            reachedEnd = pageData?.hasMore == false
+            emptyPages = if (result.items.isEmpty()) emptyPages + 1 else 0
+            reachedEnd = !result.hasMore
             if (emptyPages >= 2 || reachedEnd) break
         }
         if (reachedEnd) {
@@ -5206,10 +5279,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // ③ 首次安装、内存池为空：这是唯一允许从流头发起的场景；拉完把游标推到第 2 页，
         // 下次进来就接着往下走，不会再从头重置会话。
-        val firstPage = runCatching { repository.feed(1, "startup").items }
-            .getOrDefault(emptyList())
-            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-            .distinctBy { it.id }
+        val firstPage = recommendPage(1).items.distinctBy { it.id }
         if (firstPage.isNotEmpty()) {
             pager.nextPage = 2
             feedCursor.save(2)
@@ -5271,11 +5341,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 nextPage < startPage + STARTUP_FEED_PAGES
             ) {
                 if (!isActive) return@launch
-                val pageData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
-                val items: List<Series> = freshForFeed(pageData?.items ?: emptyList())
+                // 后台补齐同样走 guessFeed，与开机/信标共享会话与去重窗口。
+                val result = recommendPage(nextPage)
+                val items: List<Series> = result.items
                 items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) fresh.putIfAbsent(it.id, it) }
                 emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
-                reachedEnd = pageData?.hasMore == false
+                reachedEnd = !result.hasMore
                 nextPage++
                 if (emptyPages >= 2 || reachedEnd) break
             }
@@ -5284,8 +5355,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 所以下次开机看到的第一屏一定是他没见过的。代价是 1 次 feed + 最多 6 次 detail，
             // 全部在后台跑，不影响当前播放，也不占起播门控。
             if (!reachedEnd && isActive) {
-                val peekData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
-                val peekRaw = peekData?.items ?: emptyList()
+                val peekRaw = recommendPage(nextPage).items
                 if (peekRaw.isNotEmpty()) {
                     val targets = peekRaw
                         .filter { it.id.isNotBlank() }
@@ -5769,8 +5839,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
                 // 去重只在进入放映时统一做，会话内保持翻页顺畅。
                 val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
-                    val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
-                    (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
+                    // 推荐走 guessFeed（猜你喜欢），与开机/信标/后台补齐同一会话。
+                    // 无限滑保留原始 items 不做可播过滤（翻页语义是「继续往下」）。
+                    val seen = swipedStore.recentIds()
+                    val gp = runCatching { repository.guessFeed(page, seen) }.getOrNull()
+                    if (gp != null) {
+                        gp.items to gp.hasMore
+                    } else {
+                        val fb = runCatching { repository.feed(page, "guess") }.getOrNull()
+                        (fb?.items ?: emptyList()) to (fb?.hasMore ?: false)
+                    }
                 } else {
                     val type = category.contentType ?: return@launch
                     val pageData = runCatching { repository.home(page, type) }.getOrNull()
@@ -5874,9 +5952,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
     }
 
-    fun setPosterColumns(value: Int) {
+    fun setPosterColumns(value: Int, silent: Boolean = false) {
         extras.posterColumns = value
-        toast(if (value == 0) "海报列数 · 自动" else "海报列数 · 每行 $value 部")
+        if (!silent) toast(if (value == 0) "海报列数 · 自动" else "海报列数 · 每行 $value 部")
     }
 
     fun setVideoInfoMode(value: Int) {
