@@ -5,7 +5,9 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 
 /** 脚本未返回 referer 时的兜底值，保持改动前行为。 */
 private const val DEFAULT_REFERER = "https://novel.snssdk.com/"
@@ -20,9 +22,12 @@ class RemoteVideo(
     val info: StreamInfo,
     private val chunkBytes: Int = 2*1024*1024,
     private val aheadBytes: Long = 8*1024*1024L,
+    /** 离线播放：本地已解密的明文 MP4。非空时所有 range 读取走本地文件，不联网。 */
+    private val localFile: File? = null,
 ): Closeable {
     @Volatile private var closed=false
     private val calls=mutableSetOf<Call>()
+    @Volatile private var localRaf: RandomAccessFile? = null
     /** 视频轨道显示宽高，来自 MP4 tkhd（与 ExoPlayer 上报同源）。prepare() 之后才可用，懒解析一次。 */
     private var parsedSize: Pair<Int,Int>? = null
     @get:Synchronized val videoSize: Pair<Int,Int> get() {
@@ -63,6 +68,24 @@ class RemoteVideo(
     private fun range(start: Long,end: Long,maxAttempts: Int = 3): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
+        val local = localFile
+        if (local != null) {
+            synchronized(calls) {
+                if (closed) throw IOException("播放请求已取消")
+                if (localRaf == null) localRaf = RandomAccessFile(local, "r")
+            }
+            val raf = localRaf ?: throw IOException("本地缓存文件无法打开")
+            val full = local.length()
+            val last = minOf(end, full - 1)
+            if (last < start) throw IOException("本地缓存文件读取范围无效")
+            val size = (last - start + 1).toInt()
+            val bytes = ByteArray(size)
+            synchronized(raf) {
+                raf.seek(start)
+                raf.readFully(bytes)
+            }
+            return Range(bytes, full)
+        }
         val builder=Request.Builder().url(info.url)
             .header("User-Agent", info.headers["User-Agent"] ?: info.headers["user-agent"] ?: VendorConstants.VIDEO_UA)
             .header("Referer", info.referer?.takeIf { it.isNotBlank() } ?: DEFAULT_REFERER)
@@ -362,5 +385,7 @@ class RemoteVideo(
         synchronized(lock) { closed=true; lock.notifyAll() }
         aheadThread?.interrupt()
         synchronized(calls) { closed=true; calls.toList().forEach { it.cancel() }; calls.clear() }
+        runCatching { localRaf?.close() }
+        localRaf = null
     }
 }

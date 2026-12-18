@@ -142,6 +142,15 @@ class HongguoJsContent(
             ?: 0.0
         val rating = if (parsedScore in 0.0..10.0) parsedScore else 0.0
         val heatText = drama.optString("heat").take(16)
+        // 收藏文案：脚本若在详情里下发（不同字段名）就一并透传，供详情/首页展示；缺失时为空。
+        val favoriteText = listOf(
+            "favoriteText", "favorites", "favoriteCount", "favoriteNum",
+            "collectCount", "collectNum", "collectText",
+        )
+            .map { drama.optString(it).trim() }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+            .take(16)
         return Detail(
             series = series,
             episodes = episodes,
@@ -149,6 +158,7 @@ class HongguoJsContent(
             sameName = emptyList(),
             social = SeriesSocial(
                 rating = rating,
+                favoriteText = favoriteText,
                 heatText = heatText,
             ),
             // 脚本 2026.11.26 起在 detail 里下发 actors；旧脚本没有该字段，
@@ -431,19 +441,9 @@ class HongguoJsContent(
             }
             // 官方运营角标（爆剧/上新等）+ 榜单名次 + 热度。脚本已下发，旧版脚本缺字段时得到空值，
             // UI 自动隐藏对应标签，不影响其它来源（历史收藏/备份）的 Series。
-            val parsedBadge = drama.optJSONObject("tagInfo")?.let { t ->
-                val colors = t.optJSONArray("bgColor")
-                DramaBadge(
-                    text = t.optString("text"),
-                    textColor = t.optString("textColor"),
-                    bgColors = if (colors == null) emptyList() else
-                        (0 until colors.length()).map { colors.optString(it) }.filter { it.isNotBlank() },
-                )
-            }
-            // 角标完全信任脚本下发的 tagInfo（文字 + bgColor + textColor）。
-            // 服务端早已下发「新剧/爆剧」的文字和颜色，JS 负责把颜色归一化为 #AARRGGBB，
-            // 这里只做忠实解析，不做任何按文案猜颜色的兜底。
-            val badgeInfo = parsedBadge ?: DramaBadge()
+            // 角标完全信任脚本下发的 tagInfo（文字 + bgColor + textColor），与剧场等其它海报
+            // 数据源共用同一套解析，确保「有真实角标才显示、没有就是空」全端一致。
+            val badgeInfo = parseBadgeInfo(drama)
             val rank = drama.optInt("rank", 0).coerceAtLeast(0)
             // 三个字段名都见过：脚本透传 heat，部分接口叫 heatValue / hotValue。
             val heat = drama.optString("heat")
@@ -502,7 +502,25 @@ class HongguoJsContent(
             } else sorted
         }
 
-        /** drama 数组 → Series 列表；[accept] 在映射前按官方字段过滤（如搜索类型）。 */        internal fun JSONArray?.mapDramas(
+        /**
+         * 从脚本下发的运营角标对象解析 [DramaBadge]，全端海报数据源共用。
+         * 字段名为 tagInfo（详情/分类/feed 的 drama，以及剧场 item 均同构）：text + bgColor[] + textColor。
+         * 只忠实解析脚本真实下发的内容，没有 tagInfo 或文字为空时一律返回空角标，UI 据此隐藏——
+         * 绝不按文案/题材伪造角标。JS 侧已把颜色归一化为 #AARRGGBB。
+         */
+        internal fun parseBadgeInfo(json: JSONObject): DramaBadge {
+            val t = json.optJSONObject("tagInfo") ?: return DramaBadge()
+            val colors = t.optJSONArray("bgColor")
+            return DramaBadge(
+                text = t.optString("text"),
+                textColor = t.optString("textColor"),
+                bgColors = if (colors == null) emptyList() else
+                    (0 until colors.length()).map { colors.optString(it) }.filter { it.isNotBlank() },
+            )
+        }
+
+        /** drama 数组 → Series 列表；[accept] 在映射前按官方字段过滤（如搜索类型）。 */
+        internal fun JSONArray?.mapDramas(
             accept: (JSONObject) -> Boolean = { true },
             typeOverride: ContentType? = null,
         ): List<Series> {
@@ -590,17 +608,20 @@ class HongguoJsContent(
         }
 
         /**
-         * 榜单 id 解析：先查固定表，查不到再按榜名兜底。
+         * 榜单 id 解析：固定表 → 榜名兜底 → 系列剧按官方实际分组兜底。
          *
-         * 三段式而不是「按后缀猜」——官方 id 命名不统一：综合推荐是 `ranklist_hot_sc`，
+         * 不「按后缀猜」——官方 id 命名不统一：综合推荐是 `ranklist_hot_sc`，
          * 漫剧推荐却是 `comic_series_hot_rank`，综合热播又多了 `_sc` 后缀。
          * 旧实现用 `endsWith("hot_play")` 挑热播，综合组匹配不上就退回列表首项，
-         * 于是「综合」长期显示的是推荐榜。固定表 + 名字兜底不会错位，
-         * 官方未来换 id 也能靠「真人剧·热播榜」这种名字自愈。
+         * 于是「综合」长期显示的是推荐榜。固定表 + 名字兜底不会错位。
+         *
+         * 系列剧是例外：官方 series_album 组用自有 sub id，并不下发固定表里的
+         * series_album_hot_sc / series_album_new_rank，前两步都可能落空；故额外
+         * 对该组按官方实际返回取条目，保证这个后加剧种也能加载。
          */
         internal fun resolveBoardId(boards: JSONArray, board: RankBoard, kind: RankKind): String? {
             val prefix = "hongguo-app:${board.jsGroup}:"
-            // 1) 固定表命中且确实存在于当前返回里
+            // 1) 固定表命中且确实存在于当前返回里（官方 id 与本地一致时优先，零回归）
             kind.boardId(board.jsGroup)?.let { pinned ->
                 val full = prefix + pinned
                 for (index in 0 until boards.length()) {
@@ -613,6 +634,34 @@ class HongguoJsContent(
                 val id = item.optString("id")
                 if (!id.startsWith(prefix)) continue
                 if (item.optString("name").endsWith(kind.label)) return id
+            }
+            // 3) 系列剧专用兜底：官方 series_album 组的 sub id 不走本地固定表命名，前两步
+            //    都可能落空。只对该组按官方实际返回取条目：名字含关键字优先，再按顺序兜底
+            //    （推荐取首个、新季取第二个）。仅 SERIES 生效，组为空照旧返回 null 不串榜。
+            if (board == RankBoard.SERIES) {
+                val group = JSONArray()
+                for (index in 0 until boards.length()) {
+                    val item = boards.optJSONObject(index) ?: continue
+                    if (item.optString("id").startsWith(prefix)) group.put(item)
+                }
+                if (group.length() > 0) {
+                    val keyword = when (kind) {
+                        RankKind.RECOMMEND -> "推荐"
+                        RankKind.NEW_SEASON -> "新季"
+                        else -> ""
+                    }
+                    if (keyword.isNotEmpty()) {
+                        for (index in 0 until group.length()) {
+                            val item = group.optJSONObject(index) ?: continue
+                            if (item.optString("name").contains(keyword)) return item.optString("id")
+                        }
+                    }
+                    val order = if (kind == RankKind.NEW_SEASON) 1 else 0
+                    if (order < group.length()) {
+                        val id = group.optJSONObject(order)?.optString("id").orEmpty()
+                        if (id.isNotBlank()) return id
+                    }
+                }
             }
             return null
         }
@@ -687,6 +736,9 @@ class HongguoJsContent(
                         .ifBlank { row.optString("hotValue") }
                         .take(24),
                     rank = row.optInt("rank", 0).coerceAtLeast(0),
+                    // 剧场 item 与 drama 同构都带 tagInfo：补上与其它海报一致的运营角标解析，
+                    // 有真实角标才显示，没有则为空（UI 自动隐藏）。
+                    badgeInfo = parseBadgeInfo(row),
                 ))
             }
             val hasMore = page.optBoolean("hasMore")

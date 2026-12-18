@@ -119,12 +119,21 @@ internal object PlaybackDiagnostics {
     }
 
     private fun recordLocked(name: String, detail: String, fields: Map<String, Any?>) {
-        val file = sessionFile ?: return
-        val context = appContext
+        val context = appContext ?: return
+        // UI 交互埋点（评论/账号）：即使当前没有活跃播放会话也要落盘，否则从「我的」页
+        // 或首帧未就绪时点按钮，事件会被丢弃、无法定位「点了没反应」。这类事件写固定文件。
+        val uiEvent = name == "COMMENT_UI" || name == "ACCOUNT_UI"
+        val file = sessionFile ?: if (uiEvent) {
+            val dir = File(context.filesDir, "playback-diagnostics")
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, "ui-events.log")
+        } else {
+            return
+        }
         val enriched = LinkedHashMap<String, Any?>()
         enriched.putAll(fields)
         if (name in setOf("PLAYER_STATE", "PLAYER_ERROR", "EPISODE_TRANSITION", "QUEUE_START", "QUEUE_READY", "PLAYER_RELEASE", "PLAYBACK_HEARTBEAT", "DETAIL_OPEN", "DETAIL_FAIL")) {
-            if (context != null) enriched["memory"] = memorySnapshot(context)
+            enriched["memory"] = memorySnapshot(context)
         }
         appendTo(file, name, detail, enriched)
         if (file.length() > MAX_BYTES) {
@@ -170,7 +179,7 @@ internal object PlaybackDiagnostics {
 
     private fun rotate(dir: File?) {
         if (dir == null || !dir.exists()) return
-        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".log") }
+        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".log") && it.name != "ui-events.log" }
             ?.sortedByDescending { it.lastModified() }.orEmpty()
         files.drop(MAX_FILES).forEach { it.delete() }
     }

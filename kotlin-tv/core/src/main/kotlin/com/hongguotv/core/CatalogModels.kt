@@ -72,9 +72,10 @@ data class Series(
          * 待上线剧 remark 是预约文案、没有数字集数，此时返回空串，交由预约角标自己显示。
          */
         private fun badgeFromCount(o: JSONObject): String {
-            val n = o.optString("totalEpisode").toIntOrNull()
-                ?: o.optString("episodeCount").toIntOrNull()
-                ?: Regex("(\\d{1,4})\\s*集").find(o.optString("remark"))?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val n = o.optString("totalEpisode").toLongOrNull()?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
+                ?: o.optString("episodeCount").toLongOrNull()?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
+                ?: Regex("(\\d+)\\s*集").find(o.optString("remark"))?.groupValues?.getOrNull(1)
+                    ?.toLongOrNull()?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
             return if (n != null && n > 0) "全 $n 集" else ""
         }
     }

@@ -71,6 +71,8 @@ data class HomeState(
 
 data class TheaterState(
     val type: ContentType = ContentType.SHORT,
+    /** true=「找剧」综合口径（不按剧种过滤，type 传 null）；false=按 type 过滤。 */
+    val comprehensive: Boolean = false,
     val groups: List<TheaterFilterGroup> = emptyList(),
     val selection: Map<String, String> = emptyMap(),
     val items: List<Series> = emptyList(),
@@ -86,8 +88,8 @@ data class TheaterState(
 data class RankingState(
     /** 内容类型：综合 / 真人剧 / 漫剧 / AI剧。 */
     val board: RankBoard = RankBoard.TOTAL,
-    /** 榜单口径：热播 / 推荐 / 新剧 / 臻果。 */
-    val kind: RankKind = RankKind.HEAT,
+    /** 榜单口径：推荐 / 热播 / 新剧 / 预约 / 热搜 / 臻果 / 追更 / 必看 / 收藏。默认推荐榜（对齐参考图）。 */
+    val kind: RankKind = RankKind.RECOMMEND,
     val items: List<Series> = emptyList(),
     val heat: Map<String, String> = emptyMap(),
     val page: Int = 1,
@@ -270,6 +272,18 @@ data class SettingsSnapshot(
     /** 启动落地目标：内置 tab 名 / RECOMMEND / SEARCH / CAST / shortcut:<id>。 */
     val startupTarget: String = "HOME",
     val seamlessPlayback: Boolean = false,
+    /** 返回桌面自动进入画中画。 */
+    val autoPictureInPicture: Boolean = false,
+    /** 后台播放（息屏听剧）。 */
+    val backgroundPlayback: Boolean = false,
+    /** 竖屏默认隐藏状态栏。 */
+    val portraitHideStatusBar: Boolean = false,
+    /** 长按画面/下滑锁定的加速倍率（2×/3×）。 */
+    val longPressSpeed: Float = 2f,
+    /** 横屏手势配置：左/中/右三栏上下滑动与横向滑动。 */
+    val playerGestures: com.hongguotv.nativeapp.PlayerGestureSettings = com.hongguotv.nativeapp.PlayerGestureSettings(),
+    /** 单击/双击画面的动作配置。默认单击切换播控、双击暂停/播放。 */
+    val tapGestures: com.hongguotv.nativeapp.TapGestureSettings = com.hongguotv.nativeapp.TapGestureSettings(),
     /** 自动降低分辨率：非 8 对齐的 1080p 档自动降到低分辨率，默认关闭。 */
     val autoDowngradeNonAligned: Boolean = false,
     val seekStepSeconds: Int = 10,
@@ -416,6 +430,8 @@ data class SleepTimerUiState(
     val summaryText: String = "",
     /** 右上角临界倒计时文案：分钟<=60s 逐秒到 0、集数<=3 逐集，其余为空（不常驻）。 */
     val countdownText: String = "",
+    /** 定时面板里显示的实时剩余（全程可见）：分钟「X 分 Y 秒」、集数「还剩 N 集」。 */
+    val remainingText: String = "",
     val active: Boolean = false,
 ) {
     val badgeOn: Boolean get() = active
@@ -463,6 +479,8 @@ data class UpcomingState(
 data class NewDramaState(
     /** 当前子标签：0=新剧推荐，1=上新日历，2=新剧预约。 */
     val subTab: Int = 0,
+    /** 新剧推荐的受众筛选：0=全部，1=男频，2=女频（UI 顺序；映射到 NewSeriesGender）。 */
+    val genderIndex: Int = 0,
     /**
      * 页面是否已完成过至少一次首屏加载（任一标签请求成功即置位，含空数据的成功）。
      * 对齐排行榜 items 非空的首屏判定，但更稳：接口返回空列表时也不会永远卡在「正在整理页面」。
@@ -505,6 +523,12 @@ data class AppState(
     val loginRequired: Int = 0,
     /** 触发登录弹窗时附带的说明文案。 */
     val loginMessage: String = "",
+    /**
+     * 全局账号面板开关。放 VM 而非 UI 局部 remember：账号入口分布在 MINE/日历/新剧/预约
+     * 等多个 tab，切 tab 会重建局部 remember，出现「回调置 true、根层读 false」的脱节，
+     * 面板永远打不开。VM 单例 StateFlow 写入即重组、读取同源，彻底根治。
+     */
+    val accountSheetOpen: Boolean = false,
     /** 设置项被改写时自增，让设置页快照重新计算。 */
     val settingsRevision: Int = 0,
     /** 界面整体缩放百分比，100 为原尺寸。主题层订阅它以即时重组整棵视图树。 */

@@ -86,6 +86,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     fun unhideAll() { hiddenIds = emptySet() }
     fun rememberSearch(query: String, type: ContentType) { searchRows = SearchHistory.remember(searchRows, query, type) }
     fun clearSearches() { searchRows = emptyList() }
+    fun removeSearch(query: String) { searchRows = searchRows.filterNot { it.query == query } }
     fun removeHistory(id: String) {
         historyRows = historyRows.filterNot { it.series.id == id }
         progressById.remove(id)

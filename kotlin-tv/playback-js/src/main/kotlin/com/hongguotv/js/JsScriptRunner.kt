@@ -180,7 +180,41 @@ class JsScriptRunner(
      * 导出面（HongguoAPI 的 33 个键）与未包裹时逐字节一致，已在 Node vm 下验证。
      */
     private fun wrapInIife(source: String): String =
-        "(function(g){\n$source\nif(typeof HongguoApp!=='undefined')g.HongguoApp=HongguoApp;\n})(globalThis);"
+        "(function(g){\n${patchScript(source)}\nif(typeof HongguoApp!=='undefined')g.HongguoApp=HongguoApp;\n})(globalThis);"
+
+    /**
+     * 宿主侧脚本补丁：放行「系列剧」(series_album) 榜单分组。
+     *
+     * 官方热更脚本(v1.0.46 实测)的 rankingBoards() 白名单只认 4 个分组，spider.rankings()
+     * 的正则也不含 series_album，导致本 App 内置的「系列剧」剧种签永远拿不到榜单数据——
+     * 即使 Kotlin 侧 resolveBoardId 造出 id，也会被脚本判 INVALID_BOARD。数据源头在远程脚本，
+     * App 侧无法改服务端，故在源码编译前对这两处白名单做精确字符串补丁。
+     *
+     * 每处都做「命中才替换、找不到就跳过」的容错：脚本哪天官方自己放行了，替换自然落空，
+     * 不会重复插入；脚本结构大改导致字符串对不上时也只是补丁失效（系列剧仍无数据），
+     * 绝不让整份脚本编译失败、拖垮其它榜单。补丁内容固定，bytecode 缓存键含脚本摘要，
+     * 脚本一变缓存自动失效，无需额外版本号。
+     */
+    private fun patchScript(source: String): String {
+        var patched = source
+        // ① rankingBoards() 的分组白名单：补上 series_album。
+        val groupWhitelist = "['all', 'human', 'comic_series_rank', 'ai_playlet']"
+        if (patched.contains(groupWhitelist)) {
+            patched = patched.replace(
+                groupWhitelist,
+                "['all', 'human', 'comic_series_rank', 'ai_playlet', 'series_album']",
+            )
+        }
+        // ② spider.rankings() 的 boardId 正则：补上 series_album。
+        val idRegex = "(all|human|comic_series_rank|ai_playlet)"
+        if (patched.contains(idRegex)) {
+            patched = patched.replace(
+                idRegex,
+                "(all|human|comic_series_rank|ai_playlet|series_album)",
+            )
+        }
+        return patched
+    }
 
     /**
      * 三段式调用：注入参数 → 执行 async 导出（evaluate 内部等 Promise 落定）→ 取回 JSON。

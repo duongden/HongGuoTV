@@ -468,10 +468,21 @@ class HongguoJsAccount(
             val row = rows.optJSONObject(index) ?: continue
             row.toOfficialComment()?.let { items += it }
         }
+        val parsedTotal = optInt("total", items.size)
+        val parsedHasMore = optBoolean("hasMore")
+        // 官方评论接口对游客/未登录把 common_list_info.total 固定返回 1000（占位假值），
+        // 于是每部剧、每集都显示「共 1000 条」，明显失真。这里做保守兜底：只有 total 恰为
+        // 这个可疑值、实际返回条数又远小于它、且已明确没有下一页时，才改用实际条数。
+        // 真实上千条评论的剧第一页只回十几条且 hasMore=true，不会被误改。
+        val total = if (parsedTotal == 1000 && !parsedHasMore && items.size < 1000) {
+            items.size
+        } else {
+            parsedTotal
+        }
         return OfficialCommentPage(
             items = items,
-            total = optInt("total", items.size),
-            hasMore = optBoolean("hasMore"),
+            total = total,
+            hasMore = parsedHasMore,
             nextCursor = optString("nextCursor"),
         )
     }

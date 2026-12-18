@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -1057,6 +1058,7 @@ class DanmakuView(
     }
 
     /** 用放大的 hotFill/hotOutline 烤字；局部 Paint 不碰共享状态。 */
+    @SuppressLint("Range") // android.graphics.Paint.alpha 合法范围是 0..255，lint 此处误判为 0..1
     private fun bakeHot(text: String, color: Int): Bitmap {
         val stroke = hotOutline.strokeWidth
         val fill = Paint(hotFill).apply { this.color = color; alpha = 255 }

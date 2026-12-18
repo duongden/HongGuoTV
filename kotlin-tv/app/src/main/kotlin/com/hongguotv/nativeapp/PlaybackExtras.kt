@@ -33,6 +33,61 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getBoolean(KEY_SEAMLESS, false)
         set(value) { prefs.edit().putBoolean(KEY_SEAMLESS, value).apply() }
 
+    /** 返回桌面时自动进入画中画（小窗继续播放）。 */
+    var autoPictureInPicture: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PIP, false)
+        set(value) { prefs.edit().putBoolean(KEY_AUTO_PIP, value).apply() }
+
+    /** 后台播放（息屏听剧）：切到后台/锁屏时继续播放声音，并显示通知栏与锁屏播控。 */
+    var backgroundPlayback: Boolean
+        get() = prefs.getBoolean(KEY_BACKGROUND_PLAYBACK, false)
+        set(value) { prefs.edit().putBoolean(KEY_BACKGROUND_PLAYBACK, value).apply() }
+
+    /** 竖屏播放时默认隐藏状态栏（可双指捏合临时切换沉浸模式）。 */
+    var portraitHideStatusBar: Boolean
+        get() = prefs.getBoolean(KEY_PORTRAIT_HIDE_STATUS, false)
+        set(value) { prefs.edit().putBoolean(KEY_PORTRAIT_HIDE_STATUS, value).apply() }
+
+    /**
+     * 长按画面（及长按下滑锁定）的加速倍率：2× 或 3×，默认 2×。
+     * 只是本次长按/会话锁定的目标倍速，不改写用户的默认倍速设置。
+     */
+    var longPressSpeed: Float
+        get() = prefs.getFloat(KEY_LONG_PRESS_SPEED, 2f).takeIf { it in LONG_PRESS_SPEEDS } ?: 2f
+        set(value) { prefs.edit().putFloat(KEY_LONG_PRESS_SPEED, if (value in LONG_PRESS_SPEEDS) value else 2f).apply() }
+
+    /** 横屏手势配置：左/中/右三栏上下滑动与横向滑动的动作。 */
+    val playerGestures: PlayerGestureSettings
+        get() = PlayerGestureSettings.fromStored(
+            left = prefs.getString(KEY_GESTURE_LEFT, null),
+            middle = prefs.getString(KEY_GESTURE_MIDDLE, null),
+            right = prefs.getString(KEY_GESTURE_RIGHT, null),
+            horizontal = prefs.getString(KEY_GESTURE_HORIZONTAL, null),
+        )
+
+    fun setPlayerGestures(next: PlayerGestureSettings) {
+        prefs.edit()
+            .putString(KEY_GESTURE_LEFT, next.leftVertical.key)
+            .putString(KEY_GESTURE_MIDDLE, next.middleVertical.key)
+            .putString(KEY_GESTURE_RIGHT, next.rightVertical.key)
+            .putString(KEY_GESTURE_HORIZONTAL, next.horizontal.key)
+            .apply()
+    }
+
+    /** 单击/双击画面的动作配置。 */
+    val tapGestures: TapGestureSettings
+        get() = TapGestureSettings.fromStored(
+            single = prefs.getString(KEY_TAP_SINGLE, null),
+            double = prefs.getString(KEY_TAP_DOUBLE, null),
+        )
+
+    fun setTapGestures(next: TapGestureSettings) {
+        prefs.edit()
+            .putString(KEY_TAP_SINGLE, next.singleTap.key)
+            .putString(KEY_TAP_DOUBLE, next.doubleTap.key)
+            .apply()
+    }
+
     /** 首页/剧场每行海报数，0 表示按屏幕宽度自动。 */
     var posterColumns: Int
         get() = prefs.getInt(KEY_POSTER_COLUMNS, 0).coerceIn(0, 8)
@@ -91,6 +146,18 @@ class PlaybackExtras(context: Context) {
         private const val KEY_REMOTE_MENU = "remoteMenuAction"
         private const val KEY_STARTUP_TARGET = "startupTarget"
         private const val KEY_SEAMLESS = "seamlessPlayback"
+        private const val KEY_AUTO_PIP = "autoPictureInPicture"
+        private const val KEY_BACKGROUND_PLAYBACK = "backgroundPlayback"
+        private const val KEY_PORTRAIT_HIDE_STATUS = "portraitHideStatusBar"
+        private const val KEY_LONG_PRESS_SPEED = "longPressSpeed"
+        /** 长按加速可选倍率：设置页与播放器提示共用，避免两处对不上。 */
+        val LONG_PRESS_SPEEDS = listOf(2f, 3f)
+        private const val KEY_GESTURE_LEFT = "gestureLeftVertical"
+        private const val KEY_GESTURE_MIDDLE = "gestureMiddleVertical"
+        private const val KEY_GESTURE_RIGHT = "gestureRightVertical"
+        private const val KEY_GESTURE_HORIZONTAL = "gestureHorizontal"
+        private const val KEY_TAP_SINGLE = "tapGestureSingle"
+        private const val KEY_TAP_DOUBLE = "tapGestureDouble"
         private const val KEY_POSTER_COLUMNS = "posterColumns"
         private const val KEY_HERO_SOURCE = "heroSource"
         private const val KEY_DANMAKU_COLOR = "danmakuColorMode"

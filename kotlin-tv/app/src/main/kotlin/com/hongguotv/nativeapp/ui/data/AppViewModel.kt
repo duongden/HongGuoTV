@@ -22,6 +22,7 @@ import com.hongguotv.core.Creator
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.Detail
+import com.hongguotv.core.OfficialCommentPage
 import com.hongguotv.core.JsAccount
 import com.hongguotv.core.JsContent
 import com.hongguotv.core.PhoneField
@@ -64,10 +65,12 @@ import com.hongguotv.nativeapp.ui.components.qrPngBytes
 import com.hongguotv.nativeapp.AppUpdateInstaller
 import com.hongguotv.nativeapp.BuildConfig
 import com.hongguotv.nativeapp.HeroSource
+import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
 import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.playbackStreamSource
 import com.hongguotv.nativeapp.ui.ComposeActivity
+import com.hongguotv.nativeapp.ui.mobile.MobileCommentTarget
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.js.JsRuntimeDiagnostics
 import com.hongguotv.nativeapp.ui.nav.CollectionKind
@@ -122,8 +125,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val repository = ContentRepository()
     val library = Library(app)
     val extras = PlaybackExtras(app)
+    /** 手机端离线缓存管理器（进程单例），供缓存页、下载设置与播放页加入缓存共用。 */
+    val downloadManager = MobileDownloadManager.get(app)
     private val prefs = app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
     private val accountPrefs = app.getSharedPreferences("compose-account-v1", Context.MODE_PRIVATE)
+    /**
+     * 是否曾经成功拉取过数据脚本。首次安装没有 JS，需要显示一次拉取引导；
+     * 之后即便脚本因更新/损坏需要重新下载，也静默进行，不再弹「拉取中」全屏界面。
+     */
+    private val everBootstrapped: Boolean get() = prefs.getBoolean("jsBootstrappedOnce", false)
     /** 云同步状态仓库：按账号隔离开关、墓碑与同步游标。 */
     private val syncStore = SyncStore(app)
     /**
@@ -196,6 +206,72 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(AppState(uiScale = library.uiScale))
     val state: StateFlow<AppState> = _state.asStateFlow()
+
+    /**
+     * 第一层评论弹框目标。放 VM 单例而非 UI 局部 remember：feed 切剧/切 tab 会重建组合，
+     * 局部 remember 写入与根层读取会脱节（点开几次后打不开）。VM 写入即重组、读写同源。
+     */
+    private val _commentSheet = MutableStateFlow<MobileCommentTarget?>(null)
+    val commentSheet: StateFlow<MobileCommentTarget?> = _commentSheet.asStateFlow()
+
+    fun openCommentSheet(target: MobileCommentTarget) {
+        PlaybackDiagnostics.event(
+            "COMMENT_UI",
+            "VM openCommentSheet series=${target.series.id} ep=${target.episodeId}",
+        )
+        _commentSheet.value = target
+    }
+
+    fun closeCommentSheet() {
+        PlaybackDiagnostics.event("COMMENT_UI", "VM closeCommentSheet")
+        _commentSheet.value = null
+    }
+
+    /**
+     * 沉浸式首页当前频道（推荐/真人剧/漫剧/AI剧）。放 VM 单例而非 UI 局部 remember：
+     * 底部 tab 切到剧场/我的再切回首页时，首页 Composable 会被 dispose 再重进，
+     * 局部 rememberSaveable 在同 Activity 内不保留 → 频道退回「推荐」。VM 持有则跨 tab 稳定。
+     * 直接复用 data 层的 StartupCategory（与 UI 标签一一对应、文案相同）。
+     */
+    private val _immersiveHomeChannel = MutableStateFlow(StartupCategory.RECOMMEND)
+    val immersiveHomeChannel: StateFlow<StartupCategory> = _immersiveHomeChannel.asStateFlow()
+
+    fun setImmersiveHomeChannel(category: StartupCategory) {
+        _immersiveHomeChannel.value = category
+    }
+
+    /**
+     * 首页视频流「记入观看历史」策略。手机端主题样式页可改，持久化到 prefs。
+     * 播放器通过 [feedHistoryPolicy] 实时读取；TV 端完全不读这个值（走 LEGACY 原行为）。
+     * 默认「播完第一集」：看完整第一集才记，避免刷一屏就堆一堆只看开头的新剧。
+     */
+    private val _feedHistoryPolicy = MutableStateFlow(
+        prefs.getString("feed_history_policy", null)
+            ?.let { FeedHistoryPolicy.fromKey(it) }
+            ?.takeIf { it != FeedHistoryPolicy.LEGACY }
+            ?: FeedHistoryPolicy.PLAY_5S
+    )
+    val feedHistoryPolicy: StateFlow<FeedHistoryPolicy> = _feedHistoryPolicy.asStateFlow()
+
+    fun setFeedHistoryPolicy(policy: FeedHistoryPolicy) {
+        if (policy == FeedHistoryPolicy.LEGACY) return
+        _feedHistoryPolicy.value = policy
+        prefs.edit().putString("feed_history_policy", policy.key).apply()
+    }
+
+    /**
+     * 沉浸式首页各频道上次刷到的页码（第几部剧）。放 VM 而非 UI 局部 remember：
+     * 局部用 rememberSaveable(channel) 作 key，切走再切回时旧 state 被销毁、新 state 归零，
+     * 各频道的刷剧位置留不住。这里按频道各存一份，切回来直接恢复到离开前那一部。
+     * 注意这里只记「第几部」；「第几集/播放秒数」按剧 id 存观看历史，恢复同一部后自动续上。
+     */
+    private val immersiveChannelPages = ConcurrentHashMap<StartupCategory, Int>()
+
+    fun savedImmersiveChannelPage(category: StartupCategory): Int = immersiveChannelPages[category] ?: 0
+
+    fun saveImmersiveChannelPage(category: StartupCategory, page: Int) {
+        immersiveChannelPages[category] = page
+    }
 
     /** 接口指示器状态：顶栏品牌灯与「设置 · 网络」共用。 */
     private val _apiStatus = MutableStateFlow(ApiStatusState())
@@ -349,6 +425,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val categoryPagers = ConcurrentHashMap<StartupCategory, FeedPager>()
     private val categoryLoadJobs = ConcurrentHashMap<StartupCategory, Job>()
+
+    // ---- 账号个性化「猜你喜欢」会话（TV/手机共用，三条取数路径共享同一 state 游标）----
+    /** 会话所属 owner：登录取稳定账号 key，未登录取固定游客串；变化即整段重置。 */
+    private var personalizedOwner: String = ""
+    /** main.js guessFeedPersonalized 返回的 state，原样回传续页；空表示首屏或缺导出降级。 */
+    private var personalizedStateJson: String = ""
+    private var personalizedHasMore: Boolean = true
+    /**
+     * 下拉刷新 / 脚本热更新后置位：下一次 recommendSlice 首屏必须 `reset=true` 清掉 JS 侧
+     * `gfp:state:v2:` 持久化会话。只清内存 state 不够——restore 会从旧 checkpoint 续页，
+     * 用户下拉刷新就"刷不动"（还是那批剧）。消费后清零。
+     */
+    private var recommendForceReset: Boolean = false
+    /** 取数同步锁：开机/信标/后台补齐/无限滑可能并发，必须串行共享同一 state 游标。 */
+    private val personalizedLock = Any()
     // 无限滑池对外：UI 订阅它拿到「可切剧列表」，随翻页实时变长。推荐池复用 startupCandidates，
     // 这三个是真人/漫剧/AI 各自的可切列表。
     private val _shortPool = MutableStateFlow<List<Series>>(emptyList())
@@ -457,7 +548,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (ready != null) {
             installScriptGateways(ready)
             startBoot()
+        } else if (everBootstrapped) {
+            // 非首次：脚本因更新/损坏暂时不可用，后台静默拉取，不再显示「拉取中」界面。
+            // 拉取期间 library 照常 loadAsync 进主界面；脚本门面在拉到后由 bootstrapScript 补装。
+            startBoot()
+            if (scriptBootstrapJob?.isActive != true) {
+                scriptBootstrapJob = viewModelScope.launch { bootstrapScript(silent = true) }
+            }
         } else {
+            // 真正首次：本地没有任何脚本，显示一次拉取引导。
             _state.update { it.copy(scriptSetup = ScriptSetupState(preparing = true)) }
             launchBootstrap()
         }
@@ -533,10 +632,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun launchBootstrap() {
         if (scriptBootstrapJob?.isActive == true) return
-        scriptBootstrapJob = viewModelScope.launch { bootstrapScript() }
+        scriptBootstrapJob = viewModelScope.launch { bootstrapScript(silent = false) }
     }
 
-    private suspend fun bootstrapScript() {
+    /**
+     * [silent]=true 表示非首次启动的静默重拉：全程不碰 scriptSetup，绝不弹「拉取中/失败」界面。
+     * 成功只负责把门面补装回 JsContent/JsAccount；失败留空，用户仍在正常主界面，下次启动再试。
+     */
+    private suspend fun bootstrapScript(silent: Boolean) {
         var attempt = 0
         while (true) {
             val outcome = scriptUpdater.check(force = true)
@@ -545,20 +648,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val js = HongguoJsStore.getOrNull(getApplication(), repository.http)
                 if (js != null) {
                     installScriptGateways(js)
-                    // 引导页保留到本地库加载完成（onReady 里收起），中间不会闪一帧空主界面。
-                    startBoot()
+                    // 记录「曾成功拉取过」，以后启动都走静默路径，不再显示拉取界面。
+                    prefs.edit().putBoolean("jsBootstrappedOnce", true).apply()
+                    if (!silent) {
+                        // 引导页保留到本地库加载完成（onReady 里收起），中间不闪空主界面。
+                        startBoot()
+                    }
                     return
                 }
             }
             attempt++
             if (attempt > SCRIPT_BOOTSTRAP_RETRIES) {
-                val message = bootstrapErrorText(
-                    (outcome as? ScriptUpdateOutcome.Failed)?.message ?: "数据脚本下载失败",
-                )
-                _state.update { it.copy(scriptSetup = ScriptSetupState(preparing = false, error = message)) }
+                if (!silent) {
+                    val message = bootstrapErrorText(
+                        (outcome as? ScriptUpdateOutcome.Failed)?.message ?: "数据脚本下载失败",
+                    )
+                    _state.update { it.copy(scriptSetup = ScriptSetupState(preparing = false, error = message)) }
+                }
                 return
             }
-            _state.update { it.copy(scriptSetup = ScriptSetupState(preparing = true)) }
+            if (!silent) _state.update { it.copy(scriptSetup = ScriptSetupState(preparing = true)) }
             delay(SCRIPT_BOOTSTRAP_RETRY_MS * attempt)
         }
     }
@@ -586,7 +695,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val custom = prefs.getString("dnsCustom", "")
         DnsSettings.update(provider, custom)
         // 并发档位在脚本门面加载前恢复，保证第一次脚本调用就按用户档位限流。
-        JsConcurrencySettings.set(prefs.getString("jsConcurrency", JsConcurrency.BALANCED.key))
+        // 首次启动按设备形态给默认值：手机端 SoC 强，默认进阶 6 路拉数据更快；
+        // TV 端 CPU 弱，维持均衡 4 路。用户手动设置过则以存储值为准，不再套默认。
+        val defaultConcurrency =
+            if (isTelevision) JsConcurrency.BALANCED.key else JsConcurrency.ADVANCED.key
+        JsConcurrencySettings.set(prefs.getString("jsConcurrency", defaultConcurrency))
     }
 
     fun setDnsProvider(key: String) {
@@ -1540,12 +1653,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 加载新剧推荐首屏/重试。不设受众筛选，固定用官方默认「全部」（cell_gender=2）。 */
+    /** 切换新剧推荐受众：0=全部，1=男频，2=女频。切后重新拉首屏。 */
+    fun setNewSeriesGender(index: Int) {
+        val target = index.coerceIn(0, 2)
+        if (_state.value.newDrama.genderIndex == target) return
+        _state.update { it.copy(newDrama = it.newDrama.copy(genderIndex = target)) }
+        loadNewSeries(reset = true)
+    }
+
+    /** 当前性别序号 → 脚本口径（cell_gender：2=全部/1=男频/0=女频）。 */
+    private fun currentNewSeriesGender(): com.hongguotv.core.NewSeriesGender = when (_state.value.newDrama.genderIndex) {
+        1 -> com.hongguotv.core.NewSeriesGender.MALE
+        2 -> com.hongguotv.core.NewSeriesGender.FEMALE
+        else -> com.hongguotv.core.NewSeriesGender.ALL
+    }
+
+    /** 加载新剧推荐首屏/重试。受众跟随 [NewDramaState.genderIndex]。 */
     fun loadNewSeries(reset: Boolean = false) {
         val current = _state.value.newDrama
-        // reset（重试）必须允许打断上一次仍在飞的加载。
+        // reset（重试/切受众）必须允许打断上一次仍在飞的加载。
         if (!reset && (current.loading || current.items.isNotEmpty())) return
-        val gender = com.hongguotv.core.NewSeriesGender.ALL
+        val gender = currentNewSeriesGender()
         val generation = ++newSeriesGeneration
         _state.update { it.copy(newDrama = it.newDrama.copy(loading = true, error = null)) }
         viewModelScope.launch {
@@ -1578,7 +1706,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadMoreNewSeries() {
         val current = _state.value.newDrama
         if (current.loading || current.loadingMore || !current.hasMore || current.items.isEmpty()) return
-        val gender = com.hongguotv.core.NewSeriesGender.ALL
+        val gender = currentNewSeriesGender()
         val nextPage = current.page + 1
         val generation = newSeriesGeneration
         viewModelScope.launch {
@@ -3079,8 +3207,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun freshForFeed(items: List<com.hongguotv.core.Series>): List<com.hongguotv.core.Series> = items
 
-    /** 推荐放映一页结果：items 已过滤到可播；hasMore 供游标到底判断。 */
-    private data class RecommendPage(val items: List<com.hongguotv.core.Series>, val hasMore: Boolean)
+    /** 推荐放映一页结果：items 已过滤到可播；hasMore 供游标到底判断；realPage 是 JS 会话真实页码。 */
+    private data class RecommendPage(
+        val items: List<com.hongguotv.core.Series>,
+        val hasMore: Boolean,
+        val realPage: Int,
+    )
 
     /**
      * 「开机推荐放映」「首页信标」「起播后台补齐」三条路径的统一取数入口
@@ -3094,24 +3226,136 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 返回 items 已过 [freshForFeed] 并过滤掉空 ID / 无分集的剧（拿不到就能播）。
      */
     private fun recommendPage(page: Int): RecommendPage {
-        val p = page.coerceAtLeast(1)
-        val seen = swipedStore.recentIds()
-        val result = runCatching { repository.guessFeed(p, seen) }.getOrNull()
-        val items: List<com.hongguotv.core.Series>
-        val hasMore: Boolean
-        if (result != null) {
-            items = result.items
-            hasMore = result.hasMore
-        } else {
-            val fallback = runCatching { repository.feed(p, "guess") }.getOrNull()
-            items = fallback?.items ?: emptyList()
-            hasMore = fallback?.hasMore == true
-        }
+        val slice = recommendSlice(page)
         return RecommendPage(
-            freshForFeed(items).filter { it.id.isNotBlank() && it.episodes.isNotEmpty() },
-            hasMore,
+            freshForFeed(slice.items).filter { it.id.isNotBlank() && it.episodes.isNotEmpty() },
+            slice.hasMore,
+            slice.realPage,
         )
     }
+
+    /**
+     * 推荐流取数核心：开机/信标/后台补齐（[recommendPage]）与无限滑（loadMore）共用，
+     * 保证三条路径共享同一段个性化会话，不串页。TV/手机两端都从这里取数。
+     *
+     * 首选账号个性化流：登录用账号 owner、未登录用固定游客串，二者都走个性化接口；
+     * 入参 state 原样回传上一页返回值即可续页。脚本缺导出/失败时门面层自动降级 guessFeed，
+     * 这里再兜一层普通 guessFeed / feed，确保无限流不中断。
+     *
+     * 返回**原始 items**（不过可播过滤）：无限滑需要「继续往下」的重叠页，过滤留到放映入口做。
+     */
+    /**
+     * 一次推荐取数的结果。[realPage] 是 JS 会话本次返回的**真实页码**（不是调用方自算的页码），
+     * 调用方必须用它记账（落盘游标 / pager.nextPage），否则会重演「双轨页码错位」。
+     */
+    private data class RecommendSlice(
+        val items: List<com.hongguotv.core.Series>,
+        val hasMore: Boolean,
+        val realPage: Int,
+    )
+
+    /**
+     * 推荐流**唯一**取数入口：开机/信标/后台补齐/无限滑全部走这里，共用同一段 JS 个性化会话。
+     *
+     * 页码真相源只有 JS state（main.js 用 `state.page` + `checkpoint`，并要求请求页 === 已建页+1），
+     * 调用方传入的 [pageHint] 只作为降级 guessFeed/feed 的兜底页码，**绝不再覆盖 JS state.page**。
+     *
+     * 三种起页方式（这是"每次从头刷 / 二次启动加载失败"的根治点）：
+     *  - [forceReset]=true（下拉刷新 / 切账号 / 脚本热更新）：`reset=true` 清服务端会话，从第 1 页重来；
+     *  - 首屏冷启动（内存 state 空、非 reset）：`restore=true`，JS 用它持久化的 `gfp:state:v2:` checkpoint
+     *    断点续页，不再无脑 `reset` 回第 1 页；无 checkpoint（首次安装）时 JS 自然从第 1 页起；
+     *  - 续页（内存 state 非空）：`state.page + 1`，并去掉 reset/restore，严格接续会话。
+     *
+     * 返回值带 [RecommendSlice.realPage]：调用方据此推进游标，与 JS 会话永远同一页。
+     */
+    private fun recommendSlice(
+        pageHint: Int,
+        forceReset: Boolean = false,
+    ): RecommendSlice {
+        val p = pageHint.coerceAtLeast(1)
+        val seen = swipedStore.recentIds()
+        val owner = currentRecommendOwner()
+
+        var state = ""
+        var reset = forceReset
+        synchronized(personalizedLock) {
+            // 账号切换 / 退出登录 → owner 变化：整段个性化会话重置，从第 1 页重来。
+            if (personalizedOwner != owner) {
+                personalizedOwner = owner
+                personalizedStateJson = ""
+                personalizedHasMore = true
+                reset = true
+            }
+            // 下拉刷新 / 脚本热更新置位：消费一次，强制清 JS 持久化会话。
+            if (recommendForceReset) {
+                reset = true
+                recommendForceReset = false
+            }
+            state = personalizedStateJson
+        }
+
+        val toSend = if (reset) {
+            initialRecommendState(owner, 1, seen)
+        } else if (state.isBlank()) {
+            // 冷启动首屏：restore=true 让 JS 从持久化 checkpoint 续页（不从头）。
+            JSONObject().apply {
+                put("owner", owner)
+                put("page", 1)
+                put("restore", true)
+                put("seen", JSONArray(seen))
+            }.toString()
+        } else {
+            val current = runCatching { JSONObject(state).optInt("page", 0) }.getOrDefault(0)
+            runCatching {
+                JSONObject(state).apply {
+                    put("page", if (current > 0) current + 1 else p)
+                    remove("reset")
+                    remove("restore")
+                }.toString()
+            }.getOrDefault(state)
+        }
+        val personalized = runCatching { repository.guessFeedPersonalized(toSend) }.getOrNull()
+
+        if (personalized != null && (personalized.items.isNotEmpty() || personalized.stateJson.isNotBlank())) {
+            val realPage = runCatching {
+                JSONObject(personalized.stateJson).optInt("page", 0)
+            }.getOrDefault(0).let { if (it > 0) it else personalized.page }
+            synchronized(personalizedLock) {
+                // 只在 owner 未再变化时才写入，避免并发登录把旧结果写回新会话。
+                if (personalizedOwner == owner) {
+                    // 流到底就清空 state：下次进入重开一段会话，与 feedCursor.save(1) 同语义。
+                    personalizedStateJson = if (personalized.hasMore) personalized.stateJson else ""
+                    personalizedHasMore = personalized.hasMore
+                }
+            }
+            return RecommendSlice(personalized.items, personalized.hasMore, realPage)
+        }
+
+        // 个性化彻底不可用 → 回落普通 guessFeed（旧行为），保证无限流不中断。
+        val result = runCatching { repository.guessFeed(p, seen) }.getOrNull()
+        val items = result?.items ?: runCatching { repository.feed(p, "guess") }.getOrNull()?.items ?: emptyList()
+        val fallbackPage = result?.page?.takeIf { it > 0 } ?: p
+        return RecommendSlice(items, result?.hasMore ?: true, fallbackPage)
+    }
+
+    /**
+     * 当前推荐会话的 owner：登录用稳定的账号 key（profile.id），未登录用固定游客串。
+     * 与账号模块 ownerKey 口径一致——换设备登录 id 不变，退出后立即回到游客串。
+     */
+    private fun currentRecommendOwner(): String {
+        val signedIn = _state.value.account.signedIn
+        val key = accountPrefs.getString("syncAccountKey", "").orEmpty()
+        return if (signedIn && key.isNotBlank()) "acct:$key" else "guest"
+    }
+
+    /** 个性化会话首屏 state：脚本据此起一段新的猜你喜欢会话（owner/page/seen/reset）。 */
+    private fun initialRecommendState(owner: String, page: Int, seen: List<String>): String =
+        JSONObject().apply {
+            put("owner", owner)
+            put("page", page)
+            put("seen", JSONArray(seen))
+            put("reset", true)
+        }.toString()
 
     /**
      * 账号个性化「猜你喜欢」取数入口。登录态用稳定的 owner key 隔离会话，未登录用固定游客串。
@@ -3157,6 +3401,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             (source as? HongguoJsStreamSource)?.prefetch("$seriesId:$episode", library.maxQuality)
         }
         runCatching { NetworkTuning.warmPlayback(repository.http) }
+    }
+
+    /**
+     * 暗场首页第一层切剧提速：预热相邻几部剧的首集播放地址到 90 秒缓存。
+     *
+     * 根因：首页 VerticalPager 只有 settled 的那一页才 playbackDetail + stream() 现解析，
+     * 相邻页零预热，每次上滑切剧都要现跑一遍 JS runtime + 签名（几百毫秒到 1~2 秒）。
+     * 这里按「下一部 → 上一部 → 再往后」的优先级，对带 episodes（feed 直出）的相邻剧
+     * 做完整地址预取，切过去 stream() 直接命中缓存、零解析。
+     *
+     * 三条约束（实测踩坑）：
+     *  ① 后台队列（prefetch→JsPriority.BACKGROUND）跑，绝不抢当前页交互取流的闸门；
+     *  ② 单飞 + 延后：连滑时只保留最新一次，且让当前页先起播再预热，避免抢 runtime；
+     *  ③ 只处理带 episodes 的剧：分类池剧没有直出分集，预热连 episodeId 都拿不到。
+     */
+    private var immersiveWarmJob: kotlinx.coroutines.Job? = null
+    fun warmImmersiveNeighbors(pool: List<com.hongguotv.core.Series>, currentPage: Int) {
+        if (pool.isEmpty()) return
+        immersiveWarmJob?.cancel()
+        // 下一部优先，其次上一部，再往后铺 2 部；只取带直出分集的剧。
+        val targets = com.hongguotv.core.SwitchWarmPolicy.candidates(pool, currentPage, forward = 3, backward = 1)
+            .filter { it.episodes.firstOrNull().orEmpty().isNotBlank() }
+        if (targets.isEmpty()) return
+        immersiveWarmJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(220L) // 让当前页先拿到 runtime 与连接
+            if (!isActive) return@launch
+            // 并行 2 路即可：再多会和前台取流抢同一把 JS 闸门，反而拖慢切剧。
+            targets.take(4).map { series ->
+                async(Dispatchers.IO) {
+                    if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
+                }
+            }.awaitAll()
+        }
     }
 
     /** 相关推荐走脚本的推荐位；类型只用于挑分类，猜错最多是推荐位不同。 */
@@ -3278,6 +3555,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         RequestScope().runSuspending {
             withContext(Dispatchers.IO) { block() }
         }
+
+    /**
+     * 把一部剧或指定范围的分集加入离线缓存：拉详情拿到分集 vid 列表后交给下载引擎排队。
+     *
+     * @param limit 只缓存前 N 集（<=0 表示不限），兼容旧入口；当 [fromEpisode]/[toEpisode] 指定时忽略。
+     * @param fromEpisode 起始集号（0 基，含）；<0 表示由 [limit] 或全部决定。
+     * @param toEpisode 结束集号（0 基，含）；<0 表示到末集。
+     */
+    fun cacheSeries(
+        series: Series,
+        limit: Int = 0,
+        fromEpisode: Int = -1,
+        toEpisode: Int = -1,
+    ) {
+        viewModelScope.launch {
+            val detail = runCatching { detailIoRequest { repository.detail(series.id) } }.getOrNull()
+            val all = detail?.episodes ?: series.episodes
+            if (all.isEmpty()) {
+                toast("暂时拿不到《${series.title}》的分集，请稍后重试")
+                return@launch
+            }
+            val (vids, startIndex) = when {
+                fromEpisode >= 0 || toEpisode >= 0 -> {
+                    val from = fromEpisode.coerceIn(0, all.lastIndex)
+                    val to = if (toEpisode >= 0) toEpisode.coerceIn(from, all.lastIndex) else all.lastIndex
+                    all.subList(from, to + 1) to from
+                }
+                limit > 0 -> all.take(limit) to 0
+                else -> all to 0
+            }
+            val added = downloadManager.enqueue(series, vids, all.size, startIndex)
+            toast(if (added > 0) "已将 $added 集加入离线缓存" else "所选剧集已在缓存队列或已完成")
+        }
+    }
+
+    /**
+     * 详情页「缓存」入口：按用户选择的起止集号（均 1 基、含）入队。
+     * 供 M 集-N 集 / M+X 集 / 全部 面板调用。
+     */
+    fun cacheSeriesRange(series: Series, fromOneBased: Int, toOneBased: Int) {
+        cacheSeries(series, fromEpisode = fromOneBased - 1, toEpisode = toOneBased - 1)
+    }
+
+    /**
+     * 缓存页「页内选集」入口：按勾选的离散集号（1 基）入队。
+     * 与 [cacheSeriesRange] 同样拉详情拿全剧 vid，再按真实集号映射，保证缓存卡片集号正确。
+     */
+    fun cacheEpisodesByNumbers(series: Series, episodeNumbers: List<Int>) {
+        if (episodeNumbers.isEmpty()) return
+        viewModelScope.launch {
+            val detail = runCatching { detailIoRequest { repository.detail(series.id) } }.getOrNull()
+            val all = detail?.episodes ?: series.episodes
+            if (all.isEmpty()) {
+                toast("暂时拿不到《${series.title}》的分集，请稍后重试")
+                return@launch
+            }
+            val picked = episodeNumbers.mapNotNull { oneBased ->
+                val idx = oneBased - 1
+                if (idx in all.indices) idx to all[idx] else null
+            }
+            if (picked.isEmpty()) {
+                toast("所选集号超出范围")
+                return@launch
+            }
+            val added = downloadManager.enqueue(
+                series,
+                picked.map { it.second },
+                all.size,
+                indexes = picked.map { it.first },
+            )
+            toast(if (added > 0) "已将 $added 集加入离线缓存" else "所选剧集已在缓存队列或已完成")
+        }
+    }
 
     /**
      * 详情页就绪后并发拉「发布作者」与「剧评」。
@@ -3441,6 +3791,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }.getOrDefault("")
+    }
+
+    /** 按集评论分页：首屏 cursor 传空，翻页原样回传上一页的 nextCursor。 */
+    suspend fun officialCommentsPage(seriesId: String, vid: String, cursor: String = ""): OfficialCommentPage {
+        if (seriesId.isBlank() || vid.isBlank()) return OfficialCommentPage(emptyList())
+        return detailIoRequest { jsAccount.officialComments(seriesId, vid, cursor) }
+    }
+
+    /** 发表本集评论；调用方需先确认已登录。返回评论 id（脚本未返回时为空串）。 */
+    suspend fun publishOfficialComment(seriesId: String, vid: String, text: String): String {
+        if (seriesId.isBlank() || vid.isBlank()) error("剧集信息不完整")
+        return detailIoRequest { jsAccount.officialCommentPublish(seriesId, vid, text) }
     }
 
     /**
@@ -3636,7 +3998,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 剧场
 
-    fun loadTheater(type: ContentType? = null, reset: Boolean = true) {
+    fun loadTheater(type: ContentType? = null, reset: Boolean = true, comprehensive: Boolean = false) {
         // 本地索引未就绪时不能静默返回：把 loading 收回 false，等页面重新进入时再发起，
         // 否则默认 loading=true 会一直转圈且再也不重试。
         if (!library.isLoaded) {
@@ -3651,10 +4013,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         theaterJob?.cancel()
         theaterMoreJob?.cancel()
         theaterMoreJob = null
+        // 「找剧」综合口径：type 传 null 给脚本，不按剧种过滤（脚本按 null 处理为全部）。
+        val effectiveType: ContentType? = if (comprehensive) null else nextType
         _state.update {
             it.copy(
                 theater = it.theater.copy(
                     type = nextType,
+                    comprehensive = comprehensive,
                     selection = selection,
                     // 不清空旧列表：一旦清空，整页会切到 LoadingState，
                     // 类型 chip 随之被销毁，遥控器焦点直接掉回顶部导航栏。
@@ -3672,16 +4037,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         theaterEmptyPages = 0
         theaterJob = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { repository.theater(1, nextType, selection) }
+                runCatching { repository.theater(1, effectiveType, selection) }
             }
             result.onSuccess { page ->
                 if (generation != theaterGeneration) return@onSuccess
+                // 「找剧」综合口径：脚本若不认 type=null 返回空，回退到真人剧保证有内容。
+                val finalPage = if (comprehensive && page.catalog.items.isEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { repository.theater(1, ContentType.SHORT, selection) }.getOrNull()
+                    } ?: page
+                } else page
                 _state.update {
                     it.copy(
                         theater = it.theater.copy(
-                            groups = page.filters,
-                            items = page.catalog.items,
-                            hasMore = page.catalog.hasMore,
+                            groups = finalPage.filters.ifEmpty { page.filters },
+                            items = finalPage.catalog.items,
+                            hasMore = finalPage.catalog.hasMore,
                             loading = false,
                             page = 1,
                         ),
@@ -3712,8 +4083,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         loadTheaterWith(emptyMap())
     }
 
+    /** 筛选面板「查看结果 / 重置」：整份草稿一次应用，只发一次请求。 */
+    fun applyTheaterFilters(selection: Map<String, String>) {
+        val clean = selection.filterValues { it.isNotBlank() }
+        if (clean == _state.value.theater.selection && _state.value.theater.items.isNotEmpty()) return
+        loadTheaterWith(clean)
+    }
+
     private fun loadTheaterWith(selection: Map<String, String>) {
         val type = _state.value.theater.type
+        val effectiveType: ContentType? = if (_state.value.theater.comprehensive) null else type
+        val applied = selection.count { it.value.isNotBlank() }
+        // 即时反馈：无论结果是否变化，先让用户看到「筛选已应用/已清空」，
+        // 否则筛选后面板关闭、列表缓慢替换，观感上像点了没反应。
+        toast(if (applied > 0) "筛选已应用 · $applied 个条件" else "已清空筛选")
         val generation = ++theaterGeneration
         theaterJob?.cancel()
         theaterMoreJob?.cancel()
@@ -3726,7 +4109,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(theater = it.theater.copy(selection = selection, loading = true, loadingMore = false, page = 1, hasMore = true))
         }
         theaterJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { repository.theater(1, type, selection) } }
+            val result = withContext(Dispatchers.IO) { runCatching { repository.theater(1, effectiveType, selection) } }
             result.onSuccess { page ->
                 if (generation != theaterGeneration) return@onSuccess
                 _state.update {
@@ -3752,10 +4135,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (s.loading || s.loadingMore || !s.hasMore) return
         val generation = theaterGeneration
         val next = s.page + 1
+        val effectiveType: ContentType? = if (s.comprehensive) null else s.type
         _state.update { it.copy(theater = it.theater.copy(loadingMore = true)) }
         theaterMoreJob = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { repository.theater(next, s.type, s.selection) }
+                runCatching { repository.theater(next, effectiveType, s.selection) }
             }
             if (generation != theaterGeneration) return@launch
             result.onSuccess { page ->
@@ -3807,9 +4191,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val current = _state.value.ranking
-        val nextKind = kind ?: current.kind
-        val requested = board ?: current.board
-        val nextBoard = if (requested in nextKind.availableBoards) requested else nextKind.defaultBoard
+        // 榜单页改成「先选剧种、后选榜类型」：剧种是主维度。
+        // 点剧种（kind=null）时若当前榜在该剧种下不存在（如漫剧没有臻果榜），
+        // 落到该剧种下第一个真实存在的榜，避免空页。点榜时 board=null，用它自己的剧种。
+        val nextBoard = board ?: current.board
+        val requestedKind = kind ?: current.kind
+        val nextKind = if (requestedKind.supports(nextBoard)) requestedKind
+            else RankKind.entries.first { it.supports(nextBoard) }
         val generation = ++rankingGeneration
         rankingJob?.cancel()
         rankingMoreJob?.cancel()
@@ -4332,7 +4720,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateQuery(value: String) {
-        _state.update { it.copy(search = it.search.copy(query = value, error = null)) }
+        // 改词即退出「已提交」态：重新显示联想词 / 历史，而不是继续挂着上一轮结果。
+        _state.update { it.copy(search = it.search.copy(query = value, error = null, submitted = false)) }
         suggestJob?.cancel()
         if (value.isBlank()) {
             _state.update { it.copy(search = it.search.copy(suggestions = emptyList())) }
@@ -4434,6 +4823,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.clearSearches()
         _state.update { it.copy(search = it.search.copy(history = emptyList())) }
         toast("搜索历史已清空")
+    }
+
+    fun removeSearchHistory(query: String) {
+        library.removeSearch(query)
+        _state.update { it.copy(search = it.search.copy(history = library.searches())) }
     }
 
     fun loadHot() {
@@ -4621,6 +5015,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         blockedWords = extras.blockedWords.sorted(),
         startupTarget = extras.startupTarget,
         seamlessPlayback = extras.seamlessPlayback,
+        autoPictureInPicture = extras.autoPictureInPicture,
+        backgroundPlayback = extras.backgroundPlayback,
+        portraitHideStatusBar = extras.portraitHideStatusBar,
+        longPressSpeed = extras.longPressSpeed,
+        playerGestures = extras.playerGestures,
+        tapGestures = extras.tapGestures,
         autoDowngradeNonAligned = library.autoDowngradeNonAligned,
         seekStepSeconds = extras.seekStepSeconds,
         uiScale = library.uiScale,
@@ -4733,10 +5133,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (value) "剧集评论参与互动已开启" else "剧集评论参与互动已关闭")
     }
 
-    fun setDanmakuFocusScale(value: Int) {
+    fun setDanmakuFocusScale(value: Int, silent: Boolean = false) {
         library.danmakuFocusScale = value
-        touchSettings()
-        toast("焦点字号 · ${DanmakuPrefs.focusScaleLabel(value)}")
+        if (!silent) {
+            touchSettings()
+            toast("焦点字号 · ${DanmakuPrefs.focusScaleLabel(value)}")
+        }
     }
 
     fun setDanmakuFocusSlots(value: Int, silent: Boolean = false) {
@@ -4765,10 +5167,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast("焦点底色 · ${DanmakuPrefs.FOCUS_BG_LABELS.getOrElse(DanmakuPrefs.focusBg(value)) { "默认" }}")
     }
 
-    fun setDanmakuFocusBgAlpha(value: Int) {
+    fun setDanmakuFocusBgAlpha(value: Int, silent: Boolean = false) {
         library.danmakuFocusBgAlpha = value
-        touchSettings()
-        toast("背景透明度 · ${DanmakuPrefs.focusBgAlphaLabel(value)}")
+        if (!silent) {
+            touchSettings()
+            toast("背景透明度 · ${DanmakuPrefs.focusBgAlphaLabel(value)}")
+        }
     }
 
     fun setControlFollowRotation(value: Boolean) {
@@ -4992,6 +5396,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setDanmakuColor(value: Int) {
         extras.danmakuColorMode = value
+        touchSettings()
         toast("弹幕颜色已更新")
     }
 
@@ -4999,11 +5404,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = word.trim()
         if (next.isEmpty()) return
         extras.blockedWords = extras.blockedWords + next
+        touchSettings()
         toast("已屏蔽「$next」")
     }
 
     fun removeBlockedWord(word: String) {
         extras.blockedWords = extras.blockedWords - word
+        touchSettings()
         toast("已取消屏蔽「$word」")
     }
 
@@ -5027,6 +5434,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuFocusBgAlpha = DanmakuPrefs.FOCUS_BG_ALPHA_DEFAULT
         library.controlFollowRotation = true
         extras.danmakuColorMode = 0
+        touchSettings()
         toast("弹幕效果已恢复默认")
     }
 
@@ -5052,6 +5460,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setSeamlessPlayback(value: Boolean) {
         extras.seamlessPlayback = value
         toast(if (value) "无感连播已开启" else "无感连播已关闭")
+    }
+
+    fun setAutoPictureInPicture(value: Boolean) {
+        extras.autoPictureInPicture = value
+        touchSettings()
+        toast(if (value) "已开启返回桌面自动进入画中画" else "已关闭自动画中画")
+    }
+
+    fun setBackgroundPlayback(value: Boolean) {
+        extras.backgroundPlayback = value
+        touchSettings()
+        toast(if (value) "已开启后台播放（息屏听剧）" else "已关闭后台播放")
+    }
+
+    fun setPortraitHideStatusBar(value: Boolean) {
+        extras.portraitHideStatusBar = value
+        touchSettings()
+        toast(if (value) "已开启竖屏隐藏状态栏" else "已关闭竖屏隐藏状态栏")
+    }
+
+    /** 长按加速倍率（2×/3×）：只影响长按/下滑锁定，不改写默认倍速。 */
+    fun setLongPressSpeed(value: Float) {
+        extras.longPressSpeed = value
+        touchSettings()
+        toast("长按加速 · ${com.hongguotv.core.PlaybackSpeed.label(value)}")
+    }
+
+    fun setLandscapeVerticalGesture(zone: com.hongguotv.nativeapp.GestureZone, gesture: com.hongguotv.nativeapp.LandscapeVerticalGesture) {
+        extras.setPlayerGestures(extras.playerGestures.withVertical(zone, gesture))
+        touchSettings()
+        toast("${zoneLabel(zone)}上下滑动 · ${gesture.label}")
+    }
+
+    fun setLandscapeHorizontalGesture(gesture: com.hongguotv.nativeapp.LandscapeHorizontalGesture) {
+        extras.setPlayerGestures(extras.playerGestures.copy(horizontal = gesture))
+        touchSettings()
+        toast("横向左右滑动 · ${gesture.label}")
+    }
+
+    /** 单击画面的动作：暂停/播放 或 唤醒播控/关闭播控。 */
+    fun setSingleTapGesture(action: com.hongguotv.nativeapp.TapGestureAction) {
+        extras.setTapGestures(extras.tapGestures.copy(singleTap = action))
+        touchSettings()
+        toast("单击 · ${action.label}")
+    }
+
+    /** 双击画面的动作：暂停/播放 或 唤醒播控/关闭播控。 */
+    fun setDoubleTapGesture(action: com.hongguotv.nativeapp.TapGestureAction) {
+        extras.setTapGestures(extras.tapGestures.copy(doubleTap = action))
+        touchSettings()
+        toast("双击 · ${action.label}")
+    }
+
+    private fun zoneLabel(zone: com.hongguotv.nativeapp.GestureZone): String = when (zone) {
+        com.hongguotv.nativeapp.GestureZone.LEFT -> "左侧"
+        com.hongguotv.nativeapp.GestureZone.MIDDLE -> "中间"
+        com.hongguotv.nativeapp.GestureZone.RIGHT -> "右侧"
     }
 
     fun setAutoDowngradeNonAligned(value: Boolean) {
@@ -5157,7 +5622,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             result.items.forEach { collected.putIfAbsent(it.id, it) }
             emptyPages = if (result.items.isEmpty()) emptyPages + 1 else 0
             reachedEnd = !result.hasMore
-            page++
+            page = if (result.realPage > 0) result.realPage + 1 else page + 1
             if (emptyPages >= 2 || reachedEnd) break
         }
         if (reachedEnd) feedCursor.save(1) else feedCursor.save(page)
@@ -5259,7 +5724,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 推荐放映接入 main.js guessFeed（猜你喜欢），与开机/后台补齐共用同一 guess 会话。
             val result = recommendPage(page)
             result.items.forEach { collected.putIfAbsent(it.id, it) }
-            page++
+            // 用 JS 会话真实页码推进，不再自算 page++：冷启动时首屏 restore 会从持久化
+            // checkpoint 续页，realPage 才是会话真实位置。落盘与之一致才不会二次启动从头刷。
+            page = if (result.realPage > 0) result.realPage + 1 else page + 1
             // 空页不立即判死：偶发空页不代表到底，连续两页真空才停。
             emptyPages = if (result.items.isEmpty()) emptyPages + 1 else 0
             reachedEnd = !result.hasMore
@@ -5352,7 +5819,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) fresh.putIfAbsent(it.id, it) }
                 emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
                 reachedEnd = !result.hasMore
-                nextPage++
+                nextPage = if (result.realPage > 0) result.realPage + 1 else nextPage + 1
                 if (emptyPages >= 2 || reachedEnd) break
             }
             // 预取「下一页」供**下次冷启动**做首屏。
@@ -5712,9 +6179,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
                     }
-                    if (episodes.isEmpty()) null else series.copy(episodes = episodes)
+                    // detail 失败保留剧本身，不让整池因一次抖动变空（切剧时再现场补分集）。
+                    if (episodes.isEmpty()) series else series.copy(episodes = episodes)
                 }
-            }.awaitAll().filterNotNull()
+            }.awaitAll()
         }
         if (filled.isEmpty()) return emptyList()
         // 只写「首部池」，不标记 complete：整池仍由 loadStartupCategory 补全。
@@ -5770,9 +6238,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             series.episodes.isNotEmpty() -> series.episodes
                             else -> runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
                         }
-                        if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
+                        // detail 补集失败不再丢弃整部剧：否则一次 JS/网络抖动就让整池变空，
+                        // 用户看到「暂时没有可刷的内容」。保留无分集剧，切剧时再现场补。
+                        if (episodes.isNotEmpty()) series.copy(episodes = episodes) else series
                     }
-                }.awaitAll().filterNotNull()
+                }.awaitAll()
             }
             if (part.isEmpty()) continue
             added += part
@@ -5837,79 +6307,110 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prior = categoryLoadJobs[category]
         if (prior?.isActive == true) return
         pager.loading = true
-        val page = pager.nextPage
         val job = viewModelScope.launch(Dispatchers.IO) {
             try {
-                // 翻页**不做去重过滤**：无限滑是「继续往下」的语义，把看过的页滤空会让
-                // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
-                // 去重只在进入放映时统一做，会话内保持翻页顺畅。
-                val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
-                    // 推荐走 guessFeed（猜你喜欢），与开机/信标/后台补齐同一会话。
-                    // 无限滑保留原始 items 不做可播过滤（翻页语义是「继续往下」）。
-                    val seen = swipedStore.recentIds()
-                    val gp = runCatching { repository.guessFeed(page, seen) }.getOrNull()
-                    if (gp != null) {
-                        gp.items to gp.hasMore
+                // 单次触发内连续翻页，直到「拿到新剧（池增长）」或「官方到底 / 连续空页到底」。
+                // 根因：feed 分页大量重叠，某一页可能全是已见过的剧（fresh 为空）→ 池不增长 →
+                // 手机端 UI 的 nearEnd/items.size 不变、用户又已滑到池尾无法再触发 → 永久卡死
+                // （实测停在 30/53 部）。TV 端是靠每次按键主动翻页所以不复现。这里在 VM 侧把
+                // 重复页一次性连续翻过去，等价于 TV 端的连续翻页体验。
+                // 上限 STARTUP_MAX_CONSECUTIVE_PAGES 防止一次占用 JS 串行闸门太久。
+                var gained = false
+                var pagesThisCall = 0
+                while (isActive && !gained && pager.hasMore && pagesThisCall < STARTUP_MAX_CONSECUTIVE_PAGES) {
+                    pagesThisCall++
+                    val page = pager.nextPage
+                    // 翻页**不做去重过滤**：无限滑是「继续往下」的语义，把看过的页滤空会让
+                    // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
+                    // 去重只在进入放映时统一做，会话内保持翻页顺畅。
+                    var raw: List<com.hongguotv.core.Series>
+                    var hasMore: Boolean
+                    // 下一页游标：推荐必须用 JS 会话真实页码推进（realPage+1），
+                    // 绝不用调用方自算的 page+1——那正是双轨错位、二次启动加载失败的根源。
+                    var nextPage = page + 1
+                    if (category == StartupCategory.RECOMMEND) {
+                        // 推荐走个性化猜你喜欢（登录账号 / 未登录游客），与开机/信标/后台补齐
+                        // 共用 recommendSlice 同一会话；无限滑保留原始 items 不做可播过滤
+                        // （翻页语义是「继续往下」），去重与可播过滤留到放映入口统一做。
+                        val slice = recommendSlice(page)
+                        raw = slice.items
+                        hasMore = slice.hasMore
+                        if (slice.realPage > 0) nextPage = slice.realPage + 1
                     } else {
-                        val fb = runCatching { repository.feed(page, "guess") }.getOrNull()
-                        (fb?.items ?: emptyList()) to (fb?.hasMore ?: false)
+                        val type = category.contentType ?: break
+                        val pageData = runCatching { repository.home(page, type) }.getOrNull()
+                        raw = pageData?.items ?: emptyList()
+                        hasMore = pageData?.hasMore ?: false
                     }
-                } else {
-                    val type = category.contentType ?: return@launch
-                    val pageData = runCatching { repository.home(page, type) }.getOrNull()
-                    (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
-                }
-                if (!isActive) return@launch
-                if (raw.isEmpty()) {
-                    // 空页不直接判死：计入连续空页，官方 hasMore 仍为真时继续翻，
-                    // 避免官方偶发返回空页就把无限滑卡在半路。
-                    pager.nextPage = page + 1
-                    pager.emptyStreak += 1
-                    pager.hasMore = hasMore && pager.emptyStreak < 3
+                    if (!isActive) break
+                    if (raw.isEmpty()) {
+                        // 空页不直接判死：计入连续空页，官方 hasMore 仍为真时继续翻，
+                        // 避免官方偶发返回空页就把无限滑卡在半路。
+                        pager.nextPage = nextPage
+                        pager.emptyStreak += 1
+                        pager.hasMore = hasMore && pager.emptyStreak < 3
+                        if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
+                        continue
+                    }
+                    // 并发补分集，按 id 去重（含已有池）。
+                    val existing = if (category == StartupCategory.RECOMMEND) {
+                        _startupCandidates.value
+                    } else categoryPools[category].orEmpty()
+                    val seen = HashSet(existing.map { it.id })
+                    val fresh = coroutineScope {
+                        // 分块补分集：整页 10 部一起并发会把 JS 串行闸门塞满，
+                        // 正在播的取流、切栏目的首部都在后面排队（用户感知就是「一滑就卡」）。
+                        // 4 路一组既能压住总耗时，又给前台留出闸门。
+                        raw.chunked(DETAIL_FILL_CONCURRENCY).flatMap { chunk ->
+                            chunk.mapNotNull { series ->
+                                if (series.id.isBlank() || !seen.add(series.id)) return@mapNotNull null
+                                async(Dispatchers.IO) {
+                                    val episodes = if (series.episodes.isNotEmpty()) series.episodes
+                                    else runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                                    if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
+                                }
+                            }.awaitAll().filterNotNull()
+                        }
+                    }
+                    if (!isActive) break
+                    pager.nextPage = nextPage
+                    // fresh 为空只说明「这一页的剧都见过了」，不代表官方没下一页 → 继续翻下一页。
+                    // 拿到新剧才写回池并停止本轮；这样 UI 侧 items.size 变化会自然驱动下一次翻页。
+                    if (fresh.isEmpty()) {
+                        // fresh 为空只说明「这一页的剧都见过了」，不代表官方没下一页。
+                        // 本地重复绝不判死 pager.hasMore——否则又会卡在池中途（实测 30/53 部）。
+                        // 只有上面 raw 真正为空（服务端返回空）才累计空页判到底。游标照常推进，继续翻。
+                        if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
+                        continue
+                    }
+                    // 分类频道（真人/漫剧/AI）：loadStartupCategory 会在后台分批并发补 detail 并写同一个池。
+                    // 若这里用翻页 IO「之前」读的 existing 快照写回，IO 期间新补的剧会被覆盖丢失，
+                    // 更糟的是两路各自按不同快照去重，会让同一 id 进池两次 → VerticalPager key 重复 → 闪退。
+                    // 推荐频道不走 loadStartupCategory（直接 return），所以从来不复现。
+                    // 修复：分类分支写回时以「此刻最新池」为基准重新去重合并，杜绝重复与覆盖。
+                    val merged = if (category == StartupCategory.RECOMMEND) {
+                        existing + fresh
+                    } else {
+                        com.hongguotv.core.StartupPoolPolicy.mergeKeepingOrder(
+                            categoryPools[category].orEmpty(),
+                            fresh,
+                        )
+                    }
+                    if (category == StartupCategory.RECOMMEND) {
+                        _startupCandidates.value = merged
+                    } else {
+                        categoryPools[category] = merged
+                        publishCategoryPool(category, merged)
+                    }
+                    pager.emptyStreak = 0
+                    pager.hasMore = hasMore
                     if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
-                    return@launch
+                    // 新拉到的剧首集预热：按距离无关（都是更靠后的剧），批量灌缓存。
+                    val newVids = fresh.mapNotNull { it.episodes.firstOrNull() }
+                        .distinct().filter { warmedVids.add(it) }.take(STARTUP_MODEL_CACHE_LIMIT)
+                    if (newVids.isNotEmpty()) batchPreloadVideos(newVids)
+                    gained = true
                 }
-                // 并发补分集，按 id 去重（含已有池）。
-                val existing = if (category == StartupCategory.RECOMMEND) {
-                    _startupCandidates.value
-                } else categoryPools[category].orEmpty()
-                val seen = HashSet(existing.map { it.id })
-                val fresh = coroutineScope {
-                    // 分块补分集：整页 10 部一起并发会把 JS 串行闸门塞满，
-                    // 正在播的取流、切栏目的首部都在后面排队（用户感知就是「一滑就卡」）。
-                    // 4 路一组既能压住总耗时，又给前台留出闸门。
-                    raw.chunked(DETAIL_FILL_CONCURRENCY).flatMap { chunk ->
-                        chunk.mapNotNull { series ->
-                            if (series.id.isBlank() || !seen.add(series.id)) return@mapNotNull null
-                            async(Dispatchers.IO) {
-                                val episodes = if (series.episodes.isNotEmpty()) series.episodes
-                                else runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
-                                if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
-                            }
-                        }.awaitAll().filterNotNull()
-                    }
-                }
-                if (!isActive) return@launch
-                val merged = existing + fresh
-                if (category == StartupCategory.RECOMMEND) {
-                    _startupCandidates.value = merged
-                } else {
-                    categoryPools[category] = merged
-                    publishCategoryPool(category, merged)
-                }
-                pager.nextPage = page + 1
-                // 关键：fresh 为空只说明「这一页的剧都见过了」，不代表官方没下一页。
-                // feed 分页大量重叠，若据此置 hasMore=false，就会在池中途（如 42/60）永久卡死。
-                // 改为累计空页：官方明确 hasMore=false 才停；连续 6 页无新剧才判到底。
-                // 阈值取 6 是因为 JS feed 跳页会重放中间页（最多重放数页重复数据），
-                // 太小的阈值会在跨过重放区之前就误判到底。
-                pager.emptyStreak = if (fresh.isEmpty()) pager.emptyStreak + 1 else 0
-                pager.hasMore = hasMore && pager.emptyStreak < 6
-                if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
-                // 新拉到的剧首集预热：按距离无关（都是更靠后的剧），批量灌缓存。
-                val newVids = fresh.mapNotNull { it.episodes.firstOrNull() }
-                    .distinct().filter { warmedVids.add(it) }.take(STARTUP_MODEL_CACHE_LIMIT)
-                if (newVids.isNotEmpty()) batchPreloadVideos(newVids)
             } finally {
                 pager.loading = false
                 // 同一剧种同时只允许一个翻页 job，按 key 移除即可，无需自引用 job 变量。
@@ -5931,6 +6432,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         neighborWarmJob?.cancel()
         // 脚本热更新后分页会话也会失效，落盘游标必须一起清，否则会请求一个脚本里不存在的页码。
         feedCursor.clear()
+        // 个性化 state 同样绑定旧脚本会话，一并重置（owner 保留，下次按当前账号重新起段）。
+        synchronized(personalizedLock) {
+            personalizedStateJson = ""
+            personalizedHasMore = true
+            // 让下一次首屏带 reset=true，清掉 JS 侧 gfp:state 持久化会话；否则 restore
+            // 会从旧断点续页，下拉刷新/热更新后看到的还是旧那批。
+            recommendForceReset = true
+        }
         warmedVids.clear()
         _shortPool.value = emptyList()
         _comicPool.value = emptyList()
@@ -6252,6 +6761,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var countdownJob: Job? = null
 
     fun switchLoginMode(mode: LoginMode) {
+        PlaybackDiagnostics.event("ACCOUNT_UI", "switchLoginMode mode=$mode")
         if (_state.value.account.mode == mode) return
         _state.update { it.copy(account = it.account.copy(mode = mode, message = null, phoneError = null)) }
         // 切回扫码且还没有二维码时补一张，避免用户看到空卡片。
@@ -6300,6 +6810,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun sendLoginCode() {
         val account = _state.value.account
+        PlaybackDiagnostics.event("ACCOUNT_UI", "sendLoginCode 进入 phoneValid=${account.phoneValid} sending=${account.sending}")
         if (account.sending || account.countdown > 0) return
         if (!account.phoneValid) {
             val hint = if (account.countryCode == "+86") "请输入 11 位手机号" else "请输入 5-15 位手机号"
@@ -6312,6 +6823,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 号码格式（含去前导 0）与频控冷却均由 JS 脚本统一处理，Kotlin 侧不再重复。
             val number = if (account.countryCode == "+86") account.phone else "${account.countryCode} ${account.phone}"
             val result = withContext(Dispatchers.IO) { runCatching { jsAccount.sendPhoneCode(number) } }
+            PlaybackDiagnostics.event("ACCOUNT_UI", "sendPhoneCode 返回 success=${result.isSuccess} err=${result.exceptionOrNull()?.message}")
             result.onSuccess { sent ->
                 _state.update {
                     it.copy(
@@ -6345,6 +6857,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun verifyLoginCode() {
         val account = _state.value.account
+        PlaybackDiagnostics.event("ACCOUNT_UI", "verifyLoginCode 进入 codeValid=${account.codeValid}")
         if (account.verifying) return
         if (!account.codeValid) {
             _state.update { it.copy(account = it.account.copy(phoneError = "请输入收到的验证码")) }
@@ -6353,6 +6866,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(account = it.account.copy(verifying = true, phoneError = null, message = null)) }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { jsAccount.verifyPhoneCode(account.code) } }
+            PlaybackDiagnostics.event("ACCOUNT_UI", "verifyPhoneCode 返回 success=${result.isSuccess} err=${result.exceptionOrNull()?.message}")
             result.onSuccess { credentials ->
                 _state.update { it.copy(account = it.account.copy(verifying = false, code = "")) }
                 finishLogin(credentials)
@@ -6381,12 +6895,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startQrLogin() {
+        PlaybackDiagnostics.event("ACCOUNT_UI", "startQrLogin 进入 qrLoading=${_state.value.account.qrLoading}")
         if (_state.value.account.qrLoading) return
         _state.update { it.copy(account = it.account.copy(qrLoading = true, message = null, qrHint = "正在获取二维码…")) }
         accountPoll?.cancel()
         accountPoll = viewModelScope.launch {
             // 登录请求/解析全部走热更新脚本；app 只把扫码链接编码成图片。
             val qr = withContext(Dispatchers.IO) { runCatching { jsAccount.qr() } }
+            PlaybackDiagnostics.event(
+                "ACCOUNT_UI",
+                "qr() 返回 success=${qr.isSuccess} urlBlank=${qr.getOrNull()?.qrUrl?.isBlank()}",
+            )
             qr.onSuccess { code ->
                 val image = withContext(Dispatchers.Default) { qrPngBytes(code.qrUrl) }
                 if (image == null) {
@@ -6477,6 +6996,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun failLogin(message: String) {
+        PlaybackDiagnostics.event("ACCOUNT_UI", "failLogin msg=$message")
         _state.update { it.copy(account = it.account.copy(qrLoading = false, busy = false, qrHint = message, message = message)) }
     }
 
@@ -6676,13 +7196,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sleepState.value = next.copy(
             summaryText = sleepSummaryText(next),
             countdownText = sleepCountdownText(next),
+            remainingText = sleepRemainingText(next),
         )
         sleepJob?.cancel()
         if (mode == SleepMode.MINUTES) {
             sleepJob = viewModelScope.launch {
                 while (sleepTimer.active) {
                     delay(1_000)
-                    _sleepState.update { it.copy(countdownText = sleepCountdownText()) }
+                    // 面板剩余全程实时刷新；右上角徽章只在临界阶段刷新（sleepCountdownText 内部已处理空串）。
+                    _sleepState.update {
+                        it.copy(countdownText = sleepCountdownText(), remainingText = sleepRemainingText())
+                    }
                     if (sleepTimer.poll()) { fireSleep(); break }
                 }
             }
@@ -6711,7 +7235,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         flushPendingScriptOnEpisode()
         if (!sleepTimer.active || _sleepState.value.mode != SleepMode.EPISODES) return
         if (sleepTimer.episodeEnded()) fireSleep()
-        else _sleepState.update { it.copy(countdownText = sleepCountdownText()) }
+        else _sleepState.update { it.copy(countdownText = sleepCountdownText(), remainingText = sleepRemainingText()) }
     }
 
     /** 面板底部/无障碍朗读的完整描述。 */
@@ -6740,6 +7264,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 定时面板里的实时剩余文案（全程可见，与右上角「临界才出现」的徽章口径不同）。
+     * 分钟态显示「X 分 Y 秒」/ 不足 1 分钟显示「X 秒」；集数态显示「还剩 N 集」。
+     */
+    private fun sleepRemainingText(s: SleepTimerUiState = _sleepState.value): String {
+        return when (s.mode) {
+            SleepMode.MINUTES -> sleepTimer.remainingMillis()?.let { ms ->
+                val totalSec = (ms + 999) / 1_000
+                if (totalSec >= 60) "${totalSec / 60} 分 ${totalSec % 60} 秒" else "$totalSec 秒"
+            } ?: ""
+            SleepMode.EPISODES -> {
+                val left = sleepTimer.episodesLeft
+                if (left > 0) "还剩 $left 集" else ""
+            }
+            SleepMode.OFF -> ""
+        }
+    }
+
     private fun fireSleep() {
         val action = _sleepState.value.action
         sleepJob?.cancel()
@@ -6759,7 +7301,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 所有需要登录才能执行的动作统一走这里，不再各写各的 toast。
      */
     fun requireLogin(message: String = "请先登录账号后再继续。") {
-        _state.update { it.copy(loginRequired = it.loginRequired + 1, loginMessage = message) }
+        PlaybackDiagnostics.event("ACCOUNT_UI", "requireLogin msg=$message")
+        _state.update {
+            it.copy(
+                loginRequired = it.loginRequired + 1,
+                loginMessage = message,
+                accountSheetOpen = true,
+            )
+        }
+    }
+
+    /** 打开全局账号面板。状态在 VM，跨 tab 重建稳定，不再用 UI 局部 remember。 */
+    fun openAccountSheet() {
+        PlaybackDiagnostics.event("ACCOUNT_UI", "VM openAccountSheet")
+        _state.update { it.copy(accountSheetOpen = true) }
+    }
+
+    /** 关闭账号面板并清除登录诉求。 */
+    fun closeAccountSheet() {
+        PlaybackDiagnostics.event("ACCOUNT_UI", "VM closeAccountSheet")
+        _state.update { it.copy(accountSheetOpen = false, loginRequired = 0, loginMessage = "") }
     }
 
     fun clearLoginRequired() {
@@ -6921,6 +7482,15 @@ private const val CATEGORY_DETAIL_BATCH = 4
  * 拉不到就直接放旧池进去，下一次进入再试。
  */
 private const val INDICATOR_FEED_MAX_PAGES = 2
+
+/**
+ * 一次无限滑触发内，最多连续翻几页去找「有新剧的那一页」。
+ * feed 分页大量重叠，中间可能夹着若干整页重复的旧剧；必须一次连续翻过去，池才会增长，
+ * 否则手机端滑到池尾后 UI 不再触发翻页就永久卡死（实测停在 30/53 部）。
+ * 上限取 12：足够跨过 JS feed 的重复重放区（原判死阈值 6 太小），又不至于一次占满闸门太久；
+ * 翻到新剧立即停止本轮，正常情形远用不到上限。
+ */
+private const val STARTUP_MAX_CONSECUTIVE_PAGES = 12
 
 /** 翻页补分集时的并发档位：整页并发会塞满 JS 串行闸门，挤压正在播的取流。 */
 private const val DETAIL_FILL_CONCURRENCY = 4

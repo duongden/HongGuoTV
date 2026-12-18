@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui
 
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -25,7 +35,11 @@ import kotlinx.coroutines.flow.map
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.hongguotv.nativeapp.ui.data.AppViewModel
+import com.hongguotv.nativeapp.CrashReporter
+import com.hongguotv.nativeapp.DeviceForm
+import com.hongguotv.nativeapp.DeviceFormDetector
 import com.hongguotv.nativeapp.ui.data.IdleStage
+import com.hongguotv.nativeapp.ui.mobile.MobileApp
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.nativeapp.ui.theme.HongguoTheme
 
@@ -36,6 +50,9 @@ import com.hongguotv.nativeapp.ui.theme.HongguoTheme
 class ComposeActivity : ComponentActivity() {
 
     private val viewModel: AppViewModel by viewModels()
+
+    /** 单包自适应：TV 走原大屏界面并锁横屏，手机走移动端界面（竖屏为主，播放页可旋转）。 */
+    private val isTvDevice: Boolean by lazy { DeviceFormDetector.detect(this) == DeviceForm.TV }
 
     /**
      * 无人观看两阶段：正常 → 变暗 → 交给系统。
@@ -80,6 +97,7 @@ class ComposeActivity : ComponentActivity() {
      * 焦点在哪，按一下返回可能直接退回桌面。音量/静音键例外——它们不改界面状态，
      * 点亮的同时照常生效，否则调音量得按两次。
      */
+    @SuppressLint("RestrictedApi") // 重写系统分发方法并调 super，ComponentActivity 的 RestrictTo 不影响子类覆盖
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val now = SystemClock.elapsedRealtime()
         when (event.action) {
@@ -197,6 +215,9 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // 手机和 TV 都要弹：放在 isTvDevice 早退之前。
+        showCrashReportIfAny()
+        if (!isTvDevice) return
         // 回到前台：无条件复位。不能只看本实例字段——Activity 重建后字段是默认值，
         // 而 ViewModel 里可能还停在变暗阶段，两边不同步会让按键唤不醒。
         lastInteractionAt = SystemClock.elapsedRealtime()
@@ -218,14 +239,43 @@ class ComposeActivity : ComponentActivity() {
         idleHandler.postDelayed(idleTick, IDLE_TICK_MS)
     }
 
+    /** 闪退后重开直接弹崩溃栈，省去连 adb 抓 logcat。报告读一次即删。 */
+    private fun showCrashReportIfAny() {
+        if (isFinishing || isDestroyed) return
+        val report = CrashReporter.consumeReport(this) ?: return
+        val body = TextView(this).apply {
+            text = report
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(28, 18, 28, 18)
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this)
+            .setTitle("上次闪退日志（可复制）")
+            .setView(scroll)
+            .setPositiveButton("复制全部") { _, _ ->
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("闪退日志", report))
+                    Toast.makeText(this, "已复制，可粘贴发给开发", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     override fun onStop() {
         super.onStop()
+        if (!isTvDevice) return
         idleTicking = false
         idleHandler.removeCallbacks(idleTick)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 崩溃捕获：必须在 ViewModel / JS runtime 创建之前装好。只落盘 + 弹窗，
+        // 崩溃行为交回系统默认 handler，不改变应用正常运行逻辑。
+        CrashReporter.install(applicationContext)
         // 覆盖安装后的内存态残留修复：新 APK 复用旧进程时，进程内单例（HongguoJsStore 脚本门面、
         // JsRuntimeThreads 常驻 runtime 池、取流缓存）仍是旧版本遗留，与新代码不匹配，
         // 表现为剧场/播放/feed 一直缓冲，用户关机重启后才恢复。这里在 ViewModel 与 JS runtime
@@ -234,7 +284,18 @@ class ComposeActivity : ComponentActivity() {
         // 因此只能靠进程重启来彻底清空内存态——这是唯一安全的"重建"方式。
         if (restartForNewApkVersion()) return
         PlaybackDiagnostics.initialize(applicationContext)
+        if (!isTvDevice) {
+            setupPhoneWindow()
+            setContent {
+                Box(Modifier.fillMaxSize()) {
+                    MobileApp(viewModel)
+                }
+            }
+            return
+        }
+        // TV：沿用原有全屏、常亮与空闲变暗逻辑。
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         applyFullscreen()
         // 在组合外读取初值：Compose 中不应直接读 StateFlow.value（会读不到最新值且触发 lint）。
         val initialUiScale = viewModel.state.value.uiScale
@@ -261,6 +322,50 @@ class ComposeActivity : ComponentActivity() {
                     IdleStageOverlay(idleStage)
                 }
             }
+        }
+    }
+
+    /**
+     * 手机端窗口初始化：全面屏绘制（内容延伸到状态栏/导航栏后方，由各页面按 insets 留白），
+     * 默认锁竖屏；进入播放页后由 MobilePlayerScreen 按需切换横屏/传感器方向，退出播放页恢复竖屏。
+     * 不使用 TV 的「常亮 + 空闲变暗」策略——手机休眠完全交给系统电源管理。
+     */
+    @Suppress("DEPRECATION")
+    private fun setupPhoneWindow() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // statusBarColor/navigationBarColor 在新 API 弃用，但全面屏透明配色在各系统版本仍需它们，
+        // 无等价替代；保留原行为，仅抑制编译警告。
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        // 窗口底色与手机端当前主题一致，避免冷启动瞬间闪出 TV 主题的底色。
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(phoneCanvasColor()))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
+    /** 按手机端已保存的主题偏好取启动窗口底色（默认沉浸暗场 · 深色）。 */
+    private fun phoneCanvasColor(): Int {
+        val prefs = getSharedPreferences("mobile_ui_prefs", MODE_PRIVATE)
+        val style = prefs.getString("theme_style", null)
+        val mode = prefs.getString("theme_mode", null)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val dark = when (mode) {
+            "light" -> false
+            "dark" -> true
+            else -> systemDark
+        }
+        return when (style) {
+            "warm" -> if (dark) 0xFF1A1512.toInt() else 0xFFFCF8F4.toInt()
+            "cards" -> if (dark) 0xFF0F1012.toInt() else 0xFFF3F4F6.toInt()
+            else -> if (dark) 0xFF0E0E11.toInt() else 0xFFF6F6F8.toInt()
         }
     }
 
@@ -312,7 +417,7 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyFullscreen()
+        if (hasFocus && isTvDevice) applyFullscreen()
     }
 
     private fun applyFullscreen() {

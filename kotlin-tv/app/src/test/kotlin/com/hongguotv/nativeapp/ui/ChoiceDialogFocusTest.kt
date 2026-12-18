@@ -121,6 +121,7 @@ class ChoiceDialogFocusTest {
     }
 
     /** 与 ChoiceDialog 同构的最小探针：BoxWithConstraints 子组合延迟 + 焦点绑第 3 项。 */
+    @Suppress("UnusedBoxWithConstraintsScope") // 刻意用 BoxWithConstraints 复现 SubcomposeLayout 延迟，scope 本就不需要读取
     @Composable
     private fun ProbeDialog(useRetry: Boolean, results: MutableList<Boolean>) {
         val target = remember { FocusRequester() }

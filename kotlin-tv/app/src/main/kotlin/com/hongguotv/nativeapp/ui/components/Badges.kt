@@ -418,7 +418,8 @@ internal fun rememberShimmerSweep(): Float {
  * 返回 0 表示没找到。
  */
 fun Series.badgeEpisodeCount(): Int =
-    Regex("(\\d{1,4})\\s*集").find(badge)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    Regex("(\\d+)\\s*集").find(badge)?.groupValues?.getOrNull(1)
+        ?.toLongOrNull()?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
 
 /**
  * 一句话是不是只在说集数（「全80集」「更新至第12集」「共 24 集」）。
@@ -428,8 +429,8 @@ fun Series.badgeEpisodeCount(): Int =
  */
 internal fun String.isEpisodeOnlyText(): Boolean {
     val trimmed = trim()
-    if (trimmed.isBlank() || Regex("(\\d{1,4})\\s*集").find(trimmed) == null) return false
-    return Regex("^(全|更新至|已更新至|共|已更新)?\\s*\\d{1,4}\\s*集$").matches(trimmed)
+    if (trimmed.isBlank() || Regex("(\\d+)\\s*集").find(trimmed) == null) return false
+    return Regex("^(全|更新至|已更新至|共|已更新)?\\s*\\d+\\s*集$").matches(trimmed)
 }
 
 /**

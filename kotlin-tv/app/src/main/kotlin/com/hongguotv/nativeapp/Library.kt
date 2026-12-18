@@ -232,6 +232,7 @@ class Library(context: Context) {
     fun unhideAll() { state().unhideAll(); persist("hidden") }
     fun rememberSearch(query: String, type: ContentType) { state().rememberSearch(query, type); persist("searches") }
     fun clearSearches() { state().clearSearches(); persist("searches") }
+    fun removeSearch(query: String) { state().removeSearch(query); persist("searches") }
     fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched"); removeEpisodeProgress(id) }
     fun clearHistory() { state().clearHistory(); persist("progress", "watched"); clearEpisodeProgress() }
 

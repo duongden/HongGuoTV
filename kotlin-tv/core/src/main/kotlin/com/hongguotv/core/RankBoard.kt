@@ -4,16 +4,17 @@ package com.hongguotv.core
 /**
  * 榜单的内容类型（官方榜单分组）。
  *
- * 声明顺序即页面上的内容签顺序：综合 → 真人剧 → 漫剧 → AI剧。
- * 真人剧排在最前是因为大盘里它的量最大，漫剧和 AI 剧属于扩展口味，放后面。
+ * 声明顺序即页面上的剧种签顺序，对齐参考图：综合 → 系列剧 → 漫剧 → 真人剧 → AI剧。
+ * 顺序只影响 UI 展示，没有任何 ordinal 依赖（首页/推荐用具名常量，TV 焦点按 board 匹配）。
  */
 enum class RankBoard(
     val label: String,
     val jsGroup: String,
 ) {
     TOTAL("综合", "all"),
-    REAL("真人剧", "human"),
+    SERIES("系列剧", "series_album"),
     COMIC("漫剧", "comic_series_rank"),
+    REAL("真人剧", "human"),
     AI("AI剧", "ai_playlet"),
     ;
 
@@ -21,35 +22,48 @@ enum class RankBoard(
 }
 
 /**
- * 榜单口径：官方「全部」分组下共 8 个子榜，这里留 5 个。
+ * 榜单口径。id 表来自 main.js 的 rankingBoards() 实拉（2026-12-17，放宽 JS 分组白名单后）：
+ * 官方共 5 个剧种分组、30 个榜单——
+ *   综合(all)           9 种：推荐/热播/新剧/预约/热搜/臻果/追更/必看/收藏
+ *   系列剧(series_album) 2 种：推荐/新季
+ *   漫剧(comic)         5 种：推荐/热播/新剧/预约/热搜
+ *   真人剧(human)       7 种：推荐/热播/新剧/预约/热搜/必看/收藏
+ *   AI剧(ai_playlet)    7 种：推荐/热播/新剧/预约/热搜/必看/收藏
  *
- * 砍掉的 3 个（热搜/必看/收藏）不是数据重复，而是**语义重复**：
- * 对观众来说它们都是「火」，只是统计窗口不同，每次切换都要重新判断差别，
- * 这才是「榜太多」的真实成本。留下的 5 个各回答一个不同的问题：
- * 热播=大家在看什么，推荐=有什么没见过的，新剧=最近上了什么，
- * 臻果=哪部口碑好，预约=大家最期待哪部待播剧。
+ * 系列剧是参考图第一行明确要有的剧种，官方也确实返回了 series_album 分组，
+ * 但旧 JS 的 rankingBoards()/rankings() 白名单只认 4 个分组，把它过滤掉了；现已放行。
+ * 系列剧只有「推荐榜 + 新季榜」，新季榜是它独有（对应官方 series_album_new_rank）。
  *
- * [boardIds] 是固定 id 表，**不能按命名规则猜**：官方命名不统一
- * （综合推荐是 `ranklist_hot_sc`，漫剧推荐却是 `comic_series_hot_rank`），
- * 旧版本用 `endsWith("hot_play")` 匹配，综合栏因此错拿了推荐榜。
- * id 出处：hongguo-desktop docs/hongguo-api-endpoints.md「全部 tab 的 8 个子榜」。
+ * 页面改成「上面选剧种、下面选榜类型」后，availableBoards 由 boardIds 的 key
+ * 反推：某个剧种下没有这个榜，第二行就不显示它。比如点系列剧时第二行只剩推荐/新季两个，
+ * 点漫剧时没有臻果/追更/必看/收藏；数据驱动，官方加榜减榜无需改 UI。
  *
- * [availableBoards] 决定内容签显示哪些类型：臻果榜、预约榜在全站只有一个入口
- * （官方只给了 `hongguo-app:all:ranklist_prestige` 与 `hongguo-app:all:ranklist_subscribe`），
- * 此时内容签那一行整行不渲染，而不是留一排点进去就是空页的死键。
+ * boardIds 是固定 id 表，不能按命名规则猜：官方命名不统一
+ * （综合推荐是 ranklist_hot_sc，漫剧推荐却是 comic_series_hot_rank，
+ * 系列剧新季是 series_album_new_rank），旧版本用 endsWith("hot_play") 匹配，
+ * 综合组因此错拿了推荐榜。
  */
 enum class RankKind(
     val label: String,
     val tagline: String,
-    private val boardIds: Map<String, String>,
-    /**
-     * 只在这些内容类型下提供；null = 全部四类。
-     *
-     * 默认值不能直接写 `RankBoard.entries`：枚举常量的构造发生在 RankBoard 的
-     * 静态初始化里，那时它的 entries 还没赋值，会拿到 null。所以延迟到运行时算。
-     */
-    private val restrictedBoards: Set<RankBoard>? = null,
+    val boardIds: Map<String, String>,
 ) {
+    RECOMMEND(
+        label = "推荐榜",
+        tagline = "按兴趣挑的，和首页不重样",
+        boardIds = mapOf(
+            "all" to "ranklist_hot_sc",
+            "series_album" to "series_album_hot_sc",
+            "human" to "human_hot_sc",
+            "comic_series_rank" to "comic_series_hot_rank",
+            "ai_playlet" to "ai_playlet_hot_sc",
+        ),
+    ),
+    NEW_SEASON(
+        label = "新季榜",
+        tagline = "系列剧新一季的热度排名",
+        boardIds = mapOf("series_album" to "series_album_new_rank"),
+    ),
     HEAT(
         label = "热播榜",
         tagline = "现在大家都在看",
@@ -58,16 +72,6 @@ enum class RankKind(
             "human" to "human_hot_play",
             "comic_series_rank" to "comic_series_hot_play",
             "ai_playlet" to "ai_playlet_hot_play",
-        ),
-    ),
-    RECOMMEND(
-        label = "推荐榜",
-        tagline = "按兴趣挑的，和首页不重样",
-        boardIds = mapOf(
-            "all" to "ranklist_hot_sc",
-            "human" to "human_hot_sc",
-            "comic_series_rank" to "comic_series_hot_rank",
-            "ai_playlet" to "ai_playlet_hot_sc",
         ),
     ),
     FRESH(
@@ -80,30 +84,74 @@ enum class RankKind(
             "ai_playlet" to "ai_playlet_new_rank",
         ),
     ),
+    RESERVE(
+        label = "预约榜",
+        tagline = "期待上线的作品",
+        boardIds = mapOf(
+            "all" to "ranklist_subscribe",
+            "human" to "human_subscribe",
+            "comic_series_rank" to "comic_series_subscribe",
+            "ai_playlet" to "ai_playlet_subscribe",
+        ),
+    ),
+    SEARCH(
+        label = "热搜榜",
+        tagline = "大家都在搜",
+        boardIds = mapOf(
+            "all" to "ranklist_hot_search_sc",
+            "human" to "human_hot_search",
+            "comic_series_rank" to "comic_series_hot_search",
+            "ai_playlet" to "ai_playlet_hot_search",
+        ),
+    ),
     RATED(
         label = "臻果榜",
         tagline = "已开分剧集的口碑排名",
         boardIds = mapOf("all" to "ranklist_prestige"),
-        restrictedBoards = setOf(RankBoard.TOTAL),
     ),
-    RESERVE(
-        label = "预约榜",
-        tagline = "期待上线的作品",
-        boardIds = mapOf("all" to "ranklist_subscribe"),
-        restrictedBoards = setOf(RankBoard.TOTAL),
+    CHASE(
+        label = "追更榜",
+        tagline = "近七天追更人数排名",
+        boardIds = mapOf("all" to "ranklist_chase_update"),
+    ),
+    MUST_WATCH(
+        label = "必看榜",
+        tagline = "2025 年后回溯最高热度",
+        boardIds = mapOf(
+            "all" to "ranklist_must_watch",
+            "human" to "human_must_watch",
+            "ai_playlet" to "ai_playlet_must_watch",
+        ),
+    ),
+    FOLLOWED(
+        label = "收藏榜",
+        tagline = "累计收藏人数排名",
+        boardIds = mapOf(
+            "all" to "ranklist_followed",
+            "human" to "human_followed",
+            "ai_playlet" to "ai_playlet_followed",
+        ),
     ),
     ;
 
     /** 该榜在某个分组下的官方 id；没有配置表示这组不提供这个榜。 */
     fun boardId(group: String): String? = boardIds[group]
 
-    /** 该榜覆盖的内容类型。只有一个时页面不渲染内容签那一行。 */
-    val availableBoards: Set<RankBoard> by lazy { restrictedBoards ?: RankBoard.entries.toSet() }
+    /** 某个剧种下是否提供这个榜——第二行榜签据此动态显隐。 */
+    fun supports(board: RankBoard): Boolean = boardId(board.jsGroup) != null
 
-    /** 切到这个榜时若当前类型不适用，落到哪一类（臻果/预约→综合）。 */
+    /**
+     * 该榜覆盖的剧种，由 boardIds 反推（官方加榜减榜自动跟随）。
+     * 不能写成枚举常量初始值：那时 RankBoard.entries 还没赋值，故延迟到运行时算。
+     */
+    val availableBoards: Set<RankBoard> by lazy {
+        RankBoard.entries.filter { it.jsGroup in boardIds }.toSet()
+    }
+
+    /** 切到这个榜时若当前剧种不适用，落到哪一类（臻果/追更只给综合）。 */
     val defaultBoard: RankBoard get() = availableBoards.first()
 
-    /** 页面副标题兜底：脚本没给描述时用「红果官方热播榜 · 实时更新」这类文案。 */
+    /** 页面副标题兜底：脚本没给描述时用文案。 */
     val sourceText: String get() = "红果官方$label · $tagline"
 }
 

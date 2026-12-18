@@ -39,6 +39,7 @@ import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.DanmakuLoader
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.RemoteVideo
+import com.hongguotv.core.StreamInfo
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.Series
 import com.hongguotv.core.VideoFrameMode
@@ -47,10 +48,10 @@ import com.hongguotv.core.VideoRotation.Companion.next
 import com.hongguotv.js.HongguoJsDanmaku
 import com.hongguotv.js.HongguoJsStore
 import com.hongguotv.js.HongguoJsStreamSource
+import com.hongguotv.nativeapp.CrashReporter
 import com.hongguotv.nativeapp.DanmakuRenderer
 import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
-import com.hongguotv.nativeapp.VideoDataSource
 import com.hongguotv.nativeapp.playbackStreamSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +108,37 @@ internal fun formatRate(bitsPerSec: Float): String {
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
+/**
+ * 首页视频流（第一层沉浸刷剧）「记入观看历史」的触发策略。
+ * 只作用于手机端第一层视频流；TV 端与第一层以外的播放完全不受影响。
+ *
+ * - [ALL]：任意播放（开始起播即记）。
+ * - [FIRST_EPISODE]：当前剧播完整整第一集才记。
+ * - [FULLSCREEN]：仅当进入第二层全屏观看才记（视频流里不记）。
+ * - [PLAY_5S]/[PLAY_10S]/[PLAY_20S]/[PLAY_30S]：当前剧累计播放达到该秒数才记。
+ * - [LEGACY]：保持历史默认行为（放映刷剧只记播完的集），未注入策略时的兜底。
+ */
+enum class FeedHistoryPolicy(val key: String, val label: String, val summary: String) {
+    ALL("all", "全部", "视频流里播放的短剧全部记入观看历史，划走也记"),
+    FIRST_EPISODE("first_episode", "播完第一集", "视频流里完整看完第一集才记入历史"),
+    FULLSCREEN("fullscreen", "进入全屏观看", "只在进入全屏播放页观看后才记入历史"),
+    PLAY_5S("play_5s", "播放5秒", "视频流里单集播放满 5 秒即记入历史"),
+    PLAY_10S("play_10s", "播放10秒", "视频流里单集播放满 10 秒即记入历史"),
+    PLAY_20S("play_20s", "播放20秒", "视频流里单集播放满 20 秒即记入历史"),
+    PLAY_30S("play_30s", "播放30秒", "视频流里单集播放满 30 秒即记入历史"),
+    LEGACY("legacy", "", "");
+
+    /** 对用户可见的选项（LEGACY 是内部兜底，不展示）。 */
+    companion object {
+        val userOptions: List<FeedHistoryPolicy> = listOf(
+            ALL, FIRST_EPISODE, FULLSCREEN, PLAY_5S, PLAY_10S, PLAY_20S, PLAY_30S
+        )
+
+        fun fromKey(key: String?): FeedHistoryPolicy =
+            userOptions.find { it.key == key } ?: LEGACY
+    }
+}
+
 class PlayerSession(
     private val context: Context,
     private val repository: ContentRepository,
@@ -133,6 +165,23 @@ class PlayerSession(
      * 详情页/点播为 false，原有的看一半也写续播行为完全不变。
      */
     private val startupMode: Boolean = false,
+    /**
+     * 单画面视图模式：暗场 feed 只有一个 PlayerView（无备用层），禁用双解码器 standby，
+     * 切集走同播放器 playlist 预载（queueNextEpisode），避免备用层切层时把画面切到空 view 黑屏。
+     * 播放页保持 false，双解码器无缝连播行为不变。
+     */
+    private val singleViewMode: Boolean = false,
+    /**
+     * 首页视频流历史策略的运行时读取器。手机端第一层 sharedPlayer 注入 VM/UI 状态读取，
+     * 用户改设置后立即生效；TV 端与第二层自建 session 不注入 → 默认 LEGACY，行为不变。
+     */
+    private val feedHistoryPolicyProvider: () -> FeedHistoryPolicy = { FeedHistoryPolicy.LEGACY },
+    /**
+     * 当前 session 是否正处在「第一层视频流」形态。handoff 到第二层全屏播放页时，
+     * 由 UI 置 false，使 FULLSCREEN 策略判定为「已进全屏」；返回第一层再置回 true。
+     * 仅在 feedHistoryPolicy=FULLSCREEN 时参与判定，其余策略不影响。
+     */
+    var inVideoFlow: Boolean = true,
 ) {
     // 跨季连播会在同一会话内把剧集整体换成下一季，因此 series/episodes 必须可观察，
     // 让 PlayerScreen 的季标题、集数、选集列表随之重组。
@@ -358,6 +407,31 @@ class PlayerSession(
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
+
+        // 离线优先：该集已缓存到本地明文 MP4 时，直接从文件起播，完全不联网、不取流、不解密。
+        // 缓存时写入的就是 readInto 产出的明文，因此这里 key=null、无需 OOIUa 校验。
+        val localCached = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
+            .localPath(series.id, episodeId)
+        if (localCached != null) {
+            val localInfo = StreamInfo(
+                url = "file://$localCached", key = null, quality = "离线缓存", mimeType = MimeTypes.VIDEO_MP4,
+            )
+            val localVideo = RemoteVideo(client, localInfo, localFile = java.io.File(localCached))
+            return try {
+                localVideo.prepare()
+                PlaybackDiagnostics.event("STREAM_OFFLINE_HIT", "play from local cache", mapOf(
+                    "episodeId" to episodeId, "path" to localCached,
+                ))
+                PreparedStream(localVideo, localInfo.quality)
+            } catch (failure: Throwable) {
+                // 本地文件损坏/被删：关掉后回落到正常联网取流。
+                runCatching { localVideo.close() }
+                PlaybackDiagnostics.event("STREAM_OFFLINE_FALLBACK", failure.toString(), mapOf("episodeId" to episodeId))
+                com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context).removeByPath(localCached, deleteFile = true)
+                createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl)
+            }
+        }
+
         PlaybackDiagnostics.event("STREAM_RESOLVE_BEGIN", "resolve stream", mapOf(
             "episodeId" to episodeId, "quality" to requestedQuality,
             "notifyFallback" to notifyOnFallback,
@@ -494,8 +568,8 @@ class PlayerSession(
      */
     private var dualDecoderBlocked by mutableStateOf(false)
 
-    /** 双播放器真正可用：用户开了开关，且没有因为设备解码能力被禁掉。 */
-    private val useDualDecoder: Boolean get() = extras.seamlessPlayback && !dualDecoderBlocked
+    /** 双播放器真正可用：用户在设置里开启「无感连播」，且没有因为设备解码能力被禁掉。 */
+    private val useDualDecoder: Boolean get() = extras.seamlessPlayback && !dualDecoderBlocked && !singleViewMode
 
     /** Compose observes this state: when dual decode falls back, remove the unused second video Surface. */
     val dualVideoLayers: Boolean get() = useDualDecoder
@@ -537,6 +611,8 @@ class PlayerSession(
     private var crossSeasonJob: Job? = null
     private var crossSeasonToken = 0
     private var released = false
+    /** 供上层共享会话判断是否可以继续复用（feed → 播放页交接时核对）。 */
+    val isReleased: Boolean get() = released
     private var lastSavedAt = 0L
     private var lastDiagnosticPositionAt = 0L
     private val retiredRemotes = mutableListOf<RemoteVideo>()
@@ -1114,6 +1190,9 @@ class PlayerSession(
             // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN，和备用实例不一致。
             exo.setAudioAttributes(mediaAudioAttributes(), false)
             exo.setHandleAudioBecomingNoisy(true)
+            runCatching {
+                exo.setWakeMode(if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
+            }
             exo.playWhenReady = true
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
@@ -1541,6 +1620,38 @@ class PlayerSession(
         if (slot in 0..1 && playerViews[slot] === view) playerViews[slot] = null
     }
 
+    /**
+     * 暗场 feed 的轻量画面绑定（对齐 TV 端「切剧只换内容、不重建 surface」）。
+     *
+     * feed 是单画面、无双层预载、无方向键切集，绝不能复用 [attachPlayerView]：
+     * 那套会 post queueNextEpisode/prepareStandby、改 translationX 双层位置，快速滑动时
+     * 每页 AndroidView 反复 attach 就会堆积一堆预载任务、并和 switchSeries 抢同一个 surface，
+     * 正是真人/漫剧/AI 频道「刷两下闪退」的根因（推荐频道池稳定、切剧少所以不复现）。
+     *
+     * 这里只做两件事：把当前主播放器绑到 view、同步缩放模式。不注册进 playerViews，
+     * 不动 layer order，不 post 任何预载——切剧由上层 settledPage 事件驱动 switchSeries。
+     */
+    fun attachFeedSurface(view: PlayerView) {
+        if (released) return
+        CrashReporter.log(
+            "FEED",
+            "attachSurface view=${System.identityHashCode(view)} series=${series.id} player=${System.identityHashCode(player)}",
+        )
+        if (view.player !== player) view.player = player
+        view.resizeMode = frameResizeMode
+        view.alpha = 1f
+        view.translationX = 0f
+    }
+
+    /** feed 画面解绑：只断播放器引用，不碰播放页那套双层状态。 */
+    fun detachFeedSurface(view: PlayerView) {
+        CrashReporter.log(
+            "FEED",
+            "detachSurface view=${System.identityHashCode(view)} series=${series.id} bound=${view.player === player}",
+        )
+        if (view.player === player) view.player = null
+    }
+
     private fun friendlyError(error: PlaybackException): String {
         val raw = (error.cause?.message ?: error.message).orEmpty()
         return when {
@@ -1663,11 +1774,38 @@ class PlayerSession(
                     pending.compareAndSet(preparedStream, null)
                     attach(preparedStream.video, targetIndex, startMs)
                 }.onFailure { failure ->
-                    buffering = false
-                    error = when {
-                        failure.message?.contains("不支持", true) == true -> failure.message.orEmpty()
-                        failure.message?.contains("解码", true) == true -> failure.message.orEmpty()
-                        else -> "无法获取播放地址：${failure.message ?: "未知错误"}"
+                    val message = failure.message.orEmpty()
+                    val fatal = message.contains("不支持", true) || message.contains("解码", true)
+                    // 解析自愈：进第二层 / 切集后的首次解析（createPreparedStream → resolveMedia）
+                    // 一旦失败，旧实现直接置 error 卡死，用户只能反复手点「重试」——即「不自愈、
+                    // 一直解析」。这里对齐播放中地址失效的 source retry：非致命失败做有限次退避
+                    // 重试 + 让地址缓存失效换线；次数封顶，避免真的无限解析。
+                    if (!fatal && sourceRetries < MAX_SOURCE_RETRIES &&
+                        !released && loadGeneration == requestGeneration
+                    ) {
+                        sourceRetries += 1
+                        val token = ++recoveryToken
+                        error = null
+                        errorKind = ""
+                        buffering = true
+                        loadingLabel = "解析未成功，正在重试 ${sourceRetries}/${MAX_SOURCE_RETRIES}"
+                        PlaybackDiagnostics.event("RESOLVE_RETRY", "解析失败自愈重试", mapOf(
+                            "episodeIndex" to targetIndex,
+                            "attempt" to sourceRetries,
+                            "reason" to message.take(160),
+                        ))
+                        invalidateStreamAddress()
+                        mainHandler.postDelayed({
+                            if (released || loadGeneration != requestGeneration || recoveryToken != token) return@postDelayed
+                            // allowStandbyWait=false：自愈重取不能再等备用实例，否则又绕回解析等待。
+                            prepare(targetIndex, startMs, allowStandbyWait = false)
+                        }, SOURCE_RETRY_BASE_MS * sourceRetries)
+                    } else {
+                        buffering = false
+                        error = when {
+                            fatal -> message
+                            else -> "无法获取播放地址：${message.takeIf { it.isNotBlank() } ?: "未知错误"}"
+                        }
                     }
                 }
             } finally {
@@ -1951,12 +2089,20 @@ class PlayerSession(
     }
 
     private fun episodeSource(id: String, video: RemoteVideo): MediaSource {
+        // 已离线缓存的集：直接读本地明文 MP4，不走网络/解密。
+        val localPath = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
+            .localPath(series.id, id)
         val item = MediaItem.Builder()
             .setMediaId(id)
-            .setUri("hongguotv://episode/$id")
+            .setUri(
+                if (localPath != null) android.net.Uri.fromFile(java.io.File(localPath))
+                else android.net.Uri.parse("hongguotv://episode/$id?q=${android.net.Uri.encode(video.info.quality.ifBlank { "auto" })}")
+            )
             .setMimeType(MimeTypes.VIDEO_MP4)
             .build()
-        return ProgressiveMediaSource.Factory { VideoDataSource(video) { } }.createMediaSource(item)
+        return ProgressiveMediaSource.Factory(
+            VideoPlaybackCache.dataSourceFactory(context, video, localPath = localPath)
+        ).createMediaSource(item)
     }
 
     // ------------------------------------------------------------ 备用播放器
@@ -2008,8 +2154,6 @@ class PlayerSession(
             clearStandby("已经是最后一集")
             return
         }
-        // 不再按 isLowRamDevice 一刀切：低内存标记并不等于当前可用内存不足。
-        // 统一按实时可用内存判断，低于 300MB 才退回单播放器。
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         if (activityManager == null) {
             switchToPlaylistPreload("无法读取设备内存信息，不启用双解码器")
@@ -2193,11 +2337,13 @@ class PlayerSession(
             val id = episodes[target]
             val item = MediaItem.Builder()
                 .setMediaId(id)
-                .setUri("hongguotv://episode/$id")
+                .setUri("hongguotv://episode/$id?q=${android.net.Uri.encode(video.info.quality.ifBlank { "auto" })}")
                 .setMimeType(MimeTypes.VIDEO_MP4)
                 .build()
             secondary.setMediaSource(
-                ProgressiveMediaSource.Factory { VideoDataSource(video) { } }.createMediaSource(item)
+                ProgressiveMediaSource.Factory(
+                    VideoPlaybackCache.dataSourceFactory(context, video)
+                ).createMediaSource(item)
             )
             secondary.prepare()
         } catch (problem: Exception) {
@@ -2538,6 +2684,8 @@ class PlayerSession(
         private set
     var danmakuColor by mutableIntStateOf(extras.danmakuColorMode)
         private set
+    var danmakuFocus by mutableStateOf(library.danmakuFocus)
+        private set
 
     fun changeDanmakuOpacity(value: Int) {
         danmakuOpacity = DanmakuPrefs.opacity(value)
@@ -2574,6 +2722,13 @@ class PlayerSession(
     fun changeDanmakuMergeRepeat(value: Boolean) {
         danmakuMergeRepeat = value
         library.danmakuMergeRepeat = value
+        applyDanmakuPrefs()
+    }
+
+    /** 焦点弹幕开关，切换后统一下发渲染器即时生效（与设置页共用同一份 library 偏好）。 */
+    fun changeDanmakuFocus(value: Boolean) {
+        danmakuFocus = value
+        library.danmakuFocus = value
         applyDanmakuPrefs()
     }
 
@@ -3025,11 +3180,35 @@ class PlayerSession(
     private var resumeOnForeground = false
 
     /**
+     * 后台播放（息屏听剧）：开启后切后台/锁屏不暂停，并给播放器挂上网络唤醒锁，
+     * 避免息屏后 CPU 休眠导致解码/下一集衔接停住。
+     */
+    var keepAliveInBackground: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            applyWakeMode()
+        }
+
+    private fun applyWakeMode() {
+        val mode = if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE
+        runCatching { player?.setWakeMode(mode) }
+        runCatching { standbyPlayer?.setWakeMode(mode) }
+    }
+
+    /**
      * Activity 进入后台（ON_STOP）：暂停播放并落盘进度。
      * 之前没有生命周期监听，切后台时页面未 dispose、播放器继续解码播放（声音/流量都在跑）。
+     * 开启「后台播放（息屏听剧）」时保持播放，由通知栏/锁屏播控接管暂停与切集。
      */
     fun onAppBackground() {
         if (released) return
+        if (keepAliveInBackground) {
+            // 保持出声：不暂停、不改用户播放意图；顺手落一次本地进度避免意外被杀丢进度。
+            resumeOnForeground = false
+            runCatching { save(completed = false, report = false) }
+            return
+        }
         resumeOnForeground = playing
         if (resumeOnForeground) {
             runCatching { player?.pause() }
@@ -3523,11 +3702,30 @@ class PlayerSession(
             episodeProgress[index] = ratio
             runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
         }
-        // 放映刷剧模式：只把「播完整集」记入接着看/历史。划走一部没看完的剧时，
-        // saveLeavingEpisode/心跳都会以 completed=false 进来，这里直接跳过剧级历史写入与云端上报，
-        // 避免刷一屏就在「接着看」里堆一堆只看开头的新剧。播完的集照常落盘，作为续播锚点。
-        // 详情页/点播（startupMode=false）完全走原逻辑：看一半退出也会写续播。
-        if (startupMode && !finished) return
+        // 放映刷剧模式的历史写入策略：
+        //  - 未注入策略（TV 端 / 第二层自建 session / 用户未设置）：LEGACY，保持原行为——
+        //    只记播完的集，划走的半集跳过，避免刷一屏就在「接着看」堆一堆只看开头的新剧。
+        //  - 手机端第一层视频流注入策略后按策略判定（全部 / 播完第一集 / 进全屏 / 满 N 秒）。
+        //  - handoff 到第二层全屏后 inVideoFlow=false，跳过策略、按点播行为写（看一半退出也记），
+        //    这正是「进入全屏观看」策略想要的效果。
+        if (startupMode && inVideoFlow) {
+            val policy = feedHistoryPolicyProvider()
+            if (policy == FeedHistoryPolicy.LEGACY) {
+                if (!finished) return
+            } else {
+                val allowed = when (policy) {
+                    FeedHistoryPolicy.ALL -> true
+                    FeedHistoryPolicy.FIRST_EPISODE -> finished && index == 0
+                    FeedHistoryPolicy.FULLSCREEN -> false // 视频流里不记，只在第二层全屏记
+                    FeedHistoryPolicy.PLAY_5S -> position >= 5_000L || finished
+                    FeedHistoryPolicy.PLAY_10S -> position >= 10_000L || finished
+                    FeedHistoryPolicy.PLAY_20S -> position >= 20_000L || finished
+                    FeedHistoryPolicy.PLAY_30S -> position >= 30_000L || finished
+                    FeedHistoryPolicy.LEGACY -> finished
+                }
+                if (!allowed) return
+            }
+        }
         val progress = com.hongguotv.core.BackupProgress(
             series = series,
             episodeId = currentEpisodeId,

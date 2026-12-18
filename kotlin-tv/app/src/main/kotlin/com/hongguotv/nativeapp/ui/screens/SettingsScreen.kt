@@ -104,6 +104,10 @@ import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.RotationScope
+import com.hongguotv.nativeapp.DeviceForm
+import com.hongguotv.nativeapp.DeviceFormDetector
+import com.hongguotv.nativeapp.DeviceFormPrefs
+import com.hongguotv.nativeapp.DisplayMode
 import com.hongguotv.nativeapp.HeroSource
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AppDialog
@@ -348,7 +352,21 @@ fun SettingsScreen(
                 when (section) {
                     SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm, { choice = it }, { slider = it })
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { slider = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
-                    SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }, { slider = it }) { showRotationDialog = true }
+                    SettingsSection.APPEARANCE -> appearancePanel(
+                        snapshot = snapshot,
+                        vm = vm,
+                        displayMode = DeviceFormPrefs.readMode(context),
+                        onChoice = { choice = it },
+                        onSlider = { slider = it },
+                        onRotation = { showRotationDialog = true },
+                        onDisplayMode = { mode ->
+                            DeviceFormPrefs.writeMode(context, mode)
+                            // 选到手机界面时重建 Activity：TV 大屏界面切回触控界面。
+                            if (DeviceFormDetector.resolveForm(context, mode) == DeviceForm.PHONE) {
+                                (context as? androidx.activity.ComponentActivity)?.recreate()
+                            }
+                        },
+                    )
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
                         snapshot = snapshot,
@@ -1248,10 +1266,28 @@ private fun danmakuColorLabel(mode: Int): String = when (mode) {
 private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
+    displayMode: DisplayMode,
     onChoice: (ChoiceRequest) -> Unit,
     onSlider: (SliderRequest) -> Unit,
     onRotation: () -> Unit,
+    onDisplayMode: (DisplayMode) -> Unit,
 ) {
+    item {
+        SettingRow(
+            title = "界面模式",
+            description = "自动识别电视与机顶盒；选择「手机」立即切回触控界面",
+            value = displayMode.label,
+            onClick = {
+                onChoice(
+                    ChoiceRequest(
+                        "界面模式",
+                        DisplayMode.entries.map { Choice(it.key, it.label) },
+                        displayMode.key,
+                    ) { onDisplayMode(DisplayMode.fromKey(it)) },
+                )
+            },
+        )
+    }
     item {
         SettingRow(
             title = "海报列数",
