@@ -435,9 +435,14 @@ internal fun todayCalendarStamp(): String {
 // 换日不再「替换文字 + 换底色」，而是整条日期带子横向滑一格、选中日居中：
 // 方向/速度/途经的格子都看得见。落定三件：选中格弹一下、底部金线展开、呼吸光晕。
 
+/** 视窗一次露出 5 格（对齐 TV 端 WINDOW_DAYS），选中格永远居中（第 3 格）。 */
+private const val MOBILE_DATE_WINDOW_DAYS = 5
 private const val MOBILE_DATE_CELL_W = 58f
 private const val MOBILE_DATE_GAP = 8f
 private const val MOBILE_DATE_STEP = MOBILE_DATE_CELL_W + MOBILE_DATE_GAP
+/** 固定视窗宽度：5 格宽 + 4 个间隙。基准固定，选中格恒居中，与天数/容器宽无关。 */
+private const val MOBILE_DATE_WINDOW_W =
+    MOBILE_DATE_CELL_W * MOBILE_DATE_WINDOW_DAYS + MOBILE_DATE_GAP * (MOBILE_DATE_WINDOW_DAYS - 1)
 /** 日期胶囊高度：容纳「月日 + 星期」两行。 */
 private const val MOBILE_DATE_CELL_H = 54f
 private val MOBILE_WEEK_NAMES = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
@@ -478,17 +483,15 @@ private fun MobileDateScroller(
     val density = LocalDensity.current
     val stepPx = with(density) { MOBILE_DATE_STEP.dp.toPx() }
     val cellPx = with(density) { MOBILE_DATE_CELL_W.dp.toPx() }
-    val gapPx = with(density) { MOBILE_DATE_GAP.dp.toPx() }
-    // 整条带子的实际宽度：n 个格子 + (n-1) 个间隙。
-    val stripWidthPx = allDates.size * cellPx + (allDates.size - 1).coerceAtLeast(0) * gapPx
-    // 可见窗口露出 5 格，选中格需落在第 3 格（正中）。带子实宽只覆盖实际天数，
-    // 天数少于窗口格数时基准偏左一格，额外右移一格把高亮从第 2 格挪到第 3 格。
-    val centerNudgePx = stepPx
+    // 对齐 TV 端 DateScroller：视窗宽度固定为 5 格，带子在固定视窗里走，
+    // offsetOf 以「视窗左缘 = 0、窗宽一半」为基准——与总天数、带子实宽无关，
+    // 选中格永远落在视窗正中（第 3 格）。之前用带子实宽 + 魔法偏移，天数一变或铺满就跑偏。
+    val windowPx = with(density) { MOBILE_DATE_WINDOW_W.dp.toPx() }
 
-    fun offsetOf(index: Int): Float = stripWidthPx / 2f + centerNudgePx - (index * stepPx + cellPx / 2f)
+    fun offsetOf(index: Int): Float = windowPx / 2f - (index * stepPx + cellPx / 2f)
 
     // 位移唯一驱动源；初值直接算在正确位置，避免首帧归位闪动。
-    val offset = remember(allDates, stepPx, stripWidthPx) {
+    val offset = remember(allDates, stepPx, windowPx) {
         Animatable(offsetOf(if (vmIndex >= 0) vmIndex else allDates.size / 2))
     }
     var settleTick by remember { mutableIntStateOf(0) }
@@ -498,65 +501,68 @@ private fun MobileDateScroller(
         settleTick++
     }
 
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(68.dp)
-            .clipToBounds()
-            // 手动左右滑动：红果日历的日期栏可以用手指直接拖动换日。
-            // 拖拽中实时平移带子（offset.snapTo），松手按当前位移吸附到最近一格并选中。
-            // 不改 centerIndex 时上面的 spring 动画不会触发，两者不冲突。
-            .pointerInput(allDates, stepPx) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        // offsetOf(i) = 半带子宽 + 偏移 - (i*step + 半格宽)，反解 i = (半带子宽 + 偏移 - offset - 半格宽)/step。
-                        val raw = (stripWidthPx / 2f + centerNudgePx - offset.value - cellPx / 2f) / stepPx
-                        val target = raw.coerceIn(0f, (allDates.size - 1).toFloat())
-                        val idx = kotlin.math.round(target).toInt().coerceIn(0, allDates.lastIndex)
-                        if (idx != localIndex.intValue) {
-                            localIndex.intValue = idx
-                            val stamp = allDates[idx].format(DateTimeFormatter.BASIC_ISO_DATE)
-                            if (stamp != selectedDate) onSelectDate(stamp)
-                            // centerIndex 变化会触发上面的 spring 动画把带子吸到新格。
-                        } else {
-                            // 滑动不足半格、没换日：手动把带子弹回选中格，否则停在偏移位置不对齐。
-                            dragScope.launch {
-                                offset.animateTo(offsetOf(localIndex.intValue), spring(dampingRatio = 0.86f, stiffness = 620f))
-                            }
-                        }
-                    },
-                    onDragCancel = {
-                        settleTick++
-                    },
-                ) { change, dragAmount ->
-                    change.consume()
-                    val next = (offset.value + dragAmount).coerceIn(
-                        offsetOf(allDates.lastIndex),
-                        offsetOf(0),
-                    )
-                    dragScope.launch { offset.snapTo(next) }
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
+    // 外层整行居中放置固定宽度视窗（对齐 TV 端：视窗宽度固定、选中格永远居中）。
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        // 视窗：宽度固定 5 格、超出裁掉，带子"在窗子里走"。手势判定同样以固定视窗为基准。
+        Box(
             Modifier
-                .wrapContentWidth(Alignment.Start, unbounded = true)
-                .graphicsLayer { translationX = offset.value },
-            verticalAlignment = Alignment.CenterVertically,
+                .width(MOBILE_DATE_WINDOW_W.dp)
+                .height(68.dp)
+                .clipToBounds()
+                // 手动左右滑动：红果日历的日期栏可以用手指直接拖动换日。
+                // 拖拽中实时平移带子（offset.snapTo），松手按当前位移吸附到最近一格并选中。
+                // 不改 centerIndex 时上面的 spring 动画不会触发，两者不冲突。
+                .pointerInput(allDates, stepPx) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            // offsetOf(i) = 半窗宽 - (i*step + 半格宽)，反解 i = (半窗宽 - offset - 半格宽)/step。
+                            val raw = (windowPx / 2f - offset.value - cellPx / 2f) / stepPx
+                            val target = raw.coerceIn(0f, (allDates.size - 1).toFloat())
+                            val idx = kotlin.math.round(target).toInt().coerceIn(0, allDates.lastIndex)
+                            if (idx != localIndex.intValue) {
+                                localIndex.intValue = idx
+                                val stamp = allDates[idx].format(DateTimeFormatter.BASIC_ISO_DATE)
+                                if (stamp != selectedDate) onSelectDate(stamp)
+                                // centerIndex 变化会触发上面的 spring 动画把带子吸到新格。
+                            } else {
+                                // 滑动不足半格、没换日：手动把带子弹回选中格，否则停在偏移位置不对齐。
+                                dragScope.launch {
+                                    offset.animateTo(offsetOf(localIndex.intValue), spring(dampingRatio = 0.86f, stiffness = 620f))
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            settleTick++
+                        },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        val next = (offset.value + dragAmount).coerceIn(
+                            offsetOf(allDates.lastIndex),
+                            offsetOf(0),
+                        )
+                        dragScope.launch { offset.snapTo(next) }
+                    }
+                },
         ) {
-            allDates.forEachIndexed { index, date ->
-                if (index > 0) Spacer(Modifier.width(MOBILE_DATE_GAP.dp))
-                val stamp = date.format(DateTimeFormatter.BASIC_ISO_DATE)
-                MobileDateCell(
-                    date = date,
-                    selected = index == centerIndex,
-                    settleTick = settleTick,
-                    onClick = {
-                        localIndex.intValue = index
-                        if (stamp != selectedDate) onSelectDate(stamp)
-                    },
-                )
+            Row(
+                Modifier
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .graphicsLayer { translationX = offset.value },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                allDates.forEachIndexed { index, date ->
+                    if (index > 0) Spacer(Modifier.width(MOBILE_DATE_GAP.dp))
+                    val stamp = date.format(DateTimeFormatter.BASIC_ISO_DATE)
+                    MobileDateCell(
+                        date = date,
+                        selected = index == centerIndex,
+                        settleTick = settleTick,
+                        onClick = {
+                            localIndex.intValue = index
+                            if (stamp != selectedDate) onSelectDate(stamp)
+                        },
+                    )
+                }
             }
         }
     }
