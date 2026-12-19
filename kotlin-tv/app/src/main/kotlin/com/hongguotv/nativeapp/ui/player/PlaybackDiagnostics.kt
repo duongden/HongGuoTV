@@ -120,9 +120,11 @@ internal object PlaybackDiagnostics {
 
     private fun recordLocked(name: String, detail: String, fields: Map<String, Any?>) {
         val context = appContext ?: return
-        // UI 交互埋点（评论/账号）：即使当前没有活跃播放会话也要落盘，否则从「我的」页
+        // UI 交互埋点（评论/账号/我的页分区）：即使当前没有活跃播放会话也要落盘，否则从「我的」页
         // 或首帧未就绪时点按钮，事件会被丢弃、无法定位「点了没反应」。这类事件写固定文件。
-        val uiEvent = name == "COMMENT_UI" || name == "ACCOUNT_UI"
+        // MINE_UI 必须在此白名单内：它就是为定位「我的页历史/收藏/预约/缓存分区点不动」加的埋点，
+        // 若漏加会被静默丢弃，日志里永远看不到分区点击 → 无法判断点击是否到达，形成诊断盲区。
+        val uiEvent = name == "COMMENT_UI" || name == "ACCOUNT_UI" || name == "MINE_UI"
         val file = sessionFile ?: if (uiEvent) {
             val dir = File(context.filesDir, "playback-diagnostics")
             if (!dir.exists()) dir.mkdirs()

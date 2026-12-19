@@ -31,6 +31,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -304,6 +305,15 @@ class PlayerSession(
     private var pendingRotationRebuild: Triple<Int, Long, Boolean>? = null
     /** 旋转重建后若原来处于暂停：attach 会无条件 playWhenReady=true，这里在首次起播时再按回去。 */
     private var rotationPauseAfterReady = false
+    /**
+     * 离页（切 tab / 切频道 / 关详情 / 主动暂停）后若异步取流还在跑，
+     * attach / standby 接管里那句 playWhenReady=true 会把刚按下的暂停顶掉，
+     * 造成「切到剧场等其它页面后后台偷偷起播」。pauseAndSave 置位，所有起播点
+     * 经 [allowAutoPlay] 压制，直到用户主动 play() 清位。与 rotationPauseAfterReady 并列。
+     */
+    private var pauseAfterAsyncReady = false
+    /** 异步准备完成后是否允许自动起播：离页挂起期间一律不自动起播。 */
+    private fun allowAutoPlay(): Boolean = !pauseAfterAsyncReady
     var loadingLabel by mutableStateOf("正在解析播放地址")
         private set
     var danmakuEnabled by mutableStateOf(library.danmaku)
@@ -407,15 +417,27 @@ class PlayerSession(
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
+        if (episodeId.startsWith(com.hongguotv.nativeapp.ui.data.OFFLINE_MISSING_PREFIX)) {
+            throw java.io.IOException("该集尚未缓存，当前无法离线播放")
+        }
+        val downloadManager = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
 
         // 离线优先：该集已缓存到本地明文 MP4 时，直接从文件起播，完全不联网、不取流、不解密。
         // 缓存时写入的就是 readInto 产出的明文，因此这里 key=null、无需 OOIUa 校验。
-        val localCached = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
-            .localPath(series.id, episodeId)
+        val localCached = downloadManager.localPath(series.id, episodeId)
         if (localCached != null) {
             val localInfo = StreamInfo(
-                url = "file://$localCached", key = null, quality = "离线缓存", mimeType = MimeTypes.VIDEO_MP4,
+                url = if (localCached.startsWith("content://")) localCached else "file://$localCached",
+                key = null, quality = "离线缓存", mimeType = MimeTypes.VIDEO_MP4,
             )
+            // content://（MediaStore）已由 localPath 验证可读，直接由 ContentDataSource 读取；
+            // 不再用 File(content://...) 去解析，避免公共下载目录缓存被误判失效。
+            if (localCached.startsWith("content://")) {
+                PlaybackDiagnostics.event("STREAM_OFFLINE_HIT", "play from local content uri", mapOf(
+                    "episodeId" to episodeId, "path" to localCached,
+                ))
+                return PreparedStream(RemoteVideo(client, localInfo), localInfo.quality)
+            }
             val localVideo = RemoteVideo(client, localInfo, localFile = java.io.File(localCached))
             return try {
                 localVideo.prepare()
@@ -427,9 +449,25 @@ class PlayerSession(
                 // 本地文件损坏/被删：关掉后回落到正常联网取流。
                 runCatching { localVideo.close() }
                 PlaybackDiagnostics.event("STREAM_OFFLINE_FALLBACK", failure.toString(), mapOf("episodeId" to episodeId))
-                com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context).removeByPath(localCached, deleteFile = true)
+                downloadManager.removeByPath(localCached, deleteFile = true)
                 createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl)
             }
+        }
+
+        // 原分集已删除（或本集来自合并产物）：命中合并文件内该集的切片，交给 episodeSource 裁剪。
+        val merged = downloadManager.mergedSegmentFor(series.id, episodeId)
+        if (merged != null) {
+            val url = if (merged.path.startsWith("content://")) merged.path else "file://${merged.path}"
+            val localInfo = StreamInfo(
+                url = url, key = null, quality = merged.qualityLabel, mimeType = MimeTypes.VIDEO_MP4,
+            )
+            // 本地切片由 MediaSource + ContentDataSource/FileDataSource 直接读取，这里只做轻量占位。
+            val mergedVideo = RemoteVideo(client, localInfo)
+            PlaybackDiagnostics.event("STREAM_MERGED_HIT", "play from merged segment", mapOf(
+                "episodeId" to episodeId, "path" to merged.path,
+                "startUs" to merged.startUs, "endUs" to merged.endUs,
+            ))
+            return PreparedStream(mergedVideo, merged.qualityLabel)
         }
 
         PlaybackDiagnostics.event("STREAM_RESOLVE_BEGIN", "resolve stream", mapOf(
@@ -585,6 +623,15 @@ class PlayerSession(
 
     /** 最近一次双播放器接管的时刻，用于冷却期判定。 */
     private var lastHandoffAt = 0L
+
+    /**
+     * 全屏交接专用的一次性放行：进入/退出全屏时播放器可能还没推进到有效位置（position=0），
+     * 此时仍允许写入一条观看记录（FULLSCREEN 策略要求「点开全屏即算看过」）。
+     */
+    private var allowZeroPositionWrite = false
+
+    /** 首页视频流策略（全部 / 播放满 N 秒）本集已触发落盘的键，避免每次心跳重复写盘。 */
+    private var feedPolicySavedKey = ""
 
     /**
      * 自愈令牌：每次 prepare 都会自增。
@@ -845,6 +892,16 @@ class PlayerSession(
             // 首次起播这一刻立刻按回去，保持用户原来的暂停状态（一次性）。
             if (isPlaying && rotationPauseAfterReady) {
                 rotationPauseAfterReady = false
+                runCatching { owner.pause() }
+                playing = false
+                danmakuView?.setPlaybackActive(false)
+                return
+            }
+            // 离页暂停后的兜底：若某条异步起播路径漏改、在 pauses 挂起期间真的起播了，
+            // 这里在首次 isPlaying 时按回去，杜绝缓冲阶段切 tab 后台偷偷播放。
+            // 注意不在这里清 pauseAfterAsyncReady——它由用户主动 play() 清除，
+            // 否则连播下一集时会被误放开。
+            if (isPlaying && pauseAfterAsyncReady) {
                 runCatching { owner.pause() }
                 playing = false
                 danmakuView?.setPlaybackActive(false)
@@ -1193,7 +1250,8 @@ class PlayerSession(
             runCatching {
                 exo.setWakeMode(if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
             }
-            exo.playWhenReady = true
+            // 离页暂停后重建播放器不自动起播（缓冲阶段切 tab 后台播放修复）。
+            exo.playWhenReady = allowAutoPlay()
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
             exo.addListener(listener)
@@ -1447,7 +1505,7 @@ class PlayerSession(
             exo.setMediaSource(episodeSource(episodes[target], video))
             if (atMs > 0L) exo.seekTo(atMs)
             exo.prepare()
-            exo.playWhenReady = true
+            exo.playWhenReady = allowAutoPlay()
             exo.setPlaybackSpeed(speed)
         }.onFailure { problem ->
             buffering = false
@@ -1775,7 +1833,8 @@ class PlayerSession(
                     attach(preparedStream.video, targetIndex, startMs)
                 }.onFailure { failure ->
                     val message = failure.message.orEmpty()
-                    val fatal = message.contains("不支持", true) || message.contains("解码", true)
+                    val fatal = message.contains("不支持", true) || message.contains("解码", true) ||
+                        message.contains("未缓存", true) || message.contains("尚未缓存", true)
                     // 解析自愈：进第二层 / 切集后的首次解析（createPreparedStream → resolveMedia）
                     // 一旦失败，旧实现直接置 error 卡死，用户只能反复手点「重试」——即「不自愈、
                     // 一直解析」。这里对齐播放中地址失效的 source retry：非致命失败做有限次退避
@@ -1830,7 +1889,8 @@ class PlayerSession(
             exo.setMediaSource(episodeSource(episodes[targetIndex], prepared))
             if (startMs > 0L) exo.seekTo(startMs)
             exo.prepare()
-            exo.playWhenReady = true
+            // 离页暂停后异步 attach 不自动起播：否则会顶掉切 tab 时的暂停，后台偷偷播放。
+            exo.playWhenReady = allowAutoPlay()
             exo.setPlaybackSpeed(speed)
             loadingLabel = ""
         } catch (problem: Exception) {
@@ -2090,19 +2150,30 @@ class PlayerSession(
 
     private fun episodeSource(id: String, video: RemoteVideo): MediaSource {
         // 已离线缓存的集：直接读本地明文 MP4，不走网络/解密。
-        val localPath = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
-            .localPath(series.id, id)
+        // 公共下载目录里的缓存是 content:// URI（MediaStore），私有目录/旧系统是文件路径。
+        // 若原分集已删除但存在合并产物，则读取合并文件并用 ClippingMediaSource 裁出本集区间，
+        // 使切换、续播、下一集仍按普通单集时间轴工作。
+        val manager = com.hongguotv.nativeapp.ui.data.MobileDownloadManager.get(context)
+        val localCached = manager.localPath(series.id, id)
+        val merged = if (localCached == null) manager.mergedSegmentFor(series.id, id) else null
+        val localPath = localCached ?: merged?.path
+        val localUri = localPath?.let { p ->
+            if (p.startsWith("content://")) android.net.Uri.parse(p)
+            else android.net.Uri.fromFile(java.io.File(p))
+        }
         val item = MediaItem.Builder()
             .setMediaId(id)
             .setUri(
-                if (localPath != null) android.net.Uri.fromFile(java.io.File(localPath))
-                else android.net.Uri.parse("hongguotv://episode/$id?q=${android.net.Uri.encode(video.info.quality.ifBlank { "auto" })}")
+                localUri
+                    ?: android.net.Uri.parse("hongguotv://episode/$id?q=${android.net.Uri.encode(video.info.quality.ifBlank { "auto" })}")
             )
             .setMimeType(MimeTypes.VIDEO_MP4)
             .build()
-        return ProgressiveMediaSource.Factory(
+        val source = ProgressiveMediaSource.Factory(
             VideoPlaybackCache.dataSourceFactory(context, video, localPath = localPath)
         ).createMediaSource(item)
+        if (merged == null) return source
+        return ClippingMediaSource(source, merged.startUs, merged.endUs)
     }
 
     // ------------------------------------------------------------ 备用播放器
@@ -2335,16 +2406,7 @@ class PlayerSession(
                 }
             })
             val id = episodes[target]
-            val item = MediaItem.Builder()
-                .setMediaId(id)
-                .setUri("hongguotv://episode/$id?q=${android.net.Uri.encode(video.info.quality.ifBlank { "auto" })}")
-                .setMimeType(MimeTypes.VIDEO_MP4)
-                .build()
-            secondary.setMediaSource(
-                ProgressiveMediaSource.Factory(
-                    VideoPlaybackCache.dataSourceFactory(context, video)
-                ).createMediaSource(item)
-            )
+            secondary.setMediaSource(episodeSource(id, video))
             secondary.prepare()
         } catch (problem: Exception) {
             PlayerLog.error("buildStandbyPlayer 失败：${problem::class.java.simpleName}: ${problem.message}")
@@ -2441,7 +2503,7 @@ class PlayerSession(
         // 预渲染阶段音量为 0（避免和第二实例抢声音），接管时必须恢复，
         // 否则下一集只有画面没有声音。
         standby.volume = 1f
-        standby.playWhenReady = true
+        standby.playWhenReady = allowAutoPlay()
         standby.setPlaybackSpeed(speed)
         // 备用实例接管前已经 READY，不会再回调 STATE_READY：这里手动补齐时长、画面参数与弹幕。
         runCatching {
@@ -2910,8 +2972,22 @@ class PlayerSession(
                 "dmView" to (danmakuView?.diagnostics() ?: "null"),
             ))
         }
-        if (now - lastSavedAt > 5000 && position > 0 && duration > 0) {
+        // 首页视频流「全部 / 播放满 N 秒」策略：达到阈值的那次心跳立即落盘，
+        // 不等 5 秒轮询（否则「播放5秒」可能拖到 10 秒才写入）；每集每种策略只触发一次。
+        val policyNow = if (startupMode && inVideoFlow) feedHistoryPolicyProvider() else null
+        val policyKey = policyNow?.let { "${it.key}:${series.id}:$currentEpisodeId" }.orEmpty()
+        val policyReached = policyNow != null && duration > 0 && position > 0 &&
+            policyKey != feedPolicySavedKey && when (policyNow) {
+            FeedHistoryPolicy.ALL -> true
+            FeedHistoryPolicy.PLAY_5S -> position >= 5_000L
+            FeedHistoryPolicy.PLAY_10S -> position >= 10_000L
+            FeedHistoryPolicy.PLAY_20S -> position >= 20_000L
+            FeedHistoryPolicy.PLAY_30S -> position >= 30_000L
+            else -> false
+        }
+        if ((now - lastSavedAt > 5000 && position > 0 && duration > 0) || policyReached) {
             lastSavedAt = now
+            if (policyReached) feedPolicySavedKey = policyKey
             save(completed = false)
         }
         // 心跳顺带兜住备用实例：被清掉 / 建失败时最多 3 秒补回来，别等到播完才发现没有下一集。
@@ -3154,6 +3230,7 @@ class PlayerSession(
         // 用户主动切换播放态：取消「焦点回来自动续播」的挂起意图。
         resumeOnAudioFocusGain = false
         if (error != null) {
+            pauseAfterAsyncReady = false
             prepare(index, position)
             return
         }
@@ -3161,12 +3238,18 @@ class PlayerSession(
             exo.pause()
             // 暂停就落一次盘：用户停在这里切走/息屏，记录也不会丢；同时上报云端进度。
             save(completed = false, report = true)
-        } else exo.play()
+            // 与 pauseAndSave 一致挂起压制：主动暂停后不该被在途异步 attach 顶起来。
+            pauseAfterAsyncReady = true
+        } else {
+            pauseAfterAsyncReady = false
+            exo.play()
+        }
     }
 
     fun play() {
-        // 用户主动恢复播放：取消「焦点回来自动续播」的挂起意图。
+        // 用户主动恢复播放：取消「焦点回来自动续播」与「离页压制异步起播」的挂起意图。
         resumeOnAudioFocusGain = false
+        pauseAfterAsyncReady = false
         player?.play()
     }
 
@@ -3174,6 +3257,36 @@ class PlayerSession(
         // 用户主动暂停：焦点回来就不该再自动续播。
         resumeOnAudioFocusGain = false
         player?.pause()
+    }
+
+    /**
+     * 暂停并立即落盘：用户点暂停、离开视频流切 tab、切频道时调用。
+     * 之前这些位置只调 pause() 不保存，导致「播放满 N 秒 / 全部」等策略在切走前从未写入历史。
+     */
+    fun pauseAndSave() {
+        pause()
+        // 挂起「异步起播压制」：离页暂停后，在途的 switchSeries→prepare→attach 完成时
+        // 不得再自动起播（缓冲阶段切 tab 后台偷偷播放的根因）。用户主动 play() 会清掉。
+        pauseAfterAsyncReady = true
+        save(completed = false, report = true)
+    }
+
+    /**
+     * 第二层全屏交接落盘：进入全屏、退出全屏各调用一次。
+     * 全屏属于点播语义（调用时 inVideoFlow=false，save 会跳过首页视频流策略直接记录），
+     * 即使 position 还是 0（刚点全屏马上退出）也写一条记录；
+     * 但已有历史进度时不拿 0 去覆盖旧记录。
+     */
+    fun saveFullscreenView(report: Boolean = true) {
+        refreshPosition()
+        if (position <= 0L && library.progress(series.id) != null) return
+        allowZeroPositionWrite = true
+        try {
+            // 位置还是 0 的补记只写本机，不上报云端（避免把云端已有进度写成 0）。
+            save(completed = false, report = report && position > 0L)
+        } finally {
+            allowZeroPositionWrite = false
+        }
     }
 
     /** 切到后台前是否在播：仅当切后台时正在播，回到前台才自动恢复，避免覆盖用户的手动暂停。 */
@@ -3497,11 +3610,11 @@ class PlayerSession(
     }
 
     fun next() {
-        if (index < episodes.lastIndex) { nonAlignedDowngraded = false; prepare(index + 1, 0L) }
+        if (index < episodes.lastIndex) { nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index + 1, 0L) }
     }
 
     fun previous() {
-        if (index > 0) { nonAlignedDowngraded = false; prepare(index - 1, 0L) }
+        if (index > 0) { nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index - 1, 0L) }
     }
 
     fun selectEpisode(target: Int) {
@@ -3513,6 +3626,7 @@ class PlayerSession(
                 runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
             }
             nonAlignedDowngraded = false
+            pauseAfterAsyncReady = false
             prepare(target, 0L)
         }
     }
@@ -3690,14 +3804,14 @@ class PlayerSession(
                 if (total > 0L) duration = total
             }
         }
-        if (position <= 0 && !completed) return
+        if (position <= 0 && !completed && !allowZeroPositionWrite) return
         // STATE_ENDED 不是唯一信号：用户在片尾最后几秒按返回、或片源时长比实际画面长，
         // 都收不到 ENDED，只靠事件标记会留下「99% 未看完」的记录（历史页挂着进度条、
         // 详情页写着「继续第 N 集」）。这里统一按「片尾余量」补判，口径见 WatchState。
         val finished = completed || com.hongguotv.core.WatchState.isFinished(position, duration)
         // 每集进度环：会话内 Map 供本次选集抽屉即时显示；同时落盘到本地，退出再进、详情页选集
         // 也能看到。completed 记满。这是「按集」的观看痕迹，不进接着看/历史列表，放映模式照写。
-        if (duration > 0L) {
+        if (duration > 0L && (position > 0L || finished)) {
             val ratio = if (finished) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
             episodeProgress[index] = ratio
             runCatching { library.saveEpisodeProgress(series.id, index, ratio) }

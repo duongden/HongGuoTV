@@ -112,6 +112,7 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.ScriptSetupState
 import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
 import com.hongguotv.nativeapp.ui.player.PlayerSession
+import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
 import com.hongguotv.nativeapp.ui.data.UpdateUiState
 import kotlinx.coroutines.delay
@@ -119,8 +120,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
-/** 导航栏主体高度的默认值（dp）：两种样式共用，默认 45。 */
-private const val DEFAULT_NAV_BAR_HEIGHT_DP = 45
+/** 导航栏主体高度的默认值（dp）：两种样式共用，默认 50。 */
+private const val DEFAULT_NAV_BAR_HEIGHT_DP = 50
 
 /**
  * 手机端应用根节点：底部四 Tab + 二级页面路由 + 全局登录面板与更新弹窗。
@@ -146,7 +147,7 @@ fun MobileApp(vm: AppViewModel) {
     var navBarLabelMode by remember {
         mutableStateOf(MobileNavBarLabelMode.fromKey(prefs.getString("nav_bar_label_mode", null)))
     }
-    // 导航栏主体高度（dp）：默认 45；点过 +/− 或手动输入后落盘为绝对值，两种样式共用。
+    // 导航栏主体高度（dp）：默认 50；点过 +/− 或手动输入后落盘为绝对值，两种样式共用。
     var navBarHeightOverride by remember {
         mutableStateOf(prefs.getInt("nav_bar_height_dp", -1).takeIf { it in 40..80 })
     }
@@ -262,6 +263,10 @@ private fun MobileAppContent(
     val feedHistoryPolicy by vm.feedHistoryPolicy.collectAsStateWithLifecycle()
     // 评论弹框目标从 VM 收集：与账号面板同理，切剧/切 tab 重建组合时局部 remember 会脱节。
     val commentSheet by vm.commentSheet.collectAsStateWithLifecycle()
+    // 「我的」页当前分区由 VM 持有：读这里即可，写入统一走 vm.setMineSection。
+    val mineSection by vm.mineSection.collectAsStateWithLifecycle()
+    // 「我的」页左上角「识别」页状态：与 TV 投播共用分享文案解析。
+    val identifyState by vm.identify.collectAsStateWithLifecycle()
     // 沉浸首页懒创建共享播放器要读这四个池的首部：在组合层收集，避免在组合中直接读 StateFlow.value。
     val startupCandidates by vm.startupCandidates.collectAsStateWithLifecycle()
     val shortPool by vm.shortPool.collectAsStateWithLifecycle()
@@ -308,10 +313,27 @@ private fun MobileAppContent(
         if (route !is MobileRoute.Player) sharedPlayer?.onAppBackground()
     }
 
-    // 首页视频流历史策略中的「进入全屏观看」：sharedPlayer 被 handoff 到第二层全屏播放页时，
+    // 首页视频流历史策略中的「进入全屏观看」：sharedPlayer 被交接给第二层全屏播放页时，
     // 标记它已离开视频流；返回第一层再置回。只有 FULLSCREEN 策略关心此标志，其余策略不受影响。
+    // 进入/退出全屏的这一刻各落一次盘：
+    //  - 进入：点开全屏即算观看（FULLSCREEN 策略要求，即使马上退出也要记入历史）；
+    //  - 退出：趁 inVideoFlow 仍为 false 按点播口径保存全屏期间进度，再恢复视频流态。
+    // 仅在「这部共享会话确实交给了全屏页」时处理，从详情/搜索另起的播放器不碰它。
     LaunchedEffect(route) {
-        sharedPlayer?.inVideoFlow = route !is MobileRoute.Player
+        val current = route
+        val s = sharedPlayer ?: return@LaunchedEffect
+        if (s.isReleased) return@LaunchedEffect
+        if (current is MobileRoute.Player) {
+            if (s.series.id != current.series.id) return@LaunchedEffect
+            s.inVideoFlow = false
+            s.saveFullscreenView(report = false)
+        } else {
+            if (!s.inVideoFlow) {
+                s.saveFullscreenView()
+                vm.syncWatchHistoryDeferred()
+            }
+            s.inVideoFlow = true
+        }
     }
 
     // 详情覆盖层：进详情自动暂停、返回自动恢复同一部剧，绝不切剧。
@@ -330,19 +352,16 @@ private fun MobileAppContent(
         // （detailOverlayOpen=false），无条件 play() 会漏出「切一下一声」。不在 feed 就只暂停。
         val inFeed = route == MobileRoute.Main && tab == MobileTab.HOME &&
             themeStyle == MobileThemeStyle.IMMERSIVE
-        if (detailOverlayOpen || !inFeed) s.pause() else s.play()
+        if (detailOverlayOpen || !inFeed) s.pauseAndSave() else s.play()
     }
 
     // 弹层/瞬态 UI state 必须声明在两个 early-return（bootstrap/splash）之前：
     // 若放在 early-return 之后，点击那一刻只要有一次重组走了启动页分支，这些 remember
     // 就被移出组合树并销毁，条件恢复后重建为初始值 → 置位丢失、面板永远打不开。
     // 真机埋点证实：账号连点 12 次无重组、评论置位后 8ms 被重置回 null，均是此因。
-    // 「我的」页当前分区：提升到本层跨 route 保持。点剧进详情时 route 切走，
-    // MobileMineScreen 被移出组合树销毁；若分区状态留在页面内部 remember，返回重建后
-    // 就会丢、回到默认历史（"没有从哪儿来回哪儿去"）。放这里即可让返回精确回到原分区。
-    var mineSection by remember { mutableStateOf(LibrarySection.HISTORY) }
-    // 缓存页设置图标入口的瞬态标志：置位后进设置页直接落到「网络与下载」，用完即清。
-    var settingsJumpToNetwork by remember { mutableStateOf(false) }
+    // 「我的」页当前分区状态已提升到 VM（vm.mineSection）：真机日志证实局部 remember
+    // 写进去后被组合重建重置回 HISTORY，每次点分区都是「HISTORY -> X」、页面永远不切。
+    // 放到 VM 单例后，写与读同源且跨组合重建保留，返回「我的」页也能精确回到原分区。
     // 账号面板（vm.state.accountSheetOpen）与评论弹框（vm.commentSheet）均已提升到 VM，
     // 只在组合层收集；此处仅保留真正属于本页瞬态的 resumingId。
     var resumingId by remember { mutableStateOf<String?>(null) }
@@ -375,7 +394,7 @@ private fun MobileAppContent(
     }
 
     fun openLibrary(section: LibrarySection) {
-        mineSection = section
+        vm.setMineSection(section)
         tab = MobileTab.MINE
         backStack.clear()
         route = MobileRoute.Main
@@ -464,6 +483,84 @@ private fun MobileAppContent(
         }
     }
 
+    // 已合并入口：按「完整剧集列表 + 集号下标」拉起播放页，PlayerSession 会把每集映射到
+    // 合并文件内对应切片；离线缺少的集用占位 ID 保持集号对齐，联网时优先用详情接口补全。
+    fun playMerged(seriesId: String, merged: MergedFile) {
+        scope.launch {
+            val manager = vm.downloadManager
+            if (manager.mergeStates.value.containsKey(seriesId)) {
+                vm.toast("正在合并中，完成后再播放合并文件")
+                return@launch
+            }
+            if (!manager.isMergedReadable(merged)) {
+                manager.dropMerged(merged)
+                vm.toast("合并文件已不存在，已移除失效记录")
+                return@launch
+            }
+            val items = manager.items.value.filter { it.seriesId == seriesId }
+            val products = manager.merges.value.filter { it.seriesId == seriesId }
+            val mergedHasMeta = merged.episodeIndexes.indices.any { i ->
+                !merged.episodeVideoIds.getOrNull(i).isNullOrBlank() &&
+                    (merged.episodeStartUs.getOrNull(i) ?: -1L) >= 0L &&
+                    (merged.episodeEndUs.getOrNull(i) ?: -1L) > (merged.episodeStartUs.getOrNull(i) ?: -1L)
+            }
+            if (!mergedHasMeta && items.none { it.state == com.hongguotv.nativeapp.ui.data.DownloadState.COMPLETED }) {
+                vm.toast("该合并文件由旧版本生成，缺少分段信息，请重新缓存后再合并")
+                return@launch
+            }
+            val known = HashMap<Int, String>()
+            products.sortedBy { it.createdAt }.forEach { p ->
+                p.episodeIndexes.forEachIndexed { i, episodeIndex ->
+                    val vid = p.episodeVideoIds.getOrNull(i)
+                    if (!vid.isNullOrBlank()) known[episodeIndex] = vid
+                }
+            }
+            items.filter { it.state == com.hongguotv.nativeapp.ui.data.DownloadState.COMPLETED }
+                .sortedBy { it.createdAt }
+                .forEach { known[it.episodeIndex] = it.videoId }
+            val total = maxOf(
+                items.maxOfOrNull { it.episodeCount } ?: 0,
+                products.maxOfOrNull { it.seriesEpisodeCount } ?: 0,
+                merged.seriesEpisodeCount,
+                (known.keys.maxOrNull() ?: -1) + 1,
+            )
+            if (total <= 0) {
+                vm.toast("合并文件缺少剧集信息，请重新合并")
+                return@launch
+            }
+            val title = merged.seriesTitle.ifBlank {
+                items.firstOrNull()?.seriesTitle.orEmpty()
+            }.ifBlank { "未命名剧集" }
+            val cover = merged.seriesCover.ifBlank {
+                items.firstOrNull()?.cover.orEmpty()
+            }
+            val missingPrefix = com.hongguotv.nativeapp.ui.data.OFFLINE_MISSING_PREFIX
+            val fallbackEpisodes = (0 until total).map { idx ->
+                known[idx] ?: "$missingPrefix$idx"
+            }
+            val seed = com.hongguotv.core.Series(
+                id = seriesId, title = title, cover = cover, episodes = fallbackEpisodes,
+            )
+            val detail = vm.playbackDetail(seed)
+            val onlineEpisodes = detail?.episodes
+            val episodes = if (!onlineEpisodes.isNullOrEmpty() &&
+                merged.episodeIndexes.all { it in onlineEpisodes.indices }
+            ) onlineEpisodes else fallbackEpisodes
+            val firstIndex = merged.episodeIndexes.minOrNull()
+            if (firstIndex == null || firstIndex !in episodes.indices) {
+                vm.toast("合并文件暂不可用")
+                return@launch
+            }
+            val playable = { idx: Int ->
+                idx in episodes.indices && !episodes[idx].startsWith(missingPrefix)
+            }
+            val (resumeIdx, resumePos) = vm.resumePoint(seriesId, episodes.size)
+            val startIdx = if (resumeIdx in merged.episodeIndexes && playable(resumeIdx)) resumeIdx else firstIndex
+            val startPos = if (startIdx == resumeIdx) resumePos else 0L
+            navigate(MobileRoute.Player(seed.copy(episodes = episodes), episodes, startIdx, startPos))
+        }
+    }
+
     // 首页可见性：进入首页时按需加载 / 刷新，离开时释放延迟刷新任务。
     val homeVisible = route == MobileRoute.Main && tab == MobileTab.HOME
     LaunchedEffect(state.booted, homeVisible) {
@@ -487,15 +584,10 @@ private fun MobileAppContent(
             // （由上方 Lifecycle ON_STOP 处理），不该让应用内切 tab 还在后台播上一部。
             // 回到 feed 的续播交给下方 detailOverlay effect / 切剧 effect，不在这里 play，
             // 避免与详情覆盖层的暂停态打架。
-            s.pause()
+            // 必须 pauseAndSave：只 pause 不落盘会让刚才在视频流里看的记录直接丢失
+            // （「全部 / 播放满 N 秒」等策略在切去「我的」看历史时永远查不到）。
+            s.pauseAndSave()
         }
-    }
-
-    // 全局提示条：与 TV 端一致的自动消失时长。
-    LaunchedEffect(state.toast) {
-        val message = state.toast ?: return@LaunchedEffect
-        delay(if (message.startsWith("正在保存尚未保存完成的数据")) 45_000 else 2400)
-        vm.clearToast()
     }
 
     // 启动后静默检查一次更新：仅发现新版才弹窗，不在播放页打扰。
@@ -639,12 +731,16 @@ private fun MobileAppContent(
                             state = state,
                             vm = vm,
                             section = mineSection,
-                            onSectionChange = { mineSection = it },
+                            onSectionChange = { vm.setMineSection(it) },
                             dark = dark,
                             onToggleDark = {
                                 val next = if (dark) MobileThemeMode.LIGHT else MobileThemeMode.DARK
                                 onSelectMode(next)
                                 vm.toast(if (dark) "已切换到日间模式" else "已切换到夜间模式")
+                            },
+                            onOpenIdentify = {
+                                vm.resetIdentify()
+                                navigate(MobileRoute.Identify)
                             },
                             onOpenSettings = { navigate(MobileRoute.Settings) },
                             onOpenAccount = {
@@ -654,12 +750,8 @@ private fun MobileAppContent(
                             onDetail = { openDetail(it) },
                             onResume = { resumeSeries(it) },
                             onDiscover = { selectTab(MobileTab.DISCOVER) },
-                            // 缓存页「管理」右侧设置图标：直接进设置页的「网络与下载」。
-                            onOpenSettingsFromCache = {
-                                settingsJumpToNetwork = true
-                                navigate(MobileRoute.Settings)
-                            },
                             onPlayCache = { sid, vid, idx -> playCached(sid, vid, idx) },
+                            onPlayMergedCache = { sid, merged -> playMerged(sid, merged) },
                         )
                     }
                 }
@@ -736,6 +828,15 @@ private fun MobileAppContent(
                             },
             )
 
+            MobileRoute.Identify -> MobileIdentifyScreen(
+                state = identifyState,
+                onBack = { goBack() },
+                onSubmit = { vm.identifyShareText(it) },
+                onPick = { vm.pickIdentifyCandidate(it) },
+                onOpenSeries = { openDetail(it) },
+                onConsumeOpen = { vm.consumeIdentifyOpen() },
+            )
+
             is MobileRoute.Player -> {
                 // 只把共享 session 交给暗场 feed 进来的这一路；series 不匹配（详情/搜索/缓存入口）
                 // 或已释放时传 null，播放页按原样自建，行为零变化。
@@ -774,8 +875,6 @@ private fun MobileAppContent(
                 vm = vm,
                 onBack = { goBack() },
                 onOpenTheme = { navigate(MobileRoute.Theme) },
-                openNetwork = settingsJumpToNetwork,
-                onNetworkConsumed = { settingsJumpToNetwork = false },
             )
 
             MobileRoute.Theme -> MobileThemeScreen(
@@ -828,19 +927,9 @@ private fun MobileAppContent(
             }
         }
 
-        MobileToast(
-            message = state.toast,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(
-                    bottom = when {
-                        route != MobileRoute.Main -> 26.dp
-                        navBarStyle == MobileNavBarStyle.CLASSIC -> (navBarHeightDp + 18).dp
-                        else -> (navBarHeightDp + 24).dp
-                    },
-                ),
-        )
+        // 全局通知已移至本 Box 最顶层（详情覆盖层/评论/账号/演员弹层之后）绘制，
+        // 否则详情页会把通知整块盖住，表现为「缓存了看不到提示，关掉详情才露出来」。
+        // （下方 actorSheet 之后统一挂载 MobileToast）
 
         // 播放页点剧名弹出的详情覆盖层：全屏不透明地盖在播放页之上，播放页 session 全程
         // 存活、静默暂停（无暂停/播放图标）。关闭只清空 overlay → 播放页自动续播，不切路由。
@@ -956,6 +1045,23 @@ private fun MobileAppContent(
                 onRetry = { state.actor.actor?.let(vm::openActor) },
             )
         }
+
+        // 全局通知最顶层：放在所有页面/详情覆盖层/评论/账号/演员弹层之后，
+        // 任何界面下的提示（例如详情页里的缓存入队通知）都能立刻看见，不会被盖住。
+        MobileToast(
+            message = state.toast,
+            kind = state.toastKind,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(
+                    bottom = when {
+                        route != MobileRoute.Main || detailOverlayOpen -> 26.dp
+                        navBarStyle == MobileNavBarStyle.CLASSIC -> (navBarHeightDp + 18).dp
+                        else -> (navBarHeightDp + 24).dp
+                    },
+                ),
+        )
     }
 
     MobileUpdateDialog(

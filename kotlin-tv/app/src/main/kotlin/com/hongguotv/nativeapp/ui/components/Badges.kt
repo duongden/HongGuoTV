@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.DramaBadge
@@ -87,6 +88,8 @@ fun OfficialBadge(
      * 现改为 0，与「共 N 集」用同一套行盒 + padding，同一水平线。
      */
     topTrim: Dp = d(0),
+    /** 三列小海报用的紧凑规格：字号与内边距同比缩小，避免角标占掉半张封面。 */
+    compact: Boolean = false,
 ) {
     if (!badge.isUsable) return
     val colors = badge.bgColors.mapNotNull(::parseBadgeColor)
@@ -98,10 +101,14 @@ fun OfficialBadge(
     val textColor = parseBadgeColor(badge.textColor) ?: Color.White
     // d()/toPx() 是 composable 的，预算成 px 再交给 draw lambda（lambda 内不是 composable 上下文）。
     val trimPx = with(LocalDensity.current) { topTrim.toPx() }
-    val radiusPx = with(LocalDensity.current) { d(7).toPx() }
+    val radiusPx = with(LocalDensity.current) { (if (compact) 4.5.dp else d(7)).toPx() }
     Text(
         badge.text.take(maxChars),
-        style = MaterialTheme.typography.labelSmall,
+        style = if (compact) {
+            MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, lineHeight = 10.5.sp)
+        } else {
+            MaterialTheme.typography.labelSmall
+        },
         color = textColor,
         fontWeight = FontWeight.Bold,
         maxLines = 1,
@@ -117,7 +124,10 @@ fun OfficialBadge(
                     cornerRadius = CornerRadius(radiusPx),
                 )
             }
-            .padding(horizontal = d(8), vertical = d(3)),
+            .padding(
+                horizontal = if (compact) 4.dp else d(8),
+                vertical = if (compact) 1.5.dp else d(3),
+            ),
     )
 }
 

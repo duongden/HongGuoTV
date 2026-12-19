@@ -50,6 +50,23 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
         return true
     }
 
+    /** 就地修补收藏条目的元数据（剧种/题材/分集等），不改顺序、不增删条目。 */
+    fun patchFavorites(updates: Map<String, Series>): Boolean {
+        if (updates.isEmpty()) return false
+        var changed = false
+        val next = favoriteRows.map { row ->
+            val patch = updates[row.id]
+            if (patch == null || patch == row) row else {
+                changed = true
+                patch
+            }
+        }
+        if (!changed) return false
+        favoriteRows = next
+        favoriteIds = favoriteRows.map { it.id }.toSet()
+        return true
+    }
+
     fun toggle(series: Series): Boolean {
         val added = !favorite(series.id)
         favoriteRows = (if (added) listOf(series) + favoriteRows else favoriteRows.filterNot { it.id == series.id }).take(500)

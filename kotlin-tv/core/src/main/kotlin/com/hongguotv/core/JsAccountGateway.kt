@@ -56,7 +56,64 @@ interface JsAccountGateway {
     fun deleteHistory(credentials: AccountCredentials, seriesId: String, videoId: String, updatedAt: Long)
 
     fun reservations(credentials: AccountCredentials, online: Boolean): List<CloudReservation>
+
+    /**
+     * 预约列表一页（含官方 online_total_count / offline_total_count，用于我的预约页展示
+     * 「已上线/未上线」总数；旧脚本没有总数字段时为 null）。
+     */
+    fun reservationsPage(credentials: AccountCredentials, online: Boolean): CloudReservationPage =
+        CloudReservationPage(reservations(credentials, online))
+
+    /**
+     * 批量删除云端预约记录（官方 reading/user/subscribe/delete/v；脚本自动回退逐条取消）。
+     * [itemIds] 为预约记录 id（row.item_id），不是剧集 id。
+     */
+    fun deleteReservations(credentials: AccountCredentials, itemIds: List<String>)
+
     fun reserve(credentials: AccountCredentials, work: RelatedWork)
+
+    // ---- 官方收藏夹（distribution/bookshelf_folder） ----
+
+    /** 收藏夹列表（分页拉全）。 */
+    fun favoriteFolders(credentials: AccountCredentials): List<CloudFavoriteFolder>
+
+    /** 某个收藏夹内的剧集一页（[offset]/[limit] 原样提交，游标原样回传）。 */
+    fun favoriteFolderItems(
+        credentials: AccountCredentials,
+        folderId: String,
+        offset: Int = 0,
+        limit: Int = 20,
+    ): CloudFavoriteFolderPage
+
+    fun createFavoriteFolder(credentials: AccountCredentials, name: String)
+    fun renameFavoriteFolder(credentials: AccountCredentials, folderId: String, name: String)
+    fun deleteFavoriteFolders(credentials: AccountCredentials, folderIds: List<String>)
+
+    /** 把收藏条目从 [sourceFolderId] 移到 [targetFolderId]（同一个收藏条目 itemId）。 */
+    fun moveFavoriteToFolder(
+        credentials: AccountCredentials,
+        itemId: String,
+        sourceFolderId: String,
+        targetFolderId: String,
+        contentType: Int = 1,
+        bookType: Int = 2,
+    )
+
+    /** 把收藏条目从若干收藏夹移除（不取消追剧/书架收藏本身）。 */
+    fun removeFavoriteFromFolder(
+        credentials: AccountCredentials,
+        itemId: String,
+        folderIds: List<String>,
+        contentType: Int = 1,
+        bookType: Int = 2,
+    )
+
+    // ---- 消息中心（reading/msgapi） ----
+
+    fun messageUnread(credentials: AccountCredentials): CloudMessageCounts
+
+    /** 消息列表；[groupType] 见官方 msg_group_type（10/2/3/1，默认 10）。 */
+    fun messages(credentials: AccountCredentials, groupType: Int = 10, cursor: String = ""): CloudMessagePage
 
     /**
      * 上新日历：按日期取当天上新/待上线的剧。需要登录态。
@@ -120,6 +177,12 @@ interface JsAccountGateway {
 
     /** 点赞 / 取消点赞某条评论；需要登录态。 */
     fun officialCommentSetLiked(seriesId: String, commentId: String, liked: Boolean)
+
+    /**
+     * 删除本人的评论 / 回复 / 弹幕（官方 comment/del/v1，按 [kind] = "comment"|"reply"|"danmaku"
+     * 选 service_id/data_type）；需要登录态。
+     */
+    fun officialCommentDelete(commentId: String, kind: String, credentials: AccountCredentials)
 
     /** 关注 / 取关作者（creatorFollow），需要登录态。 */
     fun creatorFollow(userId: String, relativeType: Int, follow: Boolean, credentials: AccountCredentials)

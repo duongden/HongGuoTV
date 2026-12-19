@@ -262,10 +262,10 @@ fun MobilePlayerScreen(
     LaunchedEffect(session) {
         session.play()
     }
-    // 点剧名进详情覆盖层：静默暂停（session 留在后台、不销毁），关闭后原样续播。
+    // 点剧名进详情覆盖层：静默暂停并落盘（session 留在后台、不销毁），关闭后原样续播。
     // 不用 session.pause() 的界面态：覆盖层全屏遮住播放页，这里只管播放器本身。
     LaunchedEffect(detailOverlayOpen) {
-        if (detailOverlayOpen) session.pause() else session.play()
+        if (detailOverlayOpen) session.pauseAndSave() else session.play()
     }
     LaunchedEffect(Unit) {
         while (true) {
@@ -288,7 +288,7 @@ fun MobilePlayerScreen(
     LaunchedEffect(Unit) {
         vm.sleepFire.collect { action ->
             if (action == SleepAction.PAUSE) {
-                session.pause()
+                session.pauseAndSave()
                 vm.toast("定时到点，已暂停播放")
             }
         }
@@ -382,7 +382,7 @@ fun MobilePlayerScreen(
                 override fun onNextEpisode() = session.next()
                 override fun onPreviousEpisode() = session.previous()
                 override fun onStopBackground() {
-                    session.pause()
+                    session.pauseAndSave()
                     BackgroundPlaybackService.userStop()
                 }
             })
@@ -474,7 +474,7 @@ fun MobilePlayerScreen(
     }
     fun togglePlayWithFlash() {
         if (session.playing) {
-            session.pause()
+            session.pauseAndSave()
             // 暂停态由中央常驻大播放按钮表达即可，不再叠一个会淡出的 flash 暂停图标，
             // 避免同屏出现「淡出的暂停图标 + 常驻播放图标」两个图标打架、不够清爽。
         } else {

@@ -14,7 +14,6 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -257,7 +256,7 @@ class ComposeActivity : ComponentActivity() {
                 runCatching {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("闪退日志", report))
-                    Toast.makeText(this, "已复制，可粘贴发给开发", Toast.LENGTH_SHORT).show()
+                    viewModel.toast("已复制，可粘贴发给开发")
                 }
             }
             .setNegativeButton("关闭", null)

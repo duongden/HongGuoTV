@@ -86,6 +86,14 @@ private fun SignedInContent(
 ) {
     val account = state.account
     val library = state.library
+    // 账号面板展示的是「账号云端的只读视图」：同步关闭时允许读取云端缓存刷新账号页数据；
+    // 这不影响本机库（同步关闭时「我的」页仍只读本机库，不展示账号预约）。
+    LaunchedEffect(account.signedIn, account.syncEnabled) {
+        if (account.signedIn && !account.syncEnabled) {
+            vm.refreshCloudCache()
+            vm.loadCloudReservations(force = true)
+        }
+    }
     // 与 TV 端一致：云同步是数据隔离总开关。开启时数字读本机库（同步结果），
     // 关闭时读云端缓存计数；关闭时三个账号数据入口置灰、点击只弹门控提示不跳转。
     val useLocalData = account.syncEnabled

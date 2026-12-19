@@ -41,6 +41,8 @@ sealed interface MobileRoute {
     data object NewDrama : MobileRoute
     /** 剧场「预约」入口：新剧预约 + 我的预约。 */
     data object Reserve : MobileRoute
+    /** 「我的」页左上角「识别」：粘贴分享文案，复用 TV 投播的识别与匹配。 */
+    data object Identify : MobileRoute
 }
 
 /** 手机端首页内容分区。 */

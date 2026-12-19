@@ -49,6 +49,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -745,7 +746,7 @@ internal fun CalendarTabContent(
                             reserved = lead.subscribed || lead.series.id in reservedIds,
                             onOpen = { onDetail(lead.series) },
                             onPlay = { onPlay(lead.series) },
-                            onReserve = if (lead.reservationId.isNotBlank() || lead.subscribed) {
+                            onReserve = if (lead.reservationId.isNotBlank() || lead.subscribed || lead.series.id in reservedIds) {
                                 { vm.toggleReserveWithId(lead.series, lead.reservationId) }
                             } else null,
                         )
@@ -759,6 +760,10 @@ internal fun CalendarTabContent(
                         CalendarPosterTile(
                             item = item,
                             isNew = isToday && index < 3,
+                            reserved = item.subscribed || item.series.id in reservedIds,
+                            onReserve = if (item.reservationId.isNotBlank() || item.subscribed || item.series.id in reservedIds) {
+                                { vm.toggleReserveWithId(item.series, item.reservationId) }
+                            } else null,
                             onClick = { onDetail(item.series) },
                         )
                     }
@@ -855,6 +860,19 @@ private fun CalendarLeadCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (!item.online && reserved) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MobileColors.SoftAccent)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(Icons.Rounded.NotificationsActive, null, tint = MobileColors.AccentText, modifier = Modifier.size(11.dp))
+                        Text("已预约", color = MobileColors.AccentText, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 Row(
                     Modifier
                         .padding(top = 2.dp)
@@ -884,7 +902,7 @@ private fun CalendarLeadCard(
                         Text("立即看", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     } else {
                         Text(
-                            if (reserved) "已预约" else "立即预约",
+                            if (reserved) "取消预约" else "预约",
                             color = if (reserved) MobileColors.AccentText else Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -897,7 +915,13 @@ private fun CalendarLeadCard(
 }
 
 @Composable
-private fun CalendarPosterTile(item: CalendarItem, isNew: Boolean, onClick: () -> Unit) {
+private fun CalendarPosterTile(
+    item: CalendarItem,
+    isNew: Boolean,
+    reserved: Boolean,
+    onReserve: (() -> Unit)?,
+    onClick: () -> Unit,
+) {
     val episodes = item.series.badgeEpisodeCount()
     Column(
         Modifier
@@ -932,16 +956,50 @@ private fun CalendarPosterTile(item: CalendarItem, isNew: Boolean, onClick: () -
                     Text("NEW", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Black)
                 }
             }
+            if (!item.online && reserved) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MobileColors.Accent)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("已预约", color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
             if (!item.online) {
                 Box(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
-                        .padding(top = 16.dp, bottom = 5.dp),
+                        .padding(top = 18.dp, bottom = 5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("待上线", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    if (onReserve != null) {
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(if (reserved) MobileColors.SoftAccent else MobileColors.Accent)
+                                .border(
+                                    1.dp,
+                                    if (reserved) MobileColors.AccentBorder else Color.Transparent,
+                                    CircleShape,
+                                )
+                                .clickable(onClick = onReserve)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                if (reserved) "取消预约" else "预约",
+                                color = if (reserved) MobileColors.AccentText else Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    } else {
+                        Text("待上线", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
@@ -1025,19 +1083,6 @@ private fun UpcomingTabContent(
                 selected = selectedSubTab == 1,
                 onClick = { onSelectSubTab(1) },
             )
-            Spacer(Modifier.weight(1f))
-            if (selectedSubTab == 1 && signedIn) {
-                Text(
-                    "同步预约",
-                    color = MobileColors.AccentText,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { vm.loadCloudReservations(force = true) }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
-            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(MobileColors.Line))
 
@@ -1129,7 +1174,7 @@ private fun UpcomingOfficialList(
                     reserved = show.subscribed || show.series.id in reservedIds,
                     onOpen = { onDetail(show.series) },
                     onToggleReserve = {
-                        if (show.reservationId.isNotBlank() || show.subscribed) {
+                        if (show.reservationId.isNotBlank() || show.subscribed || show.series.id in reservedIds) {
                             vm.toggleReserveWithId(show.series, show.reservationId)
                         }
                     },
@@ -1258,7 +1303,15 @@ private fun UpcomingTimelineRow(
                             Text("全 $episodes 集", color = MobileColors.Muted, fontSize = 11.sp)
                         }
                         if (reserved) {
-                            ReserveChip("已预约", active = true, onClick = onToggleReserve)
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(MobileColors.SoftAccent)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("已预约", color = MobileColors.AccentText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            ReserveChip("取消预约", active = true, onClick = onToggleReserve)
                         } else if (show.reservationId.isNotBlank()) {
                             ReserveChip("预约", active = false, onClick = onToggleReserve)
                         }
@@ -1350,7 +1403,7 @@ private fun UpcomingMineList(
                 MineReservationRow(
                     entry = entry,
                     onOpen = { onDetail(entry.series) },
-                    onCancel = { vm.toggleReserveWithId(entry.series, entry.reservationId) },
+                    onCancel = { vm.cancelReservationEntry(entry) },
                 )
             }
         }
@@ -1363,7 +1416,7 @@ private fun UpcomingMineList(
                 MineReservationRow(
                     entry = entry,
                     onOpen = { onDetail(entry.series) },
-                    onCancel = { vm.toggleReserveWithId(entry.series, entry.reservationId) },
+                    onCancel = { vm.cancelReservationEntry(entry) },
                 )
             }
         }

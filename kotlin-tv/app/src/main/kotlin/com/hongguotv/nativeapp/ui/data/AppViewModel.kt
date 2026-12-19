@@ -14,10 +14,15 @@ import com.hongguotv.core.Actor
 import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.CloudFavorite
+import com.hongguotv.core.CloudFavoriteFolder
+import com.hongguotv.core.CloudFavoriteFolderPage
+import com.hongguotv.core.CloudMessageCounts
+import com.hongguotv.core.CloudMessagePage
 import com.hongguotv.core.CloudProfile
 import com.hongguotv.core.CalendarItem
 import com.hongguotv.core.CloudProgress
 import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.OfficialComment
 import com.hongguotv.core.Creator
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
@@ -70,6 +75,7 @@ import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.playbackStreamSource
 import com.hongguotv.nativeapp.ui.ComposeActivity
+import com.hongguotv.nativeapp.ui.mobile.LibrarySection
 import com.hongguotv.nativeapp.ui.mobile.MobileCommentTarget
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.js.JsRuntimeDiagnostics
@@ -163,6 +169,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 靠这个标志防止自动轮询与手动「立即同步」并发重入。
      */
     @Volatile private var syncInFlight = false
+    /**
+     * 账号会话代号：登录成功 / 退出登录时自增。异步请求返回后若代号已变，说明
+     * 已切换账号或已退出，结果必须丢弃，不能写回新会话的状态/本机库/账号缓存。
+     */
+    @Volatile private var accountEpoch = 0
 
     /**
      * 本机 → 云端的串行闸门。
@@ -213,6 +224,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 第一层评论弹框目标。放 VM 单例而非 UI 局部 remember：feed 切剧/切 tab 会重建组合，
      * 局部 remember 写入与根层读取会脱节（点开几次后打不开）。VM 写入即重组、读写同源。
      */
+    /**
+     * 手机端「我的」页当前分区（历史/收藏/预约/缓存）。放 VM 单例而非 UI 局部 remember：
+     * 真机埋点证实分区点击写的是本层 remember，但整个组合被重建后又被初始化为 HISTORY，
+     * 导致每次点击日志都是「HISTORY -> X」、页面永远停在历史分区。VM 持有则跨重建稳定。
+     */
+    private val _mineSection = MutableStateFlow(LibrarySection.HISTORY)
+    val mineSection: StateFlow<LibrarySection> = _mineSection.asStateFlow()
+
+    fun setMineSection(section: LibrarySection) {
+        _mineSection.value = section
+    }
+
+    /**
+     * 「我的」页内子筛选与管理模式：与 [mineSection] 同因，组合被重建时
+     * 局部 remember 会丢→「收藏 真人剧/漫剧/AI剧」点了立刻弹回「全部」，看起来分不清剧种。
+     * 一律放 VM 单例，跨重建保留。
+     */
+    private val _mineHistoryFilter = MutableStateFlow(0)
+    val mineHistoryFilter: StateFlow<Int> = _mineHistoryFilter.asStateFlow()
+    fun setMineHistoryFilter(index: Int) { _mineHistoryFilter.value = index }
+
+    private val _mineFavoriteFilter = MutableStateFlow(0)
+    val mineFavoriteFilter: StateFlow<Int> = _mineFavoriteFilter.asStateFlow()
+    fun setMineFavoriteFilter(index: Int) { _mineFavoriteFilter.value = index }
+
+    private val _mineReserveFilter = MutableStateFlow(0)
+    val mineReserveFilter: StateFlow<Int> = _mineReserveFilter.asStateFlow()
+    fun setMineReserveFilter(index: Int) { _mineReserveFilter.value = index }
+
+    private val _mineManageMode = MutableStateFlow(false)
+    val mineManageMode: StateFlow<Boolean> = _mineManageMode.asStateFlow()
+    fun setMineManageMode(enabled: Boolean) { _mineManageMode.value = enabled }
+
     private val _commentSheet = MutableStateFlow<MobileCommentTarget?>(null)
     val commentSheet: StateFlow<MobileCommentTarget?> = _commentSheet.asStateFlow()
 
@@ -262,53 +306,114 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 预约「上线状态」校正表（手机端「我的-预约」用）：seriesId -> 是否实际已上线。
+     * 收藏剧种兜底修复。
      *
-     * 背景：官方 subscribe/list 接口偶发把「已上线且可播」的剧仍标 is_online=false
-     * （实测 30 部预约里有 2 部：67 集 / 78 集却落在「未上线」）。预约数据里没有任何
-     * 可用信号能就地识别（publishAt 恒 0、episodes 恒 0），只能查详情确认剧集数。
-     *
-     * 为避免几百条预约逐部查详情拖慢：只查「标未上线」的剧，后台限并发（6 路），
-     * 结果按 seriesId 缓存在此表（含 true/false），同一会话内每部最多查一次；
-     * 列表先用云端原样显示，校正结果到位后再渐进纠正，UI 全程不阻塞。
-     * TV 端不读此表，行为完全不变。
+     * 收藏接口行通常不带剧种编码，云端同步/旧数据把漫剧、AI 剧都落到默认 SHORT（真人剧），
+     * 于是收藏页「真人剧/漫剧/AI剧」筛选和角标全错。修复分两步：
+     *  1. tags 里已有明确分类词（真人剧/漫剧/AI剧）的直接就地纠正，不发请求；
+     *  2. 仍判不出的（默认 SHORT 且无分类词）后台查一次详情回填 contentType，
+     *     并把剧种词合并进 tags，之后不会再重复请求。
+     * 详情本身也没给出剧种时不乱标，留待下次（脚本升级后）再试。
      */
-    private val _reservationOnlineFix = MutableStateFlow<Map<String, Boolean>>(emptyMap())
-    val reservationOnlineFix: StateFlow<Map<String, Boolean>> = _reservationOnlineFix.asStateFlow()
-    private val reservationOnlineFixCache = ConcurrentHashMap<String, Boolean>()
-    private var verifyReservationJob: Job? = null
+    private val favoriteTypeRepairTried = ConcurrentHashMap.newKeySet<String>()
+    private val favoriteTypeRepairRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /**
-     * 校正预约列表的上线分类（手机端进「我的-预约」页时调用）。
-     * 只处理「被标未上线」且本会话尚未校验过的剧：查详情，有剧集则判为已上线。
-     * 结果写入 [reservationOnlineFix]，UI 据此把错标剧挪回「已上线」。
-     */
-    fun verifyReservationOnline(reservations: List<com.hongguotv.core.CloudReservation>) {
-        val candidates = reservations
-            .filter { !it.online }
-            .map { it.series }
-            .distinctBy { it.id }
-            .filter { !reservationOnlineFixCache.containsKey(it.id) }
+    /** 进入「我的 → 收藏」时主动触发一次剧种兜底修复；force 时重试本会话已试过的条目。 */
+    fun ensureFavoriteTypes(force: Boolean = false) {
+        if (force) favoriteTypeRepairTried.clear()
+        repairFavoriteTypesIfNeeded()
+    }
+
+    /** tags 里明确的剧种词 → ContentType；没有明确分类词则返回 null（不能猜）。 */
+    private fun favoriteTypeFromTags(tags: String): ContentType? {
+        val words = tags.split(" ", "/", "·", "・", "‧", "•", ",", "，", "、", "|").map { it.trim() }
+        if (words.any { it == "AI剧" || it == "AI短剧" || it == "AI生成" }) return ContentType.AI
+        if (words.any { it == "漫剧" || it == "漫画剧" || it == "漫画" || it == "动漫" || it == "动画" || it == "二次元" }) return ContentType.COMIC
+        if (words.any { it == "真人剧" || it == "真人短剧" || it == "真人" || it == "真人版" }) return ContentType.SHORT
+        return null
+    }
+
+    /** 合并多段 tags，去重保序（最多 8 个词）。 */
+    private fun mergeTagWords(vararg groups: String): String {
+        val out = LinkedHashSet<String>()
+        groups.forEach { g ->
+            g.split(" ", "/", "·", "・", "‧", "•", ",", "，", "、", "|").forEach { w ->
+                val word = w.trim()
+                if (word.isNotEmpty()) out += word
+            }
+        }
+        return out.take(8).joinToString(" · ")
+    }
+
+    private fun repairFavoriteTypesIfNeeded() {
+        if (!library.isLoaded || favoriteTypeRepairRunning.get()) return
+        val favorites = library.favorites()
+
+        // 第 1 步：tags 已写明剧种的，直接就地把 contentType 对齐（不重复请求详情）。
+        val tagFixed = LinkedHashMap<String, Series>()
+        favorites.forEach { fav ->
+            val byTag = favoriteTypeFromTags(fav.tags) ?: return@forEach
+            if (fav.contentType != byTag) tagFixed[fav.id] = fav.copy(contentType = byTag)
+        }
+        if (tagFixed.isNotEmpty() && library.patchFavorites(tagFixed)) {
+            refreshLibraryState()
+        }
+
+        // 第 2 步：仍判不出的条目（默认 SHORT 且 tags 无分类词）查详情回填，每部每会话只查一次。
+        val candidates = library.favorites().filter { fav ->
+            fav.contentType == ContentType.SHORT &&
+                favoriteTypeFromTags(fav.tags) == null &&
+                favoriteTypeRepairTried.add(fav.id)
+        }.take(120)
         if (candidates.isEmpty()) return
-        verifyReservationJob?.cancel()
-        verifyReservationJob = viewModelScope.launch {
-            // 限并发 6 路，避免几百条瞬间打满请求触发限流；结果逐个写入，UI 渐进刷新。
-            val gate = Semaphore(6)
-            coroutineScope {
-                candidates.map { series ->
-                    async(Dispatchers.IO) {
-                        gate.withPermit {
-                            val detail = runCatching { repository.detail(series.id) }.getOrNull()
-                            // 只有「明确拿到剧集列表」才判已上线；查询失败/空详情按未上线处理，
-                            // 且失败不缓存，留待下次进页重试。
-                            if (detail != null) {
-                                val online = detail.episodes.isNotEmpty()
-                                reservationOnlineFixCache[series.id] = online
-                                _reservationOnlineFix.update { it + (series.id to online) }
+        if (!favoriteTypeRepairRunning.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val resolved = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val gate = Semaphore(4)
+                        candidates.map { fav ->
+                            async {
+                                gate.withPermit {
+                                    runCatching { repository.detail(fav.id) }.getOrNull()?.series
+                                }
                             }
-                        }
+                        }.awaitAll()
                     }
-                }.awaitAll()
+                }
+                val current = library.favorites().associateBy { it.id }
+                val updates = LinkedHashMap<String, Series>()
+                resolved.forEach { detailSeries ->
+                    if (detailSeries == null) return@forEach
+                    val row = current[detailSeries.id] ?: return@forEach
+                    val tagType = favoriteTypeFromTags(detailSeries.tags)
+                    val resolvedType = when {
+                        detailSeries.contentType != ContentType.SHORT -> detailSeries.contentType
+                        tagType != null -> tagType
+                        else -> null
+                    }
+                    // 详情也没给出剧种（旧脚本/接口没字段）：不猜、不乱标，避免把漫剧写死成真人剧。
+                    if (resolvedType == null) return@forEach
+                    val typeWord = when (resolvedType) {
+                        ContentType.SHORT -> "真人剧"
+                        ContentType.COMIC -> "漫剧"
+                        ContentType.AI -> "AI剧"
+                    }
+                    val merged = row.copy(
+                        contentType = resolvedType,
+                        tags = mergeTagWords(row.tags, detailSeries.tags, typeWord),
+                        badge = row.badge.ifBlank { detailSeries.badge },
+                        episodes = row.episodes.ifEmpty { detailSeries.episodes },
+                        description = row.description.ifBlank { detailSeries.description },
+                    )
+                    if (merged != row) updates[row.id] = merged
+                }
+                if (updates.isNotEmpty() && library.patchFavorites(updates)) {
+                    refreshLibraryState()
+                }
+            } finally {
+                favoriteTypeRepairRunning.set(false)
+                repairFavoriteTypesIfNeeded()
             }
         }
     }
@@ -584,6 +689,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 云端预约片单缓存：TV 端只读展示，写入/取消在手机端完成。 */
     private var cloudReservations: List<com.hongguotv.core.CloudReservation> = emptyList()
     private var cloudReservationsJob: Job? = null
+    /** 正在取消预约的剧集 id：防止连点重复提交（取消接口非幂等重试会打扰用户）。 */
+    private val reservationCancelInFlight: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /**
+     * 刚取消成功的剧集（series.id → 取消时刻）：取消提交成功即回写界面，但随后异步重拉
+     * 云端列表时服务端快照可能还是旧数据，会把刚取消的剧又盖回「已预约」。在短时间内
+     * 过滤这些剧，避免界面「取消后复活」。超过 TTL 自动失效，以云端真实状态为准。
+     */
+    private val reservationCanceledAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val reservationCanceledTtlMs = 90_000L
     /** 云端缓存刷新请求；进账号页时重新拉取，避免旧结果盖住新结果。 */
     private var cloudCacheJob: Job? = null
     private val jsAccount get() = JsAccount.required()
@@ -592,6 +707,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         get() = getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
     init {
+        // 整部剧合并结果统一走全局通知通道（与其它提示同一队列/样式）。
+        viewModelScope.launch {
+            downloadManager.mergeEvents.collect { event ->
+                toast(event.message, if (event.ok) NoticeKind.SUCCESS else NoticeKind.ERROR)
+            }
+        }
         JsRuntimeDiagnostics.install { name, fields ->
             PlaybackDiagnostics.event(name, "QuickJS runtime", fields)
         }
@@ -842,6 +963,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ),
             )
         }
+        // 先用上次固化的 syncAccountKey 立即恢复同步开关，不等网络：否则冷启动会先显示关闭，
+        // 且 profile 偶发失败/离线时会被当成新命名空间读出默认 OFF，用户感受就是「重启后同步自动关了」。
+        accountPrefs.getString("syncAccountKey", "").orEmpty()
+            .takeIf { it.isNotBlank() }
+            ?.let { syncKey -> bindSyncAccount(syncKey) }
         viewModelScope.launch {
             // 三项云端数据互不依赖（各自带 credentials 独立建 runtime 请求），
             // 并发拉取把三次串行 runtime+网络压缩成一批，冷启动恢复账号不再等三轮。
@@ -857,9 +983,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .putString("avatar", profile.avatarUrl)
                     .apply()
             }
-            // 绑定同步命名空间（用稳定的云端用户 id；失败时退回 cookie 片段），并读出开关。
-            bindSyncAccount(profile?.id?.takeIf { it.isNotBlank() }
-                ?: credentials.deviceId.ifBlank { credentials.cookie.take(32) })
+            // 绑定同步命名空间：传真实 profile.id（可能为空），内部会优先复用上次固化的 key，
+            // 都没有才退回设备/cookie 临时片段；临时 key → 真实 id 时自动迁移旧记录。
+            bindSyncAccount(profile?.id.orEmpty())
             _state.update {
                 it.copy(
                     account = it.account.copy(
@@ -1403,12 +1529,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshCloudCache() {
         val credentials = currentCredentials() ?: return
         if (cloudCacheJob?.isActive == true) return
+        val epoch = accountEpoch
         cloudCacheJob = viewModelScope.launch {
             val (favResult, histResult) = coroutineScope {
                 val fav = async(Dispatchers.IO) { runCatching { jsAccount.favorites(credentials) } }
                 val hist = async(Dispatchers.IO) { runCatching { jsAccount.history(credentials) } }
                 fav.await() to hist.await()
             }
+            // 请求期间已退出登录/切换账号：丢弃结果，避免旧账号云端缓存写进新会话。
+            if (epoch != accountEpoch) return@launch
             val favList = favResult.getOrNull()
             val histList = histResult.getOrNull()
             if (favList == null && histList == null) return@launch
@@ -1477,6 +1606,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast("预约失败，请稍后重试")
                 return@launch
             }
+            // 重新预约同一部剧时解除「刚取消」抑制，避免回读列表被过滤掉。
+            reservationCanceledAt.remove(series.id)
             // 回读校验：两态云端预约里出现同一剧集（且 reservationId 对得上）才算真约上。
             val confirmed = withContext(Dispatchers.IO) {
                 val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
@@ -1592,16 +1723,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 取消预约的共用一个出口：只凭据 [reservationId]（官方 row.item_id）提交 op_type=2。
+     * 取消预约共用出口：与 TV 端（Go SetReservation / cloudGzipJSON）完全一致——
+     * 只 POST `/reading/bookapi/search/uncover_subscribe/v`，`op_type=2`，`item_id` 用预约记录 id。
      *
-     * 与 aston314 一致：「红果已接受请求」不等于「预约列表已确认」。提交后重拉两态云端预约，
-     * 确认这条记录真的不在了才回写本地状态并报「已取消预约」；未确认时不提前改本地，
-     * 卡片维持「已预约」态（与云端真实状态一致），只提示稍后核对——即便官方延迟生效或
-     * 返回 code=0 却没真删，也不会出现「按钮先变未预约、下一帧又复活」的假成功。
+     * 该接口取消是同步生效的（TV 端点完立刻消失），所以提交成功即刻回写界面，不再做
+     * 「提交后回读两态列表确认」的阻塞链路。此前优先走 drama 的 subscribe/delete 批量删除
+     * 接口（tab_type=13 + item_ids），真机上它可能返回 code=0 却删不掉，回读永远“未确认”，
+     * 用户看到的就是点了取消没反应。提交失败才提示失败；成功后后台重拉对齐云端，
+     * 并用 [reservationCanceledAt] 短期抑制旧快照把刚取消的剧盖回来。
      *
      * id 口径：剧集 id（series.id）与预约记录 id（row.item_id）是两个编号，已上线剧两者不同，
      * 取消必须用预约记录 id；缺 id 直接拒绝，绝不回退剧集 id（回退会 code=0 但没删）。
      */
+    /** 公开入口：「我的 → 预约」单条取消（严格按预约记录 id 提交）。 */
+    fun cancelReservationEntry(entry: com.hongguotv.core.CloudReservation) {
+        cancelReservation(entry.series, entry.reservationId)
+    }
+
+    /** 「我的 → 预约」批量管理：逐条按 TV 端口径取消，成功一条立即回写一条。 */
+    fun cancelReservations(entries: List<com.hongguotv.core.CloudReservation>) {
+        // 云同步关闭时「我的」页本机库没有预约，禁止从这里改账号预约（防止残留入口误操作账号数据）。
+        if (!_state.value.account.syncEnabled) {
+            toast("云同步已关闭，本机没有可取消的预约")
+            return
+        }
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            requireLogin("取消预约需要先登录账号。")
+            return
+        }
+        val targets = entries.filter { it.reservationId.isNotBlank() }.distinctBy { it.series.id }
+        if (targets.isEmpty()) {
+            toast("所选预约缺少可取消凭证")
+            return
+        }
+        val runnable = targets.filter { reservationCancelInFlight.add(it.series.id) }
+        if (runnable.isEmpty()) {
+            toast("正在取消预约，请稍候…")
+            return
+        }
+        toast("正在取消 ${runnable.size} 个预约…")
+        val job = viewModelScope.launch {
+            val canceled = ArrayList<String>()
+            val failed = ArrayList<com.hongguotv.core.CloudReservation>()
+            for (entry in runnable) {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        jsAccount.reserve(
+                            credentials,
+                            com.hongguotv.core.RelatedWork(
+                                series = entry.series, season = "",
+                                upcoming = false, // false = 取消预约（op_type=2）
+                                reservationId = entry.reservationId,
+                            ),
+                        )
+                    }.isSuccess
+                }
+                if (ok) canceled += entry.series.id else failed += entry
+            }
+            // 成功几条先落地几条：不等整批回读，界面立即反映。
+            if (canceled.isNotEmpty()) {
+                applyCanceledLocally(canceled.toSet())
+            }
+            when {
+                failed.isEmpty() -> toast("已取消 ${canceled.size} 个预约")
+                canceled.isEmpty() -> toast("取消预约失败，请稍后重试")
+                else -> toast("已取消 ${canceled.size} 个，${failed.size} 个失败，请重试")
+            }
+            if (canceled.isNotEmpty()) loadCloudReservations(force = true)
+        }
+        job.invokeOnCompletion {
+            runnable.forEach { reservationCancelInFlight.remove(it.series.id) }
+        }
+    }
+
     private fun cancelReservation(series: com.hongguotv.core.Series, reservationId: String) {
         val credentials = currentCredentials()
         if (credentials == null) {
@@ -1612,10 +1807,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast("这部剧暂无可取消的预约")
             return
         }
+        if (!reservationCancelInFlight.add(series.id)) {
+            toast("正在取消预约，请稍候…")
+            return
+        }
         val rid = reservationId
-        viewModelScope.launch {
-            val submitted = runCatching {
-                withContext(Dispatchers.IO) {
+        toast("正在取消预约…")
+        val job = viewModelScope.launch {
+            val canceled = withContext(Dispatchers.IO) {
+                runCatching {
+                    // 只走 uncover_subscribe/v op_type=2（JS reserveUpdate，带 TV 同款写头）。
                     jsAccount.reserve(
                         credentials,
                         com.hongguotv.core.RelatedWork(
@@ -1624,38 +1825,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             reservationId = rid,
                         ),
                     )
-                }
-            }.isSuccess
-            if (!submitted) {
-                toast("取消预约失败，请稍后重试")
-                return@launch
+                }.isSuccess
             }
-            // 回读校验：两态云端预约里都不再有这条才算真删。剧集 id 相同、且预约记录 id
-            // 相同或解析为空的行都算「还在」——后者是保守口径，宁可不报成功也不误判已删。
-            val confirmed = withContext(Dispatchers.IO) {
-                val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
-                val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
-                if (online == null || upcoming == null) return@withContext false
-                (online + upcoming).none { row ->
-                    row.series.id == series.id &&
-                        (row.reservationId.isBlank() || row.reservationId == rid)
-                }
-            }
-            // 无论是否确认，都重拉一次让「我的预约」与详情页按云端真实态对齐（未确认时不会误删）。
-            loadCloudReservations(force = true)
-            if (confirmed) {
-                // 仅在云端确认删除后回写本地，卡片「已预约」→「预约」、详情页切「立即预约」。
-                markUnsubscribedLocally(series.id)
-                markSeasonSubscribedLocally(series.id, subscribed = false)
-                if (_state.value.detail.series?.id == series.id) {
-                    _state.update { it.copy(detail = it.detail.copy(reserved = false)) }
-                }
+            if (canceled) {
+                applyCanceledLocally(setOf(series.id))
                 toast("已取消预约")
+                // 后台重拉对齐云端（失败也不影响已完成的取消）。
+                loadCloudReservations(force = true)
             } else {
-                // 未确认：本地保持「已预约」，不假装成功，提示稍后到我的预约核对。
-                toast("已提交取消，请稍后在我的预约里刷新核对")
+                toast("取消预约失败，请稍后重试")
             }
         }
+        job.invokeOnCompletion { reservationCancelInFlight.remove(series.id) }
+    }
+
+    /**
+     * 取消提交成功后立即回写本地：两处预约集合移除、计数与详情页状态更新、
+     * 日历/新剧预约/季签标记回未预约、刷新追剧库。随后真实云端重拉若带回旧快照，
+     * 由 [reservationCanceledAt] 短时过滤，保证界面不会「取消后又复活」。
+     */
+    private fun applyCanceledLocally(seriesIds: Set<String>) {
+        if (seriesIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        seriesIds.forEach { reservationCanceledAt[it] = now }
+        // 顺手清掉过期项，避免这个 map 长期只增不减。
+        reservationCanceledAt.entries.removeIf { now - it.value > reservationCanceledTtlMs }
+        cloudReservations = cloudReservations.filterNot { it.series.id in seriesIds }
+        _state.update { st ->
+            val cache = st.account.cloudCacheReservations.filterNot { it.series.id in seriesIds }
+            val detail = st.detail
+            st.copy(
+                account = st.account.copy(
+                    cloudCacheReservations = cache,
+                    cloudReservationCount = cache.size,
+                ),
+                detail = if (detail.series?.id in seriesIds) detail.copy(reserved = false) else detail,
+            )
+        }
+        seriesIds.forEach { id ->
+            markUnsubscribedLocally(id)
+            markSeasonSubscribedLocally(id, subscribed = false)
+        }
+        refreshLibraryState()
+    }
+
+    /** 该剧是否处于「刚取消」的短时抑制窗口内（窗口外自动失效，以云端状态为准）。 */
+    private fun isRecentlyCanceledReservation(seriesId: String): Boolean {
+        val at = reservationCanceledAt[seriesId] ?: return false
+        if (System.currentTimeMillis() - at > reservationCanceledTtlMs) {
+            reservationCanceledAt.remove(seriesId)
+            return false
+        }
+        return true
     }
 
     /** 取消预约成功后把日历/新剧预约两页里同一剧集的卡片就地改回未预约。 */
@@ -2009,19 +2230,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!force && cloudReservationsJob?.isActive == true) return
         cloudReservationsJob?.cancel()
+        val epoch = accountEpoch
         cloudReservationsJob = viewModelScope.launch {
             // 对齐权威：任一态拉取失败就保留上次成功的预约缓存，绝不用空列表覆盖
             // （旧代码 getOrDefault(emptyList) 会把「网络失败」误判成「没有预约」）。
             val (online, upcoming) = coroutineScope {
-                val onlineDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservations(credentials, true) } }
-                val upcomingDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservations(credentials, false) } }
+                val onlineDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservationsPage(credentials, true) } }
+                val upcomingDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservationsPage(credentials, false) } }
                 onlineDeferred.await() to upcomingDeferred.await()
             }
             if (online.isFailure || upcoming.isFailure) return@launch
-            // 以云端真实状态为准，两态合并去重。取消的确认由 removeReservation 的回读校验负责，
-            // 官方返回 code=0 却没真删的情况交给回读校验兜底。
-            val all = (online.getOrThrow() + upcoming.getOrThrow())
-                .distinctBy { it.series.id }
+            // 请求期间已退出登录/切换账号：丢弃旧账号的预约结果，不能写进当前会话。
+            if (epoch != accountEpoch) return@launch
+            val onlinePage = online.getOrThrow()
+            val upcomingPage = upcoming.getOrThrow()
+            // 短时抑制的刚取消条目：服务端快照可能还没删，列表与总数里一起扣除，
+            // 避免刚取消完数字还多 1（90 秒后自动失效，以云端真实状态为准）。
+            val mergedRows = (onlinePage.items + upcomingPage.items).distinctBy { it.series.id }
+            val suppressed = mergedRows.filter { isRecentlyCanceledReservation(it.series.id) }
+            val suppressedIds = suppressed.mapTo(HashSet()) { it.series.id }
+            val suppressOnline = suppressed.count { it.online }
+            val suppressOffline = suppressed.size - suppressOnline
+            // 两态总数由两个分页接口任意一侧给出即可（官方两字段通常同时返回）。
+            val onlineTotal = (onlinePage.onlineTotalCount ?: upcomingPage.onlineTotalCount)
+                ?.let { (it - suppressOnline).coerceAtLeast(0) }
+            val offlineTotal = (onlinePage.offlineTotalCount ?: upcomingPage.offlineTotalCount)
+                ?.let { (it - suppressOffline).coerceAtLeast(0) }
+            _state.update {
+                it.copy(account = it.account.copy(
+                    reservationOnlineTotal = onlineTotal,
+                    reservationOfflineTotal = offlineTotal,
+                ))
+            }
+            // 以云端真实状态为准，两态合并去重。取消预约在提交成功时已即时回写本地；
+            // 重拉时若服务端快照还没跟上，过滤掉刚取消的剧，避免界面「取消后复活」。
+            val all = mergedRows.filterNot { it.series.id in suppressedIds }
             // 自动轮询每分钟跑一次：只有真实变化才更新状态/落盘/刷新，
             // 否则空跑会反复触发 UI 重组与磁盘写（电视盒子 eMMC 不耐磨）。
             // 签名必须带上 online / publishAt / reservationId：一部剧从「待上线」变「已上线」、
@@ -2070,8 +2313,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 当前剧是否已预约：本机云端预约与账号页缓存两处都查（云同步关闭时只有缓存有值）。 */
     private fun isReserved(seriesId: String): Boolean =
-        cloudReservations.any { it.series.id == seriesId } ||
-            _state.value.account.cloudCacheReservations.any { it.series.id == seriesId }
+        !isRecentlyCanceledReservation(seriesId) &&
+            (cloudReservations.any { it.series.id == seriesId } ||
+                _state.value.account.cloudCacheReservations.any { it.series.id == seriesId })
 
     /** 供播放器季末弹窗等外部界面查询某剧是否已预约（读云端列表，与详情页/季签同一口径）。 */
     fun isReservedFor(seriesId: String): Boolean = isReserved(seriesId)
@@ -2136,25 +2380,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 绑定当前账号的同步命名空间。用 profile.id（云端用户 id）而非 cookie——
      * 同一账号换设备登录 cookie 变化，但 id 稳定，开关与墓碑应跟着账号走。
      */
-    private fun bindSyncAccount(profileId: String) {
+    private fun bindSyncAccount(profileId: String, restoreSavedMode: Boolean = true) {
         // 同步命名空间 key 必须跨登录/换设备稳定：优先云端用户 id 并固化到本地；
         // profile 偶发失败时复用上次固化的值，避免退回随设备变化的 cookie 片段
         // 导致开关与墓碑丢失（表现为同步莫名关闭、删除又被复活）。
         val cachedKey = accountPrefs.getString("syncAccountKey", "").orEmpty()
-        val key = profileId.ifBlank { cachedKey }.ifBlank {
-            currentCredentials()?.let { c -> c.deviceId.ifBlank { c.cookie.take(32) } }.orEmpty()
+        val verifiedId = profileId.takeIf { it.isNotBlank() }
+        val key = when {
+            // 真实 profile.id 最权威。
+            verifiedId != null -> verifiedId
+            // 冷启动恢复允许复用上次固化的 key（即使这次 profile 拉取失败/离线，也不换命名空间）。
+            restoreSavedMode && cachedKey.isNotBlank() -> cachedKey
+            // 全新登录且 profile 失败：只能退回凭据里的设备/cookie 片段；随后会固化该临时 key，
+            // 下次冷启动先用它恢复开关，等拿到真实 profile.id 再迁移到正式命名空间。
+            else -> currentCredentials()?.let { c -> c.deviceId.ifBlank { c.cookie.take(32) } }.orEmpty()
         }
         if (key.isBlank()) return
-        if (profileId.isNotBlank() && profileId != cachedKey) {
-            accountPrefs.edit().putString("syncAccountKey", profileId).apply()
+        // 只在「冷启动恢复」且上次固化 key 与本次解析 key 不同时迁移（临时 key → 真实 profile.id）；
+        // 重新登录是新会话，不把上一个账号命名空间的开关搬进新账号。
+        if (restoreSavedMode && cachedKey.isNotBlank() && cachedKey != key) {
+            syncStore.migrate(cachedKey, key)
+        }
+        if (key != cachedKey) {
+            accountPrefs.edit().putString("syncAccountKey", key).apply()
         }
         syncStore.bindAccount(key)
-        // 恢复该账号上次持久化的开关：mode 非 OFF 即用户此前主动开过同步，冷启动/重新登录应保持开启，
-        // 不再每次强制归关（那是「开了同步→重启→同步被关、需再手动打开」的根因）。
-        // 新账号首次登录 record 为默认 OFF，仍然是关闭态；用户主动关闭时 setSyncEnabled 已写入 OFF，
-        // 重启照样保持关闭。墓碑独立保留，与开关解耦——未推成功的删除意图下次开同步仍会继续推。
-        // 这里只恢复开关状态，不自动 runSync：拉取最新云端数据仍由用户点「立即同步」触发。
-        val savedMode = syncStore.record().mode
+        // 冷启动恢复该账号上次持久化的开关：mode 非 OFF 说明用户此前主动开过同步，重启保持开启。
+        // 但「重新登录」不等于「重启」：登录默认不开启同步（restoreSavedMode=false），
+        // 本次登录只把云端数据加载到只读缓存，不动本机片单、不上行，等用户手动开启。
+        val savedMode = if (restoreSavedMode) syncStore.record().mode else SyncMode.OFF
+        if (!restoreSavedMode) syncStore.setMode(SyncMode.OFF)
         val restoredEnabled = savedMode != SyncMode.OFF
         _state.update {
             // pendingUploads 一并归零：换账号后上一个账号的积压条数不能留给新账号看，
@@ -2215,6 +2470,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             // 关闭同步 = 数据隔离，但预约与收藏/历史同构：同步开时拉回本机的预约继续留在追剧页，
             // 不清空 cloudReservations。只有退出登录/未登录才清空。
+            // 关闭同步 = 数据隔离：立即清掉本机库里的账号预约（账号预约仍留在账号侧缓存，
+            // 供账号页只读展示与详情页预约态使用），本机「我的/追剧」页不再残留账号数据。
+            refreshLibraryState()
             // 切回隔离模式：立刻重拉云端缓存，账号页恢复展示账号真实数据，无需等下次登录。
             // loadCloudReservations 在同步关分支只维护账号页缓存、不再动本机预约列表。
             refreshCloudCache()
@@ -2241,6 +2499,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }.getOrNull() ?: return
         syncInFlight = true
+        val epoch = accountEpoch
 
         if (!silent) {
             _state.update { it.copy(account = it.account.copy(syncBusy = true, syncStatus = "正在同步云端数据…")) }
@@ -2270,7 +2529,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val cloudFav = favResult.getOrNull().orEmpty()
                         val cloudHist = histResult.getOrNull().orEmpty()
 
-                        val activeMode = syncStore.record().mode
+                        // 拉取期间已退出登录/切换账号：绝不能把旧账号云端数据合并进本机库。
+                        if (epoch != accountEpoch) throw IllegalStateException("账号已切换，放弃本次同步")
+                        val record = syncStore.record()
+                        val activeMode = record.mode
                         val merged = SyncEngine.merge(
                             SyncEngine.Input(
                                 mode = activeMode,
@@ -2278,7 +2540,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 cloudHistory = cloudHist,
                                 localFavorites = library.favorites(),
                                 localHistory = library.history(),
-                                record = syncStore.record(),
+                                record = record,
                             )
                         )
 
@@ -2307,10 +2569,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 ?: (cp.episodeIndex + 1).coerceAtLeast(1)
                             runCatching { jsAccount.uploadProgress(credentials, cp, episodeCount) }
                         }
-                        // LOCAL_WINS 覆盖：云端有、本机没有的历史 → 软删除，保证账号端与本机一致。
+                        // LOCAL_WINS 覆盖 / MERGE 补删：云端有、本机没有的历史（含命中墓碑的项）→ 软删除。
+                        // 删除成功才清 HISTORY 墓碑：CLOUD_WINS 之外的路径过去从不清历史墓碑，
+                        // LOCAL_WINS 还会把队列清空，留下的墓碑永久生效、以后重看这部剧会被合并剔除。
                         merged.historyToRemove.forEach { cp ->
-                            runCatching {
-                                jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
+                            if (runCatching {
+                                    jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
+                                }.isSuccess
+                            ) {
+                                syncStore.clearTombstone(cp.series.id, SyncTombstone.Kind.HISTORY)
+                            }
+                        }
+                        // 云端本来就没有的墓碑：删除意图已满足，清掉避免永久挡住后续重新收藏/重看。
+                        val cloudFavIds = cloudFav.mapTo(HashSet()) { it.series.id }
+                        val cloudHistIds = cloudHist.mapTo(HashSet()) { it.series.id }
+                        record.tombstones.forEach { t ->
+                            when (t.kind) {
+                                SyncTombstone.Kind.FAVORITE ->
+                                    if (t.seriesId !in cloudFavIds) syncStore.clearTombstone(t.seriesId, t.kind)
+                                SyncTombstone.Kind.HISTORY ->
+                                    if (t.seriesId !in cloudHistIds) syncStore.clearTombstone(t.seriesId, t.kind)
                             }
                         }
                         // CLOUD_WINS：以账号为准，本机此前的删除墓碑失效，清空避免下次合并误伤。
@@ -2330,6 +2608,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            // 账号会话已切换/已退出：丢弃本轮结果，不刷新页面状态、不再拉预约。
+            if (epoch != accountEpoch) return@launch
             // 收藏/历史合并完，再把预约片单一起拉回本机（syncEnabled 时 loadCloudReservations
             // 才会写本机；关闭态它只更新账号页缓存，符合隔离语义）。它内部已做变化判定，
             // 无变化不落盘不刷新。
@@ -2646,13 +2926,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 所以 added=true 等价于「撤回之前的删除意图」，墓碑要一起清掉。
      */
     private fun onSyncFavoriteChanged(series: Series, added: Boolean) {
+        // 重收即撤回「取消收藏」意图，必须在 syncEnabled 判断之前清墓碑：
+        // 否则同步关闭期间重新收藏，下次开 MERGE 会凭旧墓碑把这部剧从本机剔除、还去推云端取消。
+        if (added) syncStore.clearTombstone(series.id, SyncTombstone.Kind.FAVORITE)
         if (!_state.value.account.syncEnabled) return
         // 与 library 的改动贴在一起同步完成，尽量缩小「本机已改、墓碑未跟」的窗口。
-        if (added) {
-            syncStore.clearTombstone(series.id, SyncTombstone.Kind.FAVORITE)
-        } else {
-            syncStore.addTombstone(series.id, SyncTombstone.Kind.FAVORITE)
-        }
+        if (!added) syncStore.addTombstone(series.id, SyncTombstone.Kind.FAVORITE)
         // 连点合并：250ms 内对同一部剧的多次切换，队列里只剩最后一次状态。
         enqueueUpstream(SyncOp.Favorite(series.id, added, System.currentTimeMillis()), debounceMs = 250L)
     }
@@ -2665,6 +2944,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 同步开启时，播放进度增量上行（先落盘队列，再立即尝试发送）。 */
     private fun onSyncProgress(progress: BackupProgress) {
+        // 重看即撤回「删除历史」意图：与重新收藏清墓碑对称，且必须在 syncEnabled 判断之前清。
+        // 否则删除后重看，旧墓碑仍在，下一轮 mergeBoth 会把新记录按墓碑过滤掉、写回时抹掉本机历史。
+        syncStore.clearHistoryTombstone(progress.series.id)
         if (!_state.value.account.syncEnabled) return
         enqueueUpstream(
             SyncOp.Progress(
@@ -2721,6 +3003,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast("已从观看记录移除")
     }
 
+    /** 「我的 → 历史」批量管理：一次移除所选观看记录。 */
+    fun removeHistoryMany(ids: Collection<String>) {
+        if (!library.isLoaded || ids.isEmpty()) return
+        val rows = ids.mapNotNull { id -> library.progress(id)?.let { id to it } }
+        if (rows.isEmpty()) return
+        rows.forEach { (id, progress) ->
+            library.removeHistory(id)
+            onSyncHistoryRemoved(id, progress.episodeId, progress.updatedAt)
+        }
+        refreshLibraryState()
+        refreshHomeShelves()
+        toast("已移除 ${rows.size} 条观看记录")
+    }
+
+    /** 「我的 → 收藏」批量管理：取消所选收藏（同步关闭时仅改本机，开启时记墓碑入队）。 */
+    fun removeFavoritesMany(ids: Collection<String>) {
+        if (!library.isLoaded || ids.isEmpty()) return
+        val idSet = ids.toSet()
+        val targets = library.favorites().filter { it.id in idSet }
+        if (targets.isEmpty()) return
+        val removed = mutableListOf<Series>()
+        targets.forEach { series ->
+            val added = library.toggle(series)
+            if (!added) {
+                removed += series
+                onSyncFavoriteChanged(series, false)
+            }
+        }
+        if (removed.isEmpty()) return
+        val removedIds = removed.mapTo(HashSet()) { it.id }
+        _state.update { st ->
+            if (st.detail.series?.id in removedIds) st.copy(detail = st.detail.copy(favorite = false)) else st
+        }
+        refreshLibraryState()
+        refreshHomeShelves()
+        toast("已取消收藏 ${removed.size} 部")
+    }
+
     fun clearHistory() {
         // 先快照进度，删除后 library.progress() 就取不到了。
         val snapshot = library.history().map { it.series.id to it }
@@ -2747,6 +3067,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .distinctBy { it.series.id }
                 .filter { com.hongguotv.core.WatchState.isSeriesFinished(it) }
                 .mapTo(HashSet()) { it.series.id }
+            // 数据隔离：云同步关闭时本机库不携带任何账号预约（本机本身没有预约能力），
+            // 同步开启才展示 runSync 拉回本机的预约片单。
+            val localReservations = if (it.account.syncEnabled) cloudReservations else emptyList()
             it.copy(
                 library = LibraryState(
                     favorites = favorites,
@@ -2754,12 +3077,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     later = emptyList(),
                     favoriteLabels = favorites.associate { series -> series.id to library.favoriteLabel(series.id) },
                     completedIds = completedIds,
-                    reservations = cloudReservations,
+                    reservations = localReservations,
                     version = it.library.version + 1,
                     groupFilter = it.library.groupFilter,
                 ),
             )
         }
+        repairFavoriteTypesIfNeeded()
     }
 
     /**
@@ -3611,58 +3935,72 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     /**
-     * 把一部剧或指定范围的分集加入离线缓存：拉详情拿到分集 vid 列表后交给下载引擎排队。
+     * 详情页「缓存」入口：按用户选择的起止集号（均 1 基、含）入队。
      *
-     * @param limit 只缓存前 N 集（<=0 表示不限），兼容旧入口；当 [fromEpisode]/[toEpisode] 指定时忽略。
-     * @param fromEpisode 起始集号（0 基，含）；<0 表示由 [limit] 或全部决定。
-     * @param toEpisode 结束集号（0 基，含）；<0 表示到末集。
+     * [knownEpisodes] 由详情页传入已加载的分集 vid（`detail.episodes`）：
+     * - 已知分集时**当场同步入队**并只弹一条结果提示「已将 N 集加入离线缓存」，
+     *   不再先弹「正在缓存…」再排队等第二条——避免用户离开页面后几秒才突然冒出提示；
+     * - 未知分集时才后台拉详情：开始提示「正在缓存…」，完成后安静入队（只失败报错），
+     *   同样不补弹迟到的成功通知。
      */
-    fun cacheSeries(
+    fun cacheSeriesRange(
         series: Series,
-        limit: Int = 0,
-        fromEpisode: Int = -1,
-        toEpisode: Int = -1,
+        fromOneBased: Int,
+        toOneBased: Int,
+        knownEpisodes: List<String> = emptyList(),
     ) {
+        val from = fromOneBased.coerceAtLeast(1)
+        val to = toOneBased.coerceAtLeast(from)
+        val known = knownEpisodes.ifEmpty { series.episodes }
+        if (known.isNotEmpty()) {
+            val fromIdx = (from - 1).coerceIn(0, known.lastIndex)
+            val toIdx = (to - 1).coerceIn(fromIdx, known.lastIndex)
+            val result = downloadManager.enqueue(series, known.subList(fromIdx, toIdx + 1), known.size, fromIdx)
+            toast(
+                when {
+                    result.added > 0 && result.skipped > 0 -> "已加入 ${result.added} 集，跳过 ${result.skipped} 集已缓存"
+                    result.added > 0 -> "已将 ${result.added} 集加入离线缓存"
+                    result.skipped > 0 -> "所选剧集均已缓存，无需重复下载"
+                    else -> "所选剧集已在缓存队列或已完成"
+                },
+                if (result.added > 0) NoticeKind.SUCCESS else NoticeKind.INFO,
+            )
+            return
+        }
+        toast(
+            if (from == to) "正在缓存第 $from 集…" else "正在缓存第 $from ~ $to 集…",
+            NoticeKind.INFO,
+        )
         viewModelScope.launch {
             val detail = runCatching { detailIoRequest { repository.detail(series.id) } }.getOrNull()
             val all = detail?.episodes ?: series.episodes
             if (all.isEmpty()) {
-                toast("暂时拿不到《${series.title}》的分集，请稍后重试")
+                toast("暂时拿不到《${series.title}》的分集，请稍后重试", NoticeKind.ERROR)
                 return@launch
             }
-            val (vids, startIndex) = when {
-                fromEpisode >= 0 || toEpisode >= 0 -> {
-                    val from = fromEpisode.coerceIn(0, all.lastIndex)
-                    val to = if (toEpisode >= 0) toEpisode.coerceIn(from, all.lastIndex) else all.lastIndex
-                    all.subList(from, to + 1) to from
-                }
-                limit > 0 -> all.take(limit) to 0
-                else -> all to 0
+            val fromIdx = (from - 1).coerceIn(0, all.lastIndex)
+            val toIdx = (to - 1).coerceIn(fromIdx, all.lastIndex)
+            val result = downloadManager.enqueue(series, all.subList(fromIdx, toIdx + 1), all.size, fromIdx)
+            if (result.added == 0 && result.skipped > 0) {
+                toast("所选剧集均已缓存，无需重复下载", NoticeKind.INFO)
             }
-            val added = downloadManager.enqueue(series, vids, all.size, startIndex)
-            toast(if (added > 0) "已将 $added 集加入离线缓存" else "所选剧集已在缓存队列或已完成")
         }
     }
 
     /**
-     * 详情页「缓存」入口：按用户选择的起止集号（均 1 基、含）入队。
-     * 供 M 集-N 集 / M+X 集 / 全部 面板调用。
-     */
-    fun cacheSeriesRange(series: Series, fromOneBased: Int, toOneBased: Int) {
-        cacheSeries(series, fromEpisode = fromOneBased - 1, toEpisode = toOneBased - 1)
-    }
-
-    /**
-     * 缓存页「页内选集」入口：按勾选的离散集号（1 基）入队。
-     * 与 [cacheSeriesRange] 同样拉详情拿全剧 vid，再按真实集号映射，保证缓存卡片集号正确。
+     * 缓存页「页内选集」入口：按勾选的离散集号（1 基）追加缓存。
+     *
+     * 缓存页条目只有剧名/封面（没有分集 vid），必须拉详情映射真实集号；因此开始即提示，
+     * 完成后安静入队（缓存页本身会显示新任务），失败才报错——不再等网络回来补弹成功通知。
      */
     fun cacheEpisodesByNumbers(series: Series, episodeNumbers: List<Int>) {
         if (episodeNumbers.isEmpty()) return
+        toast("正在将所选 ${episodeNumbers.size} 集加入缓存…", NoticeKind.INFO)
         viewModelScope.launch {
             val detail = runCatching { detailIoRequest { repository.detail(series.id) } }.getOrNull()
             val all = detail?.episodes ?: series.episodes
             if (all.isEmpty()) {
-                toast("暂时拿不到《${series.title}》的分集，请稍后重试")
+                toast("暂时拿不到《${series.title}》的分集，请稍后重试", NoticeKind.ERROR)
                 return@launch
             }
             val picked = episodeNumbers.mapNotNull { oneBased ->
@@ -3670,16 +4008,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (idx in all.indices) idx to all[idx] else null
             }
             if (picked.isEmpty()) {
-                toast("所选集号超出范围")
+                toast("所选集号超出范围", NoticeKind.ERROR)
                 return@launch
             }
-            val added = downloadManager.enqueue(
+            val result = downloadManager.enqueue(
                 series,
                 picked.map { it.second },
                 all.size,
                 indexes = picked.map { it.first },
             )
-            toast(if (added > 0) "已将 $added 集加入离线缓存" else "所选剧集已在缓存队列或已完成")
+            if (result.skipped > 0) {
+                toast(
+                    if (result.added > 0) "已加入 ${result.added} 集，跳过 ${result.skipped} 集已缓存"
+                    else "所选剧集均已缓存，无需重复下载",
+                    NoticeKind.INFO,
+                )
+            }
         }
     }
 
@@ -3850,7 +4194,105 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 按集评论分页：首屏 cursor 传空，翻页原样回传上一页的 nextCursor。 */
     suspend fun officialCommentsPage(seriesId: String, vid: String, cursor: String = ""): OfficialCommentPage {
         if (seriesId.isBlank() || vid.isBlank()) return OfficialCommentPage(emptyList())
-        return detailIoRequest { jsAccount.officialComments(seriesId, vid, cursor) }
+        val page = detailIoRequest { jsAccount.officialComments(seriesId, vid, cursor) }
+        return page.withOwnCommentsMarked()
+    }
+
+    /** 当前登录账号 id（bindSyncAccount 固化的 profile.id）；未登录/未拉资料时为空。 */
+    private fun selfAccountId(): String = accountPrefs.getString("syncAccountKey", "").orEmpty()
+
+    /** 官方评论响应不直接下发「是不是我」：按评论作者 userId 与当前账号 id 比对补 own。 */
+    private fun OfficialCommentPage.withOwnCommentsMarked(): OfficialCommentPage {
+        val selfId = selfAccountId()
+        if (selfId.isBlank() || items.isEmpty()) return this
+        return copy(items = items.map { c ->
+            if (!c.own && c.userId.isNotBlank() && c.userId == selfId) c.copy(own = true) else c
+        })
+    }
+
+    /** 某条评论下的回复分页：首屏 cursor 传空，翻页原样回传上一页的 nextCursor。 */
+    suspend fun officialRepliesPage(
+        seriesId: String,
+        vid: String,
+        commentId: String,
+        cursor: String = "",
+    ): OfficialCommentPage {
+        if (seriesId.isBlank() || vid.isBlank() || commentId.isBlank()) return OfficialCommentPage(emptyList())
+        val page = detailIoRequest { jsAccount.officialReplies(seriesId, vid, commentId, cursor) }
+        return page.withOwnCommentsMarked()
+    }
+
+    /** 回复某条评论；调用方需先确认已登录。返回回复 id（脚本未返回时为空串）。 */
+    suspend fun replyOfficialComment(seriesId: String, vid: String, commentId: String, text: String): String {
+        if (seriesId.isBlank() || vid.isBlank() || commentId.isBlank()) error("评论信息不完整")
+        return detailIoRequest { jsAccount.officialCommentReply(seriesId, vid, commentId, text) }
+    }
+
+    /** 删除本人评论/回复/弹幕；需要登录态。返回是否提交成功（服务端确认）。 */
+    suspend fun deleteOfficialComment(commentId: String, kind: String = "comment"): Boolean {
+        if (commentId.isBlank()) return false
+        val credentials = currentCredentials() ?: return false
+        return runCatching {
+            detailIoRequest { jsAccount.officialCommentDelete(commentId, kind, credentials) }
+        }.isSuccess
+    }
+
+    // ---- 收藏夹 / 消息中心：供「我的」页扩展入口调用（与 JS 门面同源） ----
+
+    suspend fun favoriteFolders(): List<CloudFavoriteFolder> {
+        val credentials = currentCredentials() ?: return emptyList()
+        return runCatching { detailIoRequest { jsAccount.favoriteFolders(credentials) } }.getOrDefault(emptyList())
+    }
+
+    suspend fun favoriteFolderItems(folderId: String, offset: Int = 0, limit: Int = 20): CloudFavoriteFolderPage {
+        val credentials = currentCredentials() ?: return CloudFavoriteFolderPage()
+        if (folderId.isBlank()) return CloudFavoriteFolderPage()
+        return runCatching { detailIoRequest { jsAccount.favoriteFolderItems(credentials, folderId, offset, limit) } }
+            .getOrDefault(CloudFavoriteFolderPage())
+    }
+
+    suspend fun createFavoriteFolder(name: String): Boolean {
+        val credentials = currentCredentials() ?: return false
+        if (name.isBlank()) return false
+        return runCatching { detailIoRequest { jsAccount.createFavoriteFolder(credentials, name.trim()) } }.isSuccess
+    }
+
+    suspend fun renameFavoriteFolder(folderId: String, name: String): Boolean {
+        val credentials = currentCredentials() ?: return false
+        if (folderId.isBlank() || name.isBlank()) return false
+        return runCatching { detailIoRequest { jsAccount.renameFavoriteFolder(credentials, folderId, name.trim()) } }.isSuccess
+    }
+
+    suspend fun deleteFavoriteFolders(folderIds: List<String>): Boolean {
+        val credentials = currentCredentials() ?: return false
+        if (folderIds.isEmpty()) return false
+        return runCatching { detailIoRequest { jsAccount.deleteFavoriteFolders(credentials, folderIds) } }.isSuccess
+    }
+
+    suspend fun moveFavoriteToFolder(itemId: String, sourceFolderId: String, targetFolderId: String): Boolean {
+        val credentials = currentCredentials() ?: return false
+        return runCatching {
+            detailIoRequest { jsAccount.moveFavoriteToFolder(credentials, itemId, sourceFolderId, targetFolderId) }
+        }.isSuccess
+    }
+
+    suspend fun removeFavoriteFromFolder(itemId: String, folderIds: List<String>): Boolean {
+        val credentials = currentCredentials() ?: return false
+        if (itemId.isBlank() || folderIds.isEmpty()) return false
+        return runCatching {
+            detailIoRequest { jsAccount.removeFavoriteFromFolder(credentials, itemId, folderIds) }
+        }.isSuccess
+    }
+
+    suspend fun messageUnread(): CloudMessageCounts {
+        val credentials = currentCredentials() ?: return CloudMessageCounts()
+        return runCatching { detailIoRequest { jsAccount.messageUnread(credentials) } }.getOrDefault(CloudMessageCounts())
+    }
+
+    suspend fun messages(groupType: Int = 10, cursor: String = ""): CloudMessagePage {
+        val credentials = currentCredentials() ?: return CloudMessagePage()
+        return runCatching { detailIoRequest { jsAccount.messages(credentials, groupType, cursor) } }
+            .getOrDefault(CloudMessagePage())
     }
 
     /** 发表本集评论；调用方需先确认已登录。返回评论 id（脚本未返回时为空串）。 */
@@ -4753,6 +5195,124 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (it.detail.detail === detail) it.copy(detail = it.detail.copy(seasons = seasons)) else it
             }
         }
+    }
+
+    // ---------------------------------------------------------------- 手机端「识别」
+
+    private val _identify = MutableStateFlow(IdentifyState())
+    val identify = _identify.asStateFlow()
+    private var identifyJob: Job? = null
+    private var identifyRevision = 0
+
+    /** 进入「识别」页时重置上一轮结果，避免残留候选或打开请求。 */
+    fun resetIdentify() {
+        identifyRevision++
+        identifyJob?.cancel()
+        identifyJob = null
+        _identify.value = IdentifyState()
+    }
+
+    /**
+     * 手机端「识别」：复用 TV 投播的分享文案解析与匹配（[resolveCast]），
+     * 区别只是输入来自应用内输入框而不是扫码后的网页表单。
+     */
+    fun identifyShareText(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) {
+            _identify.value = IdentifyState(
+                error = true,
+                message = "请先粘贴分享文案或链接",
+                detail = "支持红果短剧、抖音短剧的整段分享文案。",
+            )
+            return
+        }
+        val shares = PushShareParser.parse(text)
+        if (shares.isEmpty()) {
+            _identify.value = IdentifyState(
+                error = true,
+                message = "没有识别到分享内容",
+                detail = "请粘贴红果或抖音的完整分享文案（要带链接）。",
+            )
+            return
+        }
+        val revision = ++identifyRevision
+        identifyJob?.cancel()
+        _identify.value = IdentifyState(
+            busy = true,
+            message = "正在识别…",
+            detail = "正在解析来源并匹配剧集…",
+        )
+        identifyJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { resolveCast(shares) } }
+            if (revision != identifyRevision) return@launch
+            val resolved = result.getOrNull()
+            if (resolved == null) {
+                _identify.value = IdentifyState(
+                    error = true,
+                    message = "识别失败",
+                    detail = result.exceptionOrNull()?.message ?: "请重试或换一条分享文案。",
+                )
+                return@launch
+            }
+            val direct = resolved.direct
+            val exact = resolved.exact
+            when {
+                direct != null -> {
+                    val episodeLabel = resolved.directEpisodeId
+                        ?.let { id -> direct.episodes.indexOf(id).takeIf { it >= 0 }?.let { "第 ${it + 1} 集" } }
+                        .orEmpty()
+                    prepareDetailForCast(direct, resolved.directEpisodeId)
+                    _identify.value = IdentifyState(
+                        message = "已找到《${direct.series.title}》",
+                        detail = if (episodeLabel.isBlank()) "正在打开剧集…" else "已定位 $episodeLabel，正在打开剧集…",
+                        lastTitle = direct.series.title,
+                        open = IdentifyOpen(direct.series, resolved.directEpisodeId, episodeLabel),
+                    )
+                }
+                exact != null -> {
+                    openDetail(exact)
+                    _identify.value = IdentifyState(
+                        message = "已匹配《${exact.title}》",
+                        detail = "正在打开剧集…",
+                        lastTitle = exact.title,
+                        open = IdentifyOpen(exact),
+                    )
+                }
+                resolved.candidates.isNotEmpty() -> {
+                    _identify.value = IdentifyState(
+                        message = "找到 ${resolved.candidates.size} 部可能匹配的剧集",
+                        detail = "请选择一部，避免误播。",
+                        candidates = resolved.candidates,
+                        lastTitle = resolved.titles.firstOrNull().orEmpty(),
+                    )
+                }
+                else -> {
+                    _identify.value = IdentifyState(
+                        error = true,
+                        message = "没有找到匹配剧集",
+                        detail = resolved.failures.take(2).joinToString("；")
+                            .ifBlank { "为避免误播，未自动打开。可以换一条更完整的分享文案再试。" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun pickIdentifyCandidate(series: Series) {
+        openDetail(series)
+        _identify.update {
+            it.copy(
+                candidates = emptyList(),
+                error = false,
+                message = "正在打开《${series.title}》…",
+                detail = "已按你的选择进入剧集。",
+                open = IdentifyOpen(series),
+            )
+        }
+    }
+
+    fun consumeIdentifyOpen() {
+        _identify.update { it.copy(open = null) }
     }
 
     // ---------------------------------------------------------------- 搜索
@@ -6994,6 +7554,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun finishLogin(credentials: com.hongguotv.core.AccountCredentials) {
+        // 登录开启新的账号会话：代号自增，旧会话遗留的同步/缓存响应一律作废。
+        accountEpoch += 1
+        val epoch = accountEpoch
         // 换账号：先清掉上一个账号的落盘缓存，避免冷启动误读到旧数据（accountKey 校验也会兜底）。
         clearCloudCacheDisk()
         accountPrefs.edit().putString("credentials", credentials.toJson()).apply()
@@ -7006,6 +7569,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val historyDeferred = async(Dispatchers.IO) { runCatching { jsAccount.history(credentials) }.getOrNull() }
                 Triple(profileDeferred.await(), favoritesDeferred.await(), historyDeferred.await())
             }
+            // 拉取期间已退出登录或换了新会话：丢弃本次登录的收尾，避免把旧凭据的资料写回。
+            if (epoch != accountEpoch) return@launch
             // 只在拿到真实资料时落盘：失败不写"红果用户"，免得把上次的头像/昵称缓存冲掉。
             if (profile != null) {
                 accountPrefs.edit()
@@ -7013,8 +7578,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .putString("avatar", profile.avatarUrl)
                     .apply()
             }
-            bindSyncAccount(profile?.id?.takeIf { it.isNotBlank() }
-                ?: credentials.deviceId.ifBlank { credentials.cookie.take(32) })
+            bindSyncAccount(
+                profile?.id.orEmpty(),
+                restoreSavedMode = false,
+            )
             _state.update { current ->
                 // 对齐冷启动恢复的兜底：profile 失败时保留上一份正确资料（state + 缓存），
                 // 绝不用「红果用户」+空头像覆盖——那是「登录瞬间对、几秒后错」的直接元凶。
@@ -7032,6 +7599,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     account = current.account.copy(
                         signedIn = true,
                         busy = false,
+                        // 登录默认不开启云同步：只读加载云端数据（收藏/历史/预约缓存），
+                        // 不合并/不覆盖本机片单、不上行；用户需要时在账号页手动开启。
+                        syncEnabled = false,
+                        syncBusy = false,
+                        syncStatus = "",
                         nickname = profile?.nickname?.takeIf { n -> n.isNotBlank() }
                             ?: keepNickname.ifBlank { "红果用户" },
                         avatar = profile?.avatarUrl?.takeIf { url -> url.isNotBlank() }
@@ -7041,16 +7613,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         // 云端缓存：登录即加载云端收藏/历史完整列表，供账号页展示。
                         cloudCacheFavorites = favorites?.map { fav -> fav.series } ?: current.account.cloudCacheFavorites,
                         cloudCacheHistory = history?.map { it.toMirrorProgress() } ?: current.account.cloudCacheHistory,
-                        message = "登录成功，云端数据已同步",
+                        message = "已登录，云端数据已加载，同步功能未开启",
                     ),
                 )
             }
             // 拉取到最新收藏/历史即落盘；预约拉取成功会带着这三者一起再写一次。
             persistCloudCache()
-            // 预约按开关决定去向：登录写云端缓存供账号页展示；若该账号此前开过同步
-            // （bindSyncAccount 已恢复开关），立即补一轮收藏/历史再开轮询——登录完
-            // 马上进追剧页就能看到云端全集，不用等第一个轮询周期。
+            // 预约按开关决定去向：登录强制归关，写云端缓存供账号页展示；不做自动同步。
             loadCloudReservations(force = true)
+            // 明确告知用户：登录只加载了云端数据，同步开关默认关闭（不会动本机片单）。
+            toast("已登录，云端数据已加载，同步功能未开启")
             if (_state.value.account.syncEnabled) syncIfStale(0)
             startAutoSync()
         }
@@ -7062,16 +7634,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOut() {
+        accountEpoch += 1
         accountPoll?.cancel()
         countdownJob?.cancel()
         stopAutoSync() // 退出账号即停自动轮询，避免拿新凭证之外的空窗继续请求
+        // 取消所有账号数据请求，防止退出后旧账号的响应回来把缓存/本机库写脏。
+        cloudReservationsJob?.cancel()
+        cloudCacheJob?.cancel()
+        cloudCacheJob = null
+        synchronized(outboxLock) {
+            outboxJob?.cancel()
+            outboxJob = null
+        }
         viewModelScope.launch {
             withContext(Dispatchers.IO) { runCatching { jsAccount.signOut() } }
             accountPrefs.edit().clear().apply()
-            syncStore.unbind() // 解绑命名空间；开关与墓碑按账号保留，下次登录同一账号自动恢复上次状态
+            syncStore.unbind() // 解绑命名空间；墓碑/游标按账号保留，下次登录默认关闭并由用户重新开启
             cloudReservationsJob?.cancel()
             cloudReservations = emptyList()
-            _state.update { it.copy(account = AccountState(), library = it.library.copy(reservations = emptyList())) }
+            _state.update {
+                it.copy(
+                    account = AccountState(),
+                    // 退出登录只清账号侧数据；本机收藏/历史是用户设备上的本地库，保留不动。
+                    library = it.library.copy(reservations = emptyList()),
+                )
+            }
             toast("已退出账号")
         }
     }
@@ -7353,8 +7940,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 提示
 
-    fun toast(message: String) {
-        _state.update { it.copy(toast = message, settingsRevision = it.settingsRevision + 1) }
+    /**
+     * 统一提示通道（全局唯一出口）。
+     *
+     * 所有短暂反馈都经过这里：入队 → 逐条展示 → 到点自动消失，后一条不会覆盖前一条；
+     * 文案自动区分信息/成功/失败（也可显式传 [kind]）。界面只按 state.toast / toastKind 渲染，
+     * 不再各自计时或 clearToast，避免「东一个提示、西一个提示」。
+     */
+    private val noticeQueue = ArrayDeque<Pair<String, NoticeKind>>()
+    private val noticeLock = Any()
+    private var noticeJob: Job? = null
+
+    fun toast(message: String, kind: NoticeKind? = null) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        val resolved = kind ?: inferNoticeKind(clean)
+        synchronized(noticeLock) {
+            // 当前正在显示或队列里已有同一句：忽略重复，避免连点刷屏。
+            if (_state.value.toast == clean || noticeQueue.any { it.first == clean }) return
+            if (noticeQueue.size >= 4) noticeQueue.removeFirst()
+            noticeQueue.addLast(clean to resolved)
+        }
+        pumpNotices()
+    }
+
+    /** 文案兜底分类：明显失败标红，明显成功标绿，其余中性。调用方可显式传 kind 覆盖。 */
+    private fun inferNoticeKind(message: String): NoticeKind = when {
+        listOf("失败", "错误", "异常", "不可用", "已失效", "无法", "不能", "未授予").any { message.contains(it) } ->
+            NoticeKind.ERROR
+        listOf("成功", "已加入", "已取消", "已删除", "已保存", "已复制", "已创建", "已切换", "已重命名", "已移出", "已移动").any { message.contains(it) } ->
+            NoticeKind.SUCCESS
+        else -> NoticeKind.INFO
+    }
+
+    private fun noticeDuration(message: String, kind: NoticeKind): Long = when {
+        // 清理全部数据可能耗时几十秒：进度提示留到任务结束，别让界面像卡死。
+        message.startsWith("正在保存尚未保存完成的数据") -> 45_000L
+        kind == NoticeKind.ERROR -> 3600L
+        kind == NoticeKind.SUCCESS -> 3000L
+        else -> 2400L
+    }
+
+    private fun pumpNotices() {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            val next = synchronized(noticeLock) {
+                if (noticeJob?.isActive == true) return@launch
+                noticeQueue.removeFirstOrNull() ?: return@launch
+            }
+            _state.update {
+                it.copy(
+                    toast = next.first,
+                    toastKind = next.second,
+                    settingsRevision = it.settingsRevision + 1,
+                )
+            }
+            val job = viewModelScope.launch {
+                delay(noticeDuration(next.first, next.second))
+                _state.update { if (it.toast == next.first) it.copy(toast = null) else it }
+            }
+            synchronized(noticeLock) { noticeJob = job }
+            job.invokeOnCompletion {
+                synchronized(noticeLock) { if (noticeJob === job) noticeJob = null }
+                pumpNotices()
+            }
+        }
     }
 
     /**
@@ -7392,7 +8041,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
     }
 
+    /** 立即清空全部提示（含排队中的）；正常展示由统一队列自动计时，无需界面调用。 */
     fun clearToast() {
+        synchronized(noticeLock) {
+            noticeQueue.clear()
+            noticeJob?.cancel()
+            noticeJob = null
+        }
         _state.update { it.copy(toast = null) }
     }
 

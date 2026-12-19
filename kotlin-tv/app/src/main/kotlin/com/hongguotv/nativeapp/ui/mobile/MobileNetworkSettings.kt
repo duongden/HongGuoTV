@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.mobile
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -57,7 +63,6 @@ import com.hongguotv.nativeapp.ui.data.ApiProbe
 import com.hongguotv.nativeapp.ui.data.ApiProbeStatus
 import com.hongguotv.nativeapp.ui.data.ApiStatusState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
-import com.hongguotv.nativeapp.ui.data.DownloadFormat
 import com.hongguotv.nativeapp.ui.data.ScriptUpdateState
 import com.hongguotv.nativeapp.ui.data.SettingsSnapshot
 import com.hongguotv.nativeapp.ui.data.label
@@ -78,6 +83,27 @@ internal fun NetworkSettingsPage(
     val provider = DnsProvider.of(snapshot.dnsProvider)
     val concurrency = JsConcurrency.of(snapshot.jsConcurrency)
     val downloadSettings by vm.downloadManager.settings.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    // Android 9 及以下写公共「下载」目录需要运行时存储权限；Android 10+ 走 MediaStore 免权限。
+    val storagePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            vm.downloadManager.setDirectory(true)
+        } else {
+            vm.toast("未授予存储权限，继续使用应用私有目录")
+        }
+    }
+    val chooseDownloadDirectory: () -> Unit = {
+        val legacyGranted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        if (legacyGranted) {
+            vm.downloadManager.setDirectory(true)
+        } else {
+            runCatching { storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+                .onFailure { vm.toast("无法申请存储权限，继续使用应用私有目录") }
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
         SettingsPageScaffold(title = "网络与下载", onBack = onBack) {
@@ -146,16 +172,23 @@ internal fun NetworkSettingsPage(
                 RowDivider()
                 NetworkSettingRow(
                     title = "保存目录",
-                    subtitle = "缓存视频的保存位置（端上默认写入应用私有目录）",
-                    value = if (downloadSettings.directoryExternal) "外部目录" else "应用目录",
+                    subtitle = "缓存视频保存到 下载/红果TV/剧名/，系统文件管理器可直接查看",
+                    value = if (downloadSettings.directoryExternal) "下载/红果TV" else "应用私有目录",
                     onClick = { picker = "dl_dir" },
                 )
                 RowDivider()
+                MobileSwitchRow(
+                    title = "缓存完自动合并为整部剧",
+                    subtitle = "整部剧全部集缓存完成后自动拼成一个 MP4；画质不同的集自动分段，单集差异保留原分集",
+                    checked = downloadSettings.autoMerge,
+                    onCheckedChange = { vm.downloadManager.setAutoMerge(it) },
+                )
+                RowDivider()
                 NetworkSettingRow(
-                    title = "封装格式",
-                    subtitle = "推荐 MP4；其它格式当前为占位，实际仍按 MP4 保存",
-                    value = downloadSettings.format.label,
-                    onClick = { picker = "dl_format" },
+                    title = "合并完成后",
+                    subtitle = "只删除已成功合并的原分集；画质不同未参与合并的集不会动",
+                    value = if (downloadSettings.mergeDeleteSource) "删除原文件" else "保留原文件",
+                    onClick = { picker = "merge_source" },
                 )
             }
 
@@ -231,33 +264,38 @@ internal fun NetworkSettingsPage(
         }
 
         MobileSheet(visible = picker == "dl_dir", onDismiss = { picker = null }) {
-            MobileSheetTitle("保存目录", "缓存视频的保存位置")
+            MobileSheetTitle("保存目录", "默认按剧名在 下载/红果TV/ 下新建文件夹")
             Spacer(Modifier.height(6.dp))
             MobileOptionRow(
-                label = "应用私有目录（推荐）",
-                subtitle = "无需存储权限，卸载应用后自动清理",
-                selected = !downloadSettings.directoryExternal,
-                onClick = { picker = null; vm.downloadManager.setDirectory(false) },
+                label = "下载目录（推荐）",
+                subtitle = "保存到 下载/红果TV/剧名/，系统文件管理器可见；卸载应用后文件仍保留",
+                selected = downloadSettings.directoryExternal,
+                onClick = { picker = null; chooseDownloadDirectory() },
             )
             MobileOptionRow(
-                label = "外部目录（占位）",
-                subtitle = "当前版本仍写入应用私有目录，此选项仅记录偏好",
-                selected = downloadSettings.directoryExternal,
-                onClick = { picker = null; vm.downloadManager.setDirectory(true) },
+                label = "应用私有目录",
+                subtitle = "无需存储权限，卸载应用后自动清理；文件管理器不可见",
+                selected = !downloadSettings.directoryExternal,
+                onClick = { picker = null; vm.downloadManager.setDirectory(false) },
             )
             Spacer(Modifier.height(14.dp))
         }
 
-        MobileSheet(visible = picker == "dl_format", onDismiss = { picker = null }) {
-            MobileSheetTitle("封装格式", "推荐 MP4；其它格式当前为占位")
+        MobileSheet(visible = picker == "merge_source", onDismiss = { picker = null }) {
+            MobileSheetTitle("合并完成后", "所有缓存集都会生成标准命名的合并产物，单集也会生成；仅合并失败的集保留原文件")
             Spacer(Modifier.height(6.dp))
-            DownloadFormat.entries.forEach { f ->
-                MobileOptionRow(
-                    label = f.label,
-                    selected = downloadSettings.format == f,
-                    onClick = { picker = null; vm.downloadManager.setFormat(f) },
-                )
-            }
+            MobileOptionRow(
+                label = "保留原文件（推荐）",
+                subtitle = "合并产物与分集都保留，占用空间更多；可随时在缓存页再次合并更新",
+                selected = !downloadSettings.mergeDeleteSource,
+                onClick = { picker = null; vm.downloadManager.setMergeDeleteSource(false) },
+            )
+            MobileOptionRow(
+                label = "删除原文件",
+                subtitle = "合并成功后删除已并入产物的原分集（含单集产物对应原文件）并释放空间；合并失败的集保留",
+                selected = downloadSettings.mergeDeleteSource,
+                onClick = { picker = null; vm.downloadManager.setMergeDeleteSource(true) },
+            )
             Spacer(Modifier.height(14.dp))
         }
     }

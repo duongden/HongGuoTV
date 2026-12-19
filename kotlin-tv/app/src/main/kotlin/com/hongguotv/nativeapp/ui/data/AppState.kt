@@ -17,6 +17,9 @@ import com.hongguotv.nativeapp.ui.nav.CollectionKind
 
 enum class ShelfStyle { RESUME, POSTER }
 
+/** 全局提示类型：统一通道用同一套视觉语言区分普通信息、成功与失败。 */
+enum class NoticeKind { INFO, SUCCESS, ERROR }
+
 /** 播放页可自定义的四个遥控器按键。 */
 enum class RemoteKey(val label: String, val fallback: String) {
     UP("上键", "previous"),
@@ -330,6 +333,9 @@ data class AccountState(
     val cloudHistory: Int = 0,
     /** 账号云端预约数量：登录即拉取，仅用于账号页数字展示，与云同步开关无关。 */
     val cloudReservationCount: Int = 0,
+    /** 官方云端预约「已上线/未上线」两态总数（reservations 响应的 online/offline_total_count）。 */
+    val reservationOnlineTotal: Int? = null,
+    val reservationOfflineTotal: Int? = null,
     // ---- 云端缓存 ----
     // 登录即加载、与本机追剧库隔开的一份云端数据，仅供账号页数字与海报展示。
     // 与云同步开关无关：即使同步关闭，账号页也展示账号真实数据；每次进账号页刷新。
@@ -401,6 +407,24 @@ data class CastState(
     val running: Boolean
         get() = phase == CastPhase.STARTING || phase == CastPhase.READY || phase == CastPhase.RECEIVING
 }
+
+/** 手机端「识别」页的打开请求：与 TV 投播共用的匹配结果，由页面消费后清空。 */
+data class IdentifyOpen(
+    val series: Series,
+    val episodeId: String? = null,
+    val episodeLabel: String = "",
+)
+
+/** 手机端「识别」页状态：粘贴分享文案 -> 识别来源 -> 打开剧集/列出候选。 */
+data class IdentifyState(
+    val busy: Boolean = false,
+    val message: String = "",
+    val detail: String? = null,
+    val error: Boolean = false,
+    val candidates: List<Series> = emptyList(),
+    val lastTitle: String = "",
+    val open: IdentifyOpen? = null,
+)
 
 /** 定时关闭的计时方式。OFF 表示未设置。 */
 enum class SleepMode { OFF, MINUTES, EPISODES }
@@ -519,6 +543,8 @@ data class AppState(
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */
     val scriptSetup: ScriptSetupState = ScriptSetupState(),
     val toast: String? = null,
+    /** 当前提示的类型（见 [NoticeKind]），由 AppViewModel 的统一提示队列维护。 */
+    val toastKind: NoticeKind = NoticeKind.INFO,
     /** 需要登录时自增，驱动全局「去登录/返回」弹窗；0 表示无。 */
     val loginRequired: Int = 0,
     /** 触发登录弹窗时附带的说明文案。 */

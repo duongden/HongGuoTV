@@ -135,6 +135,16 @@ internal fun MobileCommentsSheet(
     var draft by rememberSaveable(series.id, episodeId) { mutableStateOf("") }
     var sending by remember(series.id, episodeId) { mutableStateOf(false) }
     var notice by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
+    var deletingId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
+    // 回复：当前要回复的评论（非空时底部输入框切为回复模式）。
+    var replyTarget by remember(series.id, episodeId) { mutableStateOf<OfficialComment?>(null) }
+    // 展开回复的那条评论（单开）及其回复分页状态。
+    var expandedId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
+    var replies by remember(series.id, episodeId) { mutableStateOf<List<OfficialComment>>(emptyList()) }
+    var repliesCursor by remember(series.id, episodeId) { mutableStateOf("") }
+    var repliesHasMore by remember(series.id, episodeId) { mutableStateOf(false) }
+    var repliesLoading by remember(series.id, episodeId) { mutableStateOf(false) }
+    var deletingReplyId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
 
     // 第二层：评论弹窗开着时切集（自动连播/手动），实时同步当前集并原地刷新。
     // 用 rememberUpdatedState 持有 lambda，避免 lambda 实例变化重启观察。
@@ -228,6 +238,58 @@ internal fun MobileCommentsSheet(
     val length = trimmed.codePointCount(0, trimmed.length)
     val canSend = signedIn && !sending && length in 1..MAX_COMMENT_LENGTH
 
+    suspend fun fetchReplies(commentId: String, append: Boolean) {
+        if (repliesLoading) return
+        repliesLoading = true
+        val reqCursor = if (append) repliesCursor else ""
+        val page = runCatching { vm.officialRepliesPage(series.id, vid, commentId, reqCursor) }.getOrNull()
+        if (page != null) {
+            if (append) {
+                val seen = replies.mapTo(HashSet()) { it.id }
+                replies = replies + page.items.filter { seen.add(it.id) }
+            } else {
+                replies = page.items
+            }
+            repliesCursor = page.nextCursor
+            repliesHasMore = page.hasMore && page.items.isNotEmpty()
+        }
+        repliesLoading = false
+    }
+
+    fun toggleReplies(comment: OfficialComment) {
+        if (expandedId == comment.id) {
+            expandedId = null
+            replies = emptyList()
+            repliesCursor = ""
+            repliesHasMore = false
+            return
+        }
+        expandedId = comment.id
+        replies = emptyList()
+        repliesCursor = ""
+        repliesHasMore = false
+        scope.launch { fetchReplies(comment.id, append = false) }
+    }
+
+    fun deleteOwnReply(commentId: String, reply: OfficialComment) {
+        if (deletingReplyId != null || reply.id.isBlank()) return
+        deletingReplyId = reply.id
+        notice = null
+        scope.launch {
+            val ok = runCatching { vm.deleteOfficialComment(reply.id, "reply") }.getOrDefault(false)
+            if (ok) {
+                replies = replies.filterNot { it.id == reply.id }
+                items = items.map {
+                    if (it.id == commentId) it.copy(replies = (it.replies - 1).coerceAtLeast(0)) else it
+                }
+                notice = "回复已删除"
+            } else {
+                notice = "删除失败，请稍后重试"
+            }
+            deletingReplyId = null
+        }
+    }
+
     fun send() {
         if (sending) return
         if (!signedIn) {
@@ -245,37 +307,88 @@ internal fun MobileCommentsSheet(
         }
         val submitted = draft
         val text = trimmed
+        val target = replyTarget
         sending = true
         notice = null
         scope.launch {
-            val result = runCatching { vm.publishOfficialComment(series.id, vid, text) }
+            val result = runCatching {
+                if (target != null) vm.replyOfficialComment(series.id, vid, target.id, text)
+                else vm.publishOfficialComment(series.id, vid, text)
+            }
             result.onSuccess { id ->
                 if (draft == submitted) draft = ""
-                // 重新拉首屏，让发表的内容立刻出现在列表里；拉取失败则本地补一条。
-                val page = runCatching { vm.officialCommentsPage(series.id, vid, "") }.getOrNull()
-                if (page != null && page.items.isNotEmpty()) {
-                    items = page.items
-                    cursor = page.nextCursor
-                    hasMore = page.hasMore && page.items.isNotEmpty()
-                    total = if (page.total > 0) page.total else page.items.size
-                } else {
+                if (target != null) {
+                    // 回复：退出回复模式，展开该评论的回复并把本地一条立刻补进去，再后台对齐云端。
+                    replyTarget = null
+                    items = items.map {
+                        if (it.id == target.id) it.copy(replies = it.replies + 1) else it
+                    }
+                    if (expandedId != target.id) {
+                        expandedId = target.id
+                        replies = emptyList()
+                        repliesCursor = ""
+                        repliesHasMore = false
+                    }
                     val local = OfficialComment(
-                        id = id.ifBlank { "local-${System.currentTimeMillis()}" },
+                        id = id.ifBlank { "local-reply-${System.currentTimeMillis()}" },
                         text = text,
                         author = "我",
                         createdAt = System.currentTimeMillis() / 1000L,
                         own = true,
                     )
-                    items = listOf(local) + items
-                    total += 1
+                    if (replies.none { it.id == local.id }) replies = listOf(local) + replies
+                    notice = "回复已发布"
+                    val page = runCatching { vm.officialRepliesPage(series.id, vid, target.id, "") }.getOrNull()
+                    if (page != null && page.items.isNotEmpty()) {
+                        replies = page.items
+                        repliesCursor = page.nextCursor
+                        repliesHasMore = page.hasMore && page.items.isNotEmpty()
+                    }
+                } else {
+                    // 重新拉首屏，让发表的内容立刻出现在列表里；拉取失败则本地补一条。
+                    val page = runCatching { vm.officialCommentsPage(series.id, vid, "") }.getOrNull()
+                    if (page != null && page.items.isNotEmpty()) {
+                        items = page.items
+                        cursor = page.nextCursor
+                        hasMore = page.hasMore && page.items.isNotEmpty()
+                        total = if (page.total > 0) page.total else page.items.size
+                    } else {
+                        val local = OfficialComment(
+                            id = id.ifBlank { "local-${System.currentTimeMillis()}" },
+                            text = text,
+                            author = "我",
+                            createdAt = System.currentTimeMillis() / 1000L,
+                            own = true,
+                        )
+                        items = listOf(local) + items
+                        total += 1
+                    }
+                    onTotalChanged(total)
+                    notice = "评论已发表"
+                    runCatching { listState.animateScrollToItem(0) }
                 }
-                onTotalChanged(total)
-                notice = "评论已发表"
-                runCatching { listState.animateScrollToItem(0) }
             }.onFailure {
-                notice = "发表失败，请稍后重试"
+                notice = if (target != null) "回复失败，请稍后重试" else "发表失败，请稍后重试"
             }
             sending = false
+        }
+    }
+
+    fun deleteOwnComment(comment: OfficialComment) {
+        if (deletingId != null || comment.id.isBlank()) return
+        deletingId = comment.id
+        notice = null
+        scope.launch {
+            val ok = runCatching { vm.deleteOfficialComment(comment.id, "comment") }.getOrDefault(false)
+            if (ok) {
+                items = items.filterNot { it.id == comment.id }
+                total = (total - 1).coerceAtLeast(items.size)
+                onTotalChanged(total)
+                notice = "评论已删除"
+            } else {
+                notice = "删除失败，请稍后重试"
+            }
+            deletingId = null
         }
     }
 
@@ -457,7 +570,31 @@ internal fun MobileCommentsSheet(
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 10.dp),
                     ) {
                         items(items, key = { it.id }) { comment ->
-                            CommentRow(comment)
+                            CommentRow(
+                                comment = comment,
+                                deleting = deletingId == comment.id,
+                                onDelete = if (comment.own && comment.id.isNotBlank()) {
+                                    { deleteOwnComment(comment) }
+                                } else null,
+                                expanded = expandedId == comment.id,
+                                replies = if (expandedId == comment.id) replies else emptyList(),
+                                repliesLoading = expandedId == comment.id && repliesLoading,
+                                repliesHasMore = expandedId == comment.id && repliesHasMore,
+                                deletingReplyId = deletingReplyId,
+                                onReply = {
+                                    if (signedIn) {
+                                        replyTarget = comment
+                                        notice = null
+                                    } else {
+                                        onRequestLogin()
+                                    }
+                                },
+                                onToggleReplies = { toggleReplies(comment) },
+                                onLoadMoreReplies = {
+                                    if (!repliesLoading) scope.launch { fetchReplies(comment.id, append = true) }
+                                },
+                                onDeleteReply = { reply -> deleteOwnReply(comment.id, reply) },
+                            )
                         }
                         if (loadingMore) {
                             item {
@@ -489,12 +626,42 @@ internal fun MobileCommentsSheet(
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 if (notice != null) {
+                    val succeeded = notice.orEmpty().let {
+                        it.contains("已发表") || it.contains("已发布") || it.contains("已删除")
+                    }
                     Text(
                         notice.orEmpty(),
-                        color = if (notice == "评论已发表") MobileColors.AccentText else MobileColors.Muted,
+                        color = if (succeeded) MobileColors.AccentText else MobileColors.Muted,
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
+                }
+                replyTarget?.let { target ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "回复 @${target.author.ifBlank { "红果用户" }}",
+                            color = MobileColors.Muted,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "取消回复",
+                            color = MobileColors.AccentText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { replyTarget = null }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -529,7 +696,11 @@ internal fun MobileCommentsSheet(
                                 modifier = Modifier.weight(1f),
                                 decorationBox = { inner ->
                                     if (draft.isEmpty()) {
-                                        Text("写下本集评论…", color = MobileColors.Subtle, fontSize = 13.5.sp)
+                                        Text(
+                                            replyTarget?.let { "回复 @${it.author.ifBlank { "红果用户" }}…" } ?: "写下本集评论…",
+                                            color = MobileColors.Subtle,
+                                            fontSize = 13.5.sp,
+                                        )
                                     }
                                     inner()
                                 },
@@ -586,7 +757,20 @@ internal fun MobileCommentsSheet(
 }
 
 @Composable
-private fun CommentRow(comment: OfficialComment) {
+private fun CommentRow(
+    comment: OfficialComment,
+    deleting: Boolean = false,
+    onDelete: (() -> Unit)? = null,
+    expanded: Boolean = false,
+    replies: List<OfficialComment> = emptyList(),
+    repliesLoading: Boolean = false,
+    repliesHasMore: Boolean = false,
+    deletingReplyId: String? = null,
+    onReply: (() -> Unit)? = null,
+    onToggleReplies: (() -> Unit)? = null,
+    onLoadMoreReplies: (() -> Unit)? = null,
+    onDeleteReply: ((OfficialComment) -> Unit)? = null,
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -635,14 +819,156 @@ private fun CommentRow(comment: OfficialComment) {
                 fontSize = 13.5.sp,
                 lineHeight = 20.sp,
             )
-            if (comment.likes > 0) {
-                Spacer(Modifier.height(1.dp))
+            // 操作行：点赞数 + 回复 + 展开回复。
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.padding(top = 1.dp),
+            ) {
+                if (comment.likes > 0) {
+                    Text(
+                        "${formatCompactCount(comment.likes)} 赞",
+                        color = MobileColors.Muted,
+                        fontSize = 11.sp,
+                    )
+                }
+                if (onReply != null) {
+                    Text(
+                        "回复",
+                        color = MobileColors.Muted,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onReply)
+                            .padding(horizontal = 2.dp, vertical = 2.dp),
+                    )
+                }
+                if (onToggleReplies != null && (comment.replies > 0 || expanded)) {
+                    Text(
+                        if (expanded) "收起回复" else "${formatCompactCount(comment.replies)} 条回复",
+                        color = MobileColors.AccentText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onToggleReplies)
+                            .padding(horizontal = 2.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            // 展开的回复列表（单开，只显示当前评论的回复）。
+            if (expanded) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MobileColors.Cream)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (repliesLoading && replies.isEmpty()) {
+                        Text("正在加载回复…", color = MobileColors.Muted, fontSize = 11.5.sp)
+                    }
+                    if (!repliesLoading && replies.isEmpty()) {
+                        Text("还没有回复，来说一句吧", color = MobileColors.Muted, fontSize = 11.5.sp)
+                    }
+                    replies.forEach { reply ->
+                        ReplyRow(
+                            reply = reply,
+                            deleting = deletingReplyId == reply.id,
+                            onDelete = if (reply.own && reply.id.isNotBlank() && onDeleteReply != null) {
+                                { onDeleteReply.invoke(reply) }
+                            } else null,
+                        )
+                    }
+                    if (repliesHasMore && !repliesLoading && onLoadMoreReplies != null) {
+                        Text(
+                            "加载更多回复",
+                            color = MobileColors.AccentText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onLoadMoreReplies)
+                                .padding(vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (onDelete != null) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterVertically)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = !deleting, onClick = onDelete)
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
                 Text(
-                    "${formatCompactCount(comment.likes)} 赞",
-                    color = MobileColors.Muted,
-                    fontSize = 11.sp,
+                    if (deleting) "删除中" else "删除",
+                    color = if (deleting) MobileColors.Subtle else MobileColors.Danger,
+                    fontSize = 11.5.sp,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ReplyRow(
+    reply: OfficialComment,
+    deleting: Boolean = false,
+    onDelete: (() -> Unit)? = null,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    reply.author.ifBlank { "红果用户" },
+                    color = MobileColors.InkSoft,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (reply.own) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MobileColors.SoftAccent)
+                            .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                    ) {
+                        Text("我", color = MobileColors.AccentText, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                val whenText = remember(reply.createdAt) { formatCommentTime(reply.createdAt) }
+                if (whenText.isNotBlank()) {
+                    Text(whenText, color = MobileColors.Subtle, fontSize = 10.sp)
+                }
+            }
+            Text(
+                reply.text,
+                color = MobileColors.Ink,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+            )
+        }
+        if (onDelete != null) {
+            Text(
+                if (deleting) "删除中" else "删除",
+                color = if (deleting) MobileColors.Subtle else MobileColors.Danger,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !deleting, onClick = onDelete)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
         }
     }
 }

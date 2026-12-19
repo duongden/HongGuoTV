@@ -19,7 +19,10 @@ class SwipedStore(context: Context) {
         .getSharedPreferences("swiped-series-v1", Context.MODE_PRIVATE)
 
     // id -> 最后一次划到的毫秒时间戳；进程内常驻，避免每次判断都读盘。
-    private val marks = HashMap<String, Long>()
+    // 多个线程会同时访问：feed 滑动时 mark 写入、后台 loadMore/recommendSlice 遍历读取，
+    // 普通 HashMap 并发读写会抛 ConcurrentModificationException（崩溃日志即此处），
+    // 改用 ConcurrentHashMap：迭代弱一致、不抛 CME。
+    private val marks = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var loaded = false

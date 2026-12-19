@@ -36,6 +36,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +51,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.hongguotv.nativeapp.ui.data.NoticeKind
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -904,29 +910,68 @@ private fun TextButtonRow(text: String, onClick: () -> Unit) {
 
 /** 轻提示：贴底居中，自动消失，不打断焦点。 */
 @Composable
-fun ToastHost(message: String?, modifier: Modifier = Modifier) {
+fun ToastHost(message: String?, kind: NoticeKind = NoticeKind.INFO, modifier: Modifier = Modifier) {
     AnimatedVisibility(
         visible = message != null,
         enter = fadeIn() + slideInVertically { it / 3 },
         exit = fadeOut() + slideOutVertically { it / 3 },
         modifier = modifier,
     ) {
+        // 统一提示通道：图标与柔光区分信息/成功/失败，与手机端同一套视觉。
+        val (tint, tintDeep, icon) = when (kind) {
+            NoticeKind.SUCCESS -> Triple(Color(0xFF4FD692), Color(0xFF2FAE6B), Icons.Rounded.Check)
+            NoticeKind.ERROR -> Triple(Color(0xFFFF7A63), Color(0xFFE2503A), Icons.Rounded.ErrorOutline)
+            NoticeKind.INFO -> Triple(Color(0xFFFF9A6B), Color(0xFFE2583A), Icons.Rounded.Info)
+        }
+        val shape = RoundedCornerShape(d(999))
         Row(
             Modifier
-                .clip(RoundedCornerShape(d(999)))
-                .background(Color(0xE6141820))
-                .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(999)))
-                .padding(horizontal = d(20), vertical = d(11)),
+                .shadow(
+                    elevation = d(20),
+                    shape = shape,
+                    clip = false,
+                    ambientColor = Color(0x66000000),
+                    spotColor = Color(0x73000000),
+                )
+                .clip(shape)
+                .background(Color(0xF51A1D24))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(tint.copy(alpha = 0.20f), tintDeep.copy(alpha = 0.04f)),
+                    ),
+                )
+                .border(
+                    width = d(1f),
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color(0x33FFFFFF),
+                            tint.copy(alpha = 0.45f),
+                            tintDeep.copy(alpha = 0.18f),
+                        ),
+                    ),
+                    shape = shape,
+                )
+                .padding(horizontal = d(18), vertical = d(10)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 Modifier
-                    .size(d(6))
+                    .size(d(24))
                     .clip(CircleShape)
-                    .background(Rouge.Bright),
-            )
+                    .background(Brush.verticalGradient(listOf(tint, tintDeep)))
+                    .border(d(0.6f), Color(0x40FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, tint = Color.White, modifier = Modifier.size(d(15)))
+            }
             Spacer(Modifier.width(d(10)))
-            Text(message.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = Paper.Primary)
+            Text(
+                message.orEmpty(),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = Color(0xFFFDF8F4),
+                modifier = Modifier.widthIn(max = d(560)),
+            )
         }
     }
 }

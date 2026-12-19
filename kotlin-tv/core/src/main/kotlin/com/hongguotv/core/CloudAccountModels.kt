@@ -82,6 +82,62 @@ data class CloudReservation(
     val reservationId: String = "",
 )
 
+/** 官方收藏夹（distribution/bookshelf_folder/list/v1）。 */
+data class CloudFavoriteFolder(
+    val id: String,
+    val name: String,
+    val itemCount: Int = 0,
+    val cover: String = "",
+)
+
+/** 收藏夹里的一条剧集。 */
+data class CloudFavoriteItem(val series: Series, val itemId: String)
+
+/** 收藏夹详情一页（分页游标原样回传）。 */
+data class CloudFavoriteFolderPage(
+    val folderName: String = "",
+    val items: List<CloudFavoriteItem> = emptyList(),
+    val hasMore: Boolean = false,
+    val nextOffset: Int = 0,
+)
+
+/** 云端预约一页：列表 + 官方两态总数（旧脚本无总数时字段为 null）。 */
+data class CloudReservationPage(
+    val items: List<CloudReservation>,
+    val onlineTotalCount: Int? = null,
+    val offlineTotalCount: Int? = null,
+)
+
+/** 消息中心未读数（按官方 msg_group_list 分组）。 */
+data class CloudMessageCounts(
+    val total: Int = 0,
+    val mention: Int = 0,
+    val comment: Int = 0,
+    val like: Int = 0,
+    val fan: Int = 0,
+    val system: Int = 0,
+)
+
+/** 一条站内消息。 */
+data class CloudMessage(
+    val id: String,
+    val type: Int = 0,
+    val senderName: String = "",
+    val senderId: String = "",
+    val senderAvatar: String = "",
+    val content: String = "",
+    val quote: String = "",
+    val seriesId: String = "",
+    val createdAt: Long = 0L,
+)
+
+/** 消息列表一页。 */
+data class CloudMessagePage(
+    val items: List<CloudMessage> = emptyList(),
+    val hasMore: Boolean = false,
+    val nextCursor: String = "",
+)
+
 /** 上新日历里的一天（官方 calendar_schema 提供的可选日期）。 */
 data class CalendarDay(val date: String, val label: String)
 

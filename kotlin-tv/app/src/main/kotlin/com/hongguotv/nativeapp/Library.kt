@@ -242,6 +242,13 @@ class Library(context: Context) {
         persist("favorites", "favoriteUpdates", "favoriteGroups")
         return true
     }
+
+    /** 逐条修补收藏元数据（后台补齐剧种等），有变化才落盘。 */
+    fun patchFavorites(updates: Map<String, Series>): Boolean {
+        if (!state().patchFavorites(updates)) return false
+        persist("favorites")
+        return true
+    }
     fun replaceHistoryMerged(rows: List<BackupProgress>): Boolean {
         if (!state().replaceHistory(rows)) return false
         persist("progress", "watched")

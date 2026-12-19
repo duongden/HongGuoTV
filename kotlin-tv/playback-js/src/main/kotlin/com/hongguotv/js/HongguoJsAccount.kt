@@ -3,9 +3,16 @@ package com.hongguotv.js
 
 import com.hongguotv.core.AccountCredentials
 import com.hongguotv.core.CloudFavorite
+import com.hongguotv.core.CloudFavoriteFolder
+import com.hongguotv.core.CloudFavoriteFolderPage
+import com.hongguotv.core.CloudFavoriteItem
+import com.hongguotv.core.CloudMessage
+import com.hongguotv.core.CloudMessageCounts
+import com.hongguotv.core.CloudMessagePage
 import com.hongguotv.core.CloudProfile
 import com.hongguotv.core.CloudProgress
 import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.CloudReservationPage
 import com.hongguotv.core.CalendarDay
 import com.hongguotv.core.CalendarItem
 import com.hongguotv.core.CalendarPage
@@ -128,8 +135,29 @@ class HongguoJsAccount(
     }
 
     override fun history(credentials: AccountCredentials): List<CloudProgress> {
+        // 优先脚本的 historyMerged：read_history/list/v1（full_field=true）+ read_progress/list
+        // 双源合并（同剧取 updatedAt 更新的一条，缺字段互相补齐）；/v1 不可用时脚本内部自动
+        // 回退 /v。旧脚本没有该 action 时，依次回退 historyList 分页与更旧的 progress/list。
+        val merged = runCatching { call("historyMerged", JSONObject(), credentials) }.getOrNull()
+        if (merged != null) return merged.optJSONArray("items").mapProgress()
+        val paged = runCatching { historyAll(credentials) }.getOrNull()
+        if (paged != null) return paged
         val data = call("history", JSONObject(), credentials)
         return data.optJSONArray("items").mapProgress()
+    }
+
+    private fun historyAll(credentials: AccountCredentials): List<CloudProgress> {
+        val out = ArrayList<CloudProgress>()
+        var offset = 0
+        for (page in 0 until 20) { // 安全上限 20 页，防止脚本异常导致无限翻页
+            val data = call("historyList", JSONObject().put("offset", offset), credentials)
+            val rows = data.optJSONArray("items") ?: break
+            out += rows.mapProgress()
+            if (!data.optBoolean("hasMore") || rows.length() == 0) break
+            val next = data.optInt("nextOffset")
+            offset = if (next > offset) next else offset + rows.length().coerceAtLeast(1)
+        }
+        return out.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }
     }
 
     override fun historySeries(credentials: AccountCredentials): List<Series> =
@@ -165,50 +193,247 @@ class HongguoJsAccount(
         call("historyDelete", payload, credentials)
     }
 
-    override fun reservations(credentials: AccountCredentials, online: Boolean): List<CloudReservation> {
-        // 脚本 reservations 每页固定 20 条、靠 payload.offset 翻页。此前门面只传 online，
-        // 永远只拿第一页：预约超过 20 条时回读校验看不到被删条目会误判，且「我的预约」只显示 20 条。
-        // 这里拉到不足一页为止，让回读校验与列表都拿到全量。
+    override fun reservations(credentials: AccountCredentials, online: Boolean): List<CloudReservation> =
+        reservationsPage(credentials, online).items
+
+    override fun reservationsPage(credentials: AccountCredentials, online: Boolean): CloudReservationPage {
+        // 脚本 reservations 现在输出官方分页游标 hasMore / nextOffset / sessionId（每页 20 条）：
+        // 旧实现只传 offset 并按「返回不足 20 条」停页，但脚本会过滤未预约行，实际条数可能 < 20
+        // 而下一页仍在；且不带 session_id 时服务端快照游标翻页可能错位。这里按游标翻到 hasMore=false。
         val out = ArrayList<CloudReservation>()
         val pageSize = 20
         val maxPages = 25 // 安全上限 500 条，防止脚本异常导致无限翻页
+        var offset = 0
+        var sessionId = ""
+        var onlineTotal: Int? = null
+        var offlineTotal: Int? = null
         for (page in 0 until maxPages) {
-            val data = call(
-                "reservations",
-                JSONObject()
-                    .put("online", online)
-                    .put("offset", page * pageSize),
-                credentials,
-            )
+            val payload = JSONObject()
+                .put("online", online)
+                .put("offset", offset)
+            if (sessionId.isNotBlank()) payload.put("sessionId", sessionId)
+            val data = call("reservations", payload, credentials)
+            // 官方两态总数（旧脚本可能不下发）：首页拿到即可，后续页保持一致。
+            if (page == 0) {
+                if (data.has("onlineTotalCount") && !data.isNull("onlineTotalCount")) {
+                    onlineTotal = data.optInt("onlineTotalCount")
+                }
+                if (data.has("offlineTotalCount") && !data.isNull("offlineTotalCount")) {
+                    offlineTotal = data.optInt("offlineTotalCount")
+                }
+            }
             val rows = data.optJSONArray("items") ?: break
-            if (rows.length() == 0) break
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
                 val series = row.toSeries() ?: continue
-                val onlineFlag = if (row.has("online")) row.optBoolean("online") else online
                 out += CloudReservation(
                     series = series,
-                    online = onlineFlag,
+                    // 脚本已按行宽松解析 is_online；字段缺失时以请求态兜底。
+                    online = row.boolLoose("online", online),
                     publishAt = row.optLong("publishAt"),
                     publishText = row.optString("note"),
                     reservationId = row.optString("reservationId"),
                 )
             }
-            if (rows.length() < pageSize) break
+            // 旧脚本没有 hasMore 字段时退回「整页 20 条」判断，保持向后兼容。
+            val hasMore = if (data.has("hasMore")) data.optBoolean("hasMore") else rows.length() >= pageSize
+            if (!hasMore || rows.length() == 0) break
+            val next = data.optInt("nextOffset")
+            offset = if (next > offset) next else offset + pageSize
+            val nextSession = data.optString("sessionId")
+            if (nextSession.isNotBlank()) sessionId = nextSession
         }
-        return out.distinctBy { it.series.id }
+        return CloudReservationPage(
+            items = out.distinctBy { it.series.id },
+            onlineTotalCount = onlineTotal,
+            offlineTotalCount = offlineTotal,
+        )
+    }
+
+    override fun deleteReservations(credentials: AccountCredentials, itemIds: List<String>) {
+        val ids = itemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (ids.isEmpty()) return
+        val payload = JSONObject().put("itemIds", JSONArray(ids))
+        call("reservationsDelete", payload, credentials)
     }
 
     override fun reserve(credentials: AccountCredentials, work: RelatedWork) {
-        // op_type: 1 = 预约/加入片单，2 = 取消预约。
+        // op_type: 1 = 预约/待上线加入片单，2 = 取消预约。
         // item_id 必须是「预约记录 id」（row.item_id），不是剧集 id；否则服务端按记录 id
-        // 匹配不上，返回 code=0 却没真删，重拉时预约又出现。取消时优先用 reservationId，
-        // 缺失则回退剧集 id（兼容旧缓存数据）。
-        val itemId = work.reservationId.ifBlank { work.series.id }
+        // 匹配不上，返回 code=0 却没真删，重拉时预约又出现。缺预约凭证直接拒绝，绝不回退剧集 id。
+        val itemId = work.reservationId.trim()
+        if (itemId.isEmpty()) throw IOException("缺少预约凭证，请刷新后重试")
         val payload = JSONObject()
             .put("id", itemId)
             .put("opType", if (work.upcoming) 1 else 2)
         call("reserveUpdate", payload, credentials)
+    }
+
+    // ---- 官方收藏夹（distribution/bookshelf_folder） ----
+
+    override fun favoriteFolders(credentials: AccountCredentials): List<CloudFavoriteFolder> {
+        val out = ArrayList<CloudFavoriteFolder>()
+        var offset = 0
+        for (page in 0 until 50) {
+            val data = call(
+                "folderList",
+                JSONObject().put("offset", offset).put("count", 20),
+                credentials,
+            )
+            val rows = data.optJSONArray("folders") ?: break
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val id = row.optString("id").trim()
+                if (!id.matches(Regex("[1-9][0-9]{0,29}"))) continue
+                out += CloudFavoriteFolder(
+                    id = id,
+                    name = row.optString("name").trim(),
+                    itemCount = row.optInt("itemCount").coerceAtLeast(0),
+                    cover = ImageUrls.normalize(row.optString("cover")),
+                )
+            }
+            if (!data.optBoolean("hasMore") || rows.length() == 0) break
+            val next = data.optInt("nextOffset")
+            val nextOffset = if (next > offset) next else offset + rows.length().coerceAtLeast(1)
+            if (nextOffset == offset) break
+            offset = nextOffset
+        }
+        return out.distinctBy { it.id }
+    }
+
+    override fun favoriteFolderItems(
+        credentials: AccountCredentials,
+        folderId: String,
+        offset: Int,
+        limit: Int,
+    ): CloudFavoriteFolderPage {
+        val data = call(
+            "folderDetail",
+            JSONObject()
+                .put("folderId", folderId)
+                .put("offset", offset.coerceAtLeast(0))
+                .put("limit", limit.coerceIn(1, 50)),
+            credentials,
+        )
+        val rows = data.optJSONArray("items") ?: return CloudFavoriteFolderPage(
+            folderName = data.optString("folderName"),
+        )
+        val items = ArrayList<CloudFavoriteItem>(rows.length())
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            val series = row.toSeries() ?: continue
+            items += CloudFavoriteItem(
+                series = series,
+                itemId = row.optString("itemId").ifBlank { row.optString("id") },
+            )
+        }
+        return CloudFavoriteFolderPage(
+            folderName = data.optString("folderName"),
+            items = items.distinctBy { it.series.id },
+            hasMore = data.optBoolean("hasMore"),
+            nextOffset = data.optInt("nextOffset"),
+        )
+    }
+
+    override fun createFavoriteFolder(credentials: AccountCredentials, name: String) {
+        call("folderCreate", JSONObject().put("name", name), credentials)
+    }
+
+    override fun renameFavoriteFolder(credentials: AccountCredentials, folderId: String, name: String) {
+        call("folderRename", JSONObject().put("folderId", folderId).put("name", name), credentials)
+    }
+
+    override fun deleteFavoriteFolders(credentials: AccountCredentials, folderIds: List<String>) {
+        if (folderIds.isEmpty()) return
+        call("folderDelete", JSONObject().put("folderIds", JSONArray(folderIds)), credentials)
+    }
+
+    override fun moveFavoriteToFolder(
+        credentials: AccountCredentials,
+        itemId: String,
+        sourceFolderId: String,
+        targetFolderId: String,
+        contentType: Int,
+        bookType: Int,
+    ) {
+        call(
+            "folderMove",
+            JSONObject()
+                .put("itemId", itemId)
+                .put("sourceFolderId", sourceFolderId)
+                .put("targetFolderId", targetFolderId)
+                .put("contentType", contentType)
+                .put("bookType", bookType),
+            credentials,
+        )
+    }
+
+    override fun removeFavoriteFromFolder(
+        credentials: AccountCredentials,
+        itemId: String,
+        folderIds: List<String>,
+        contentType: Int,
+        bookType: Int,
+    ) {
+        if (folderIds.isEmpty()) return
+        call(
+            "folderItemRemove",
+            JSONObject()
+                .put("itemId", itemId)
+                .put("folderIds", JSONArray(folderIds))
+                .put("contentType", contentType)
+                .put("bookType", bookType),
+            credentials,
+        )
+    }
+
+    // ---- 消息中心（reading/msgapi） ----
+
+    override fun messageUnread(credentials: AccountCredentials): CloudMessageCounts {
+        val data = call("messageUnread", JSONObject(), credentials)
+        val counts = data.optJSONObject("counts") ?: JSONObject()
+        return CloudMessageCounts(
+            total = counts.optInt("total").coerceAtLeast(0),
+            mention = counts.optInt("mention").coerceAtLeast(0),
+            comment = counts.optInt("comment").coerceAtLeast(0),
+            like = counts.optInt("like").coerceAtLeast(0),
+            fan = counts.optInt("fan").coerceAtLeast(0),
+            system = counts.optInt("system").coerceAtLeast(0),
+        )
+    }
+
+    override fun messages(credentials: AccountCredentials, groupType: Int, cursor: String): CloudMessagePage {
+        val data = call(
+            "messages",
+            JSONObject()
+                .put("groupType", groupType)
+                .put("cursor", cursor.ifBlank { "0" })
+                .put("count", 20),
+            credentials,
+        )
+        val rows = data.optJSONArray("items") ?: return CloudMessagePage()
+        val items = ArrayList<CloudMessage>(rows.length())
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            val id = row.optString("id").trim()
+            if (id.isEmpty()) continue
+            items += CloudMessage(
+                id = id,
+                type = row.optInt("type"),
+                senderName = row.optString("senderName"),
+                senderId = row.optString("senderId"),
+                senderAvatar = ImageUrls.normalize(row.optString("senderAvatar")),
+                content = row.optString("content"),
+                quote = row.optString("quote"),
+                seriesId = row.optString("seriesId"),
+                createdAt = row.optLong("createdAt"),
+            )
+        }
+        return CloudMessagePage(
+            items = items,
+            hasMore = data.optBoolean("hasMore"),
+            nextCursor = data.optString("nextCursor"),
+        )
     }
 
     override fun calendar(
@@ -245,7 +470,7 @@ class HongguoJsAccount(
                 val series = row.toSeries() ?: continue
                 items += CalendarItem(
                     series = series,
-                    online = row.optBoolean("online"),
+                    online = row.boolLoose("online"),
                     publishAt = row.optLong("publishAt"),
                     reservationId = row.optString("reservationId"),
                     subscribed = row.optBoolean("subscribed"),
@@ -314,7 +539,7 @@ class HongguoJsAccount(
                 items += UpcomingItem(
                     show = CalendarItem(
                         series = series,
-                        online = row.optBoolean("online"),
+                        online = row.boolLoose("online"),
                         publishAt = row.optLong("publishAt"),
                         reservationId = row.optString("reservationId"),
                         subscribed = row.optBoolean("subscribed"),
@@ -439,6 +664,7 @@ class HongguoJsAccount(
             replies = optInt("replies").coerceAtLeast(0),
             liked = optBoolean("liked"),
             own = optBoolean("own"),
+            userId = optString("userId"),
         )
     }
 
@@ -511,6 +737,13 @@ class HongguoJsAccount(
             .put("commentId", commentId)
             .put("liked", liked)
         call("officialCommentSetLiked", payload)
+    }
+
+    override fun officialCommentDelete(commentId: String, kind: String, credentials: AccountCredentials) {
+        val payload = JSONObject()
+            .put("commentId", commentId)
+            .put("kind", kind)
+        call("commentDelete", payload, credentials)
     }
 
     override fun creatorFollow(userId: String, relativeType: Int, follow: Boolean, credentials: AccountCredentials) {
@@ -685,8 +918,9 @@ class HongguoJsAccount(
  * data_type=32 拼进 tags，那是接口明说的剧种，比按 0 默认真人剧可靠。
  */
 private fun contentTypeOf(rawCode: Long, tags: String): ContentType = when (rawCode) {
-    1002L, 1L -> ContentType.SHORT
-    1007L, 1004L -> ContentType.COMIC
+    1001L, 1002L, 1L -> ContentType.SHORT
+    1004L, 1007L -> ContentType.COMIC
+    1003L -> ContentType.AI
     else -> {
         val words = tags.split(" ", "/", "·", "・", "‧", "•", ",", "，", "、", "|")
         when {
@@ -694,5 +928,23 @@ private fun contentTypeOf(rawCode: Long, tags: String): ContentType = when (rawC
             words.any { it == "漫剧" || it == "漫画剧" || it == "漫画" || it == "动漫" || it == "动画" } -> ContentType.COMIC
             else -> ContentType.SHORT
         }
+    }
+}
+
+/**
+ * 宽松解析布尔字段：脚本/接口可能给 true/false、"true"/"false"、"1"/"0"、1/0。
+ * 直接用 optBoolean 会把字符串/数字一律当 false，导致预约「已上线/未上线」分类全落未上线。
+ */
+private fun JSONObject.boolLoose(name: String, fallback: Boolean = false): Boolean {
+    if (!has(name) || isNull(name)) return fallback
+    return when (val v = opt(name)) {
+        is Boolean -> v
+        is Number -> v.toInt() != 0
+        is String -> when (v.trim().lowercase()) {
+            "true", "1", "yes" -> true
+            "false", "0", "no" -> false
+            else -> fallback
+        }
+        else -> fallback
     }
 }

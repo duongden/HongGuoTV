@@ -2,8 +2,10 @@
 package com.hongguotv.nativeapp.ui.player
 
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ContentDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.cache.CacheDataSink
@@ -41,8 +43,9 @@ internal object VideoPlaybackCache {
 
     /**
      * 播放用数据源。
-     * - [localPath] 非空（该集已离线缓存）：直接用 [FileDataSource] 读本地明文 MP4，
-     *   不走网络、不解密、不占在线磁盘缓存。
+     * - [localPath] 非空（该集已离线缓存）：读本地明文 MP4，不走网络、不解密、不占在线磁盘缓存。
+     *   公共下载目录下保存为 content:// URI（MediaStore），用 [ContentDataSource] 读取；
+     *   否则是应用私有目录/旧系统文件路径，用 [FileDataSource] 读取。
      * - 否则命中在线磁盘缓存直接读取，未命中回源并写入；缓存异常时自动回源。
      */
     fun dataSourceFactory(
@@ -51,8 +54,21 @@ internal object VideoPlaybackCache {
         onBytesRead: (Int) -> Unit = {},
         localPath: String? = null,
     ): DataSource.Factory {
-        if (!localPath.isNullOrBlank() && File(localPath).let { it.exists() && it.length() > 0L }) {
-            return DataSource.Factory { FileDataSource() }
+        if (!localPath.isNullOrBlank()) {
+            if (localPath.startsWith("content://")) {
+                val uri = Uri.parse(localPath)
+                val usable = runCatching {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize > 0L } == true
+                }.getOrDefault(false)
+                if (usable) {
+                    // 1.x 的 ContentDataSource 从 DataSpec 读取 URI（MediaItem 已设为同一 content://）。
+                    val appContext = context.applicationContext
+                    return DataSource.Factory { ContentDataSource(appContext) }
+                }
+            } else {
+                val file = File(localPath)
+                if (file.exists() && file.length() > 0L) return DataSource.Factory { FileDataSource() }
+            }
         }
         val shared = get(context)
         return CacheDataSource.Factory()

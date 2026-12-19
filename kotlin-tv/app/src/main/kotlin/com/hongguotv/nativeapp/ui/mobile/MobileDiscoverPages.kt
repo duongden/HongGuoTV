@@ -521,7 +521,9 @@ fun MobileReserveScreen(
                         onToggleReserve = {
                             if (!signedIn) {
                                 onOpenAccount()
-                            } else if (item.show.reservationId.isNotBlank() || item.show.subscribed) {
+                            } else if (item.show.reservationId.isNotBlank() || item.show.subscribed ||
+                                item.show.series.id in reservedIds
+                            ) {
                                 vm.toggleReserveWithId(item.show.series, item.show.reservationId)
                             }
                         },
@@ -543,20 +545,14 @@ fun MobileReserveScreen(
             // 我的预约：按云同步口径取本机库或云端缓存
             val reservations = myReservations
             LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
+                columns = GridCells.Fixed(3),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 90.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("我的预约", color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.weight(1f))
-                        if (signedIn) {
-                            Text("同步", color = MobileColors.AccentText, fontSize = 12.sp, modifier = Modifier.clickable { vm.loadCloudReservations(force = true) })
-                        }
-                    }
+                    Text("我的预约", color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
                 if (!signedIn) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
@@ -571,12 +567,16 @@ fun MobileReserveScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) { MobileEmpty("还没有预约", "去「新剧预约」看看吧") }
                 }
                 itemsIndexed(reservations, key = { _, r -> r.series.id }) { _, r ->
-                    MobileTheaterPosterCard(
-                        series = r.series,
-                        onClick = { onDetail(r.series) },
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerLabel = "已预约",
-                    )
+                    // 左上角统一状态牌：已上线「已上线」/ 未上线「已预约」，与「我的」页预约分区一致；
+                    // 不再叠「取消预约」胶囊，取消统一进详情页或用「我的」页管理模式。
+                    Box {
+                        MobileTheaterPosterCard(
+                            series = r.series,
+                            onClick = { onDetail(r.series) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        ReservationStateTag(r.online, Modifier.align(Alignment.TopStart).padding(4.5.dp))
+                    }
                 }
             }
         }
@@ -629,6 +629,18 @@ private fun ReserveCard(
         ) {
             Text("▶", color = Color.White.copy(alpha = 0.9f), fontSize = 14.sp)
         }
+        if (reserved) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(MobileColors.Accent)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text("已预约", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
         // 信息区覆盖在海报底部。
         Column(
             Modifier
@@ -662,21 +674,32 @@ private fun ReserveCard(
                     maxLines = 1,
                 )
             }
+            // 三态：未预约「预约」/ 已预约显示角标并给「取消预约」/ 无凭证「敬请期待」。
             val reserveLabel = when {
-                reserved -> "已预约"
+                reserved -> "取消预约"
                 !canReserve -> "敬请期待"
-                else -> "立即预约"
+                else -> "预约"
             }
-            // 按钮也叠在海报上：可预约时用实心主色，其余用半透明描边。
-            val actionable = !reserved && canReserve
+            // 可预约用实心主色；已预约用描边高亮（表示可取消）；无凭证置灰不可点。
+            val actionable = canReserve || reserved
             Box(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(if (actionable) MobileColors.Accent else Color(0x66000000))
+                    .background(
+                        when {
+                            reserved -> MobileColors.SoftAccent
+                            actionable -> MobileColors.Accent
+                            else -> Color(0x66000000)
+                        },
+                    )
                     .border(
                         1.dp,
-                        if (actionable) Color.Transparent else Color.White.copy(alpha = 0.35f),
+                        when {
+                            reserved -> MobileColors.AccentBorder
+                            actionable -> Color.Transparent
+                            else -> Color.White.copy(alpha = 0.35f)
+                        },
                         RoundedCornerShape(10.dp),
                     )
                     .clickable(enabled = actionable, onClick = onToggleReserve)
@@ -685,7 +708,11 @@ private fun ReserveCard(
             ) {
                 Text(
                     reserveLabel,
-                    color = if (actionable) Color.White else Color.White.copy(alpha = 0.85f),
+                    color = when {
+                        reserved -> MobileColors.AccentText
+                        actionable -> Color.White
+                        else -> Color.White.copy(alpha = 0.85f)
+                    },
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                 )

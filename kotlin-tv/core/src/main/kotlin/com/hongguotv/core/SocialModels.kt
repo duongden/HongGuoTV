@@ -75,6 +75,8 @@ data class OfficialComment(
     val replies: Int = 0,
     val liked: Boolean = false,
     val own: Boolean = false,
+    /** 评论作者用户 id；用于与当前登录账号比对「本人评论」并显示删除入口。 */
+    val userId: String = "",
 )
 
 /** 普通评论分页，游标 [nextCursor] 原样回传。 */

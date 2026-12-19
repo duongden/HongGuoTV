@@ -427,9 +427,12 @@ class HongguoJsContent(
             // 官方 contentType（真机 100+ 部实跑、以演员表为判据）：1=真人短剧，1004=漫剧。
             // 这里按官方值直接映射：无 override 时 1→SHORT、1004→COMIC，未知才兜底 SHORT。
             val resolvedType = typeOverride ?: when (drama.optLong("contentType")) {
-                CONTENT_TYPE_SHORT -> ContentType.SHORT
-                CONTENT_TYPE_COMIC ->
+                // 详情/发现/日历已上线 content_type：1=真人、1004=漫剧；旧 detail_schema 编码 1002=真人、1007=漫剧；
+                // 其它接口也见过 4=漫剧、1001=真人、1003=AI。全部统一映射，缺省再退回 tags 分类词。
+                CONTENT_TYPE_SHORT, 1001L, 1002L -> ContentType.SHORT
+                CONTENT_TYPE_COMIC, 1007L, 4L ->
                     if (tagList.any { it.contains("AI", ignoreCase = true) }) ContentType.AI else ContentType.COMIC
+                1003L -> ContentType.AI
                 // 新剧推荐、部分发现流不下发 contentType（恒为 0），全落进 else → 整屏都标「真人剧」。
                 // 这些接口里唯一的类型线索是 tags 的分类词，只能据此认。
                 else -> typeFromTagWords(tagList)

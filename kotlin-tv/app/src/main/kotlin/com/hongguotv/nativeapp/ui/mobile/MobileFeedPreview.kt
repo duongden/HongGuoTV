@@ -251,7 +251,7 @@ internal class MobileFeedPreview(
 
     private fun toggleShared() {
         val s = session ?: return
-        if (s.playing || s.buffering) s.pause() else s.play()
+        if (s.playing || s.buffering) s.pauseAndSave() else s.play()
     }
 
     /** 长按前 session 的倍率，松手后恢复（避免覆盖用户在设置里选的默认倍速）。 */

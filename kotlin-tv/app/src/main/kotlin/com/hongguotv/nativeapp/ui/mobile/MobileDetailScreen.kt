@@ -234,10 +234,11 @@ fun MobileDetailScreen(
                             active = detailState.favorite,
                             onClick = { vm.toggleFavorite(series) },
                         )
-                        if (detailState.reserveId.isNotBlank()) {
+                        if (detailState.reserveId.isNotBlank() || detailState.reserved) {
                             ActionToggle(
                                 icon = Icons.Rounded.NotificationsActive,
-                                label = if (detailState.reserved) "已预约" else "预约",
+                                // 三态文案：未预约「预约」→ 已预约后显示状态「已预约」且按钮可「取消预约」。
+                                label = if (detailState.reserved) "取消预约" else "预约",
                                 active = detailState.reserved,
                                 onClick = { vm.toggleDetailReserve() },
                             )
@@ -509,7 +510,7 @@ fun MobileDetailScreen(
             onDismiss = { showCacheRange = false },
             onConfirm = { from, to ->
                 showCacheRange = false
-                vm.cacheSeriesRange(series, from, to)
+                vm.cacheSeriesRange(series, from, to, knownEpisodes = detail?.episodes.orEmpty())
             },
         )
         if (socialSheet == 2) {

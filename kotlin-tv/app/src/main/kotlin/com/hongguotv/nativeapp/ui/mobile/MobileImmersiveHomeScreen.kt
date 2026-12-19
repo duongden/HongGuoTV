@@ -250,10 +250,9 @@ fun MobileImmersiveHomeScreen(
     LaunchedEffect(channel) {
         if (channel == lastChannel) return@LaunchedEffect
         lastChannel = channel
-        // 切频道先无条件暂停上一部的声音：新剧池可能还没加载好（items 为空时切剧 effect
-        // 拿不到 active 会 return），这段间隙不能让旧剧继续出声。新剧就绪后切剧 effect 会
-        // switchSeries 到恢复的那一部 → prepare → attach 自动 playWhenReady=true 起播。
-        sharedSession?.pause()
+        // 切频道先无条件暂停并落盘上一部：按当前「视频流记入历史」策略决定是否写入，
+        // 再交给新剧池就绪后的切剧 effect 起播。
+        sharedSession?.pauseAndSave()
     }
     LaunchedEffect(items.size) {
         // 池骤缩（切频道 / 去重后变短）：把越界的 currentPage 钳到最后一页。

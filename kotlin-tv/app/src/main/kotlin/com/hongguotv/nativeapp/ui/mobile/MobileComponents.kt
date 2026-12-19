@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,6 +88,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.hongguotv.core.ProgressText
 import com.hongguotv.core.Series
+import com.hongguotv.nativeapp.ui.data.NoticeKind
 import com.hongguotv.nativeapp.ui.components.OfficialBadge
 import com.hongguotv.nativeapp.ui.components.badgeEpisodeCount
 import com.hongguotv.nativeapp.ui.components.genreLabel
@@ -142,6 +145,8 @@ fun MobilePosterCard(
     tailText: String? = null,
     titleLines: Int = 2,
     contentScale: ContentScale = ContentScale.Crop,
+    /** 三列网格用的紧凑规格：角标、底部集数牌、进度条与文字同比缩小。 */
+    compact: Boolean = false,
 ) {
     val episodes = series.badgeEpisodeCount()
     Column(
@@ -162,8 +167,8 @@ fun MobilePosterCard(
             // 只取接口下发的 badgeInfo，没有就不显示，不影响左下角的集数角标。
             val official = series.badgeInfo.takeIf { it.isUsable }
             if (official != null) {
-                Box(Modifier.align(Alignment.TopEnd).padding(5.dp)) {
-                    OfficialBadge(official)
+                Box(Modifier.align(Alignment.TopEnd).padding(if (compact) 4.dp else 5.dp)) {
+                    OfficialBadge(official, compact = compact)
                 }
             }
             // 底部轻渐变让角标与进度更清晰，同时不压暗整张封面。
@@ -171,7 +176,7 @@ fun MobilePosterCard(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(46.dp)
+                    .height(if (compact) 36.dp else 46.dp)
                     .background(
                         Brush.verticalGradient(listOf(Color.Transparent, Color(0x66000000))),
                     ),
@@ -181,15 +186,21 @@ fun MobilePosterCard(
                 Text(
                     label,
                     color = Color.White,
-                    fontSize = 10.5.sp,
+                    fontSize = if (compact) 8.5.sp else 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 8.dp, bottom = 8.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .padding(
+                            start = if (compact) 5.dp else 8.dp,
+                            bottom = if (compact) 5.dp else 8.dp,
+                        )
+                        .clip(RoundedCornerShape(if (compact) 4.5.dp else 6.dp))
                         .background(Color(0x99000000))
-                        .padding(horizontal = 6.dp, vertical = 2.5.dp),
+                        .padding(
+                            horizontal = if (compact) 4.5.dp else 6.dp,
+                            vertical = if (compact) 1.5.dp else 2.5.dp,
+                        ),
                 )
             }
             if (progress != null && progress > 0f) {
@@ -197,7 +208,7 @@ fun MobilePosterCard(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(3.dp)
+                        .height(if (compact) 2.5.dp else 3.dp)
                         .background(Color(0x33FFFFFF)),
                 ) {
                     Box(
@@ -219,7 +230,11 @@ fun MobilePosterCard(
             ) {
                 Text(
                     series.title,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = if (compact) {
+                        MaterialTheme.typography.titleSmall.copy(fontSize = 12.sp, lineHeight = 16.sp)
+                    } else {
+                        MaterialTheme.typography.titleSmall
+                    },
                     color = MobileColors.Ink,
                     maxLines = titleLines,
                     overflow = TextOverflow.Ellipsis,
@@ -243,7 +258,11 @@ fun MobilePosterCard(
                 if (tail.isNotBlank()) {
                     Text(
                         tail,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = if (compact) {
+                            MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 13.sp)
+                        } else {
+                            MaterialTheme.typography.bodySmall
+                        },
                         color = MobileColors.Muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -263,6 +282,28 @@ fun MobilePosterCard(
  * 与通用 [MobilePosterCard] 的区别：通用卡是「左下共N集 + 剧名两行 + 集数」，
  * 用在首页/详情/我的等；本卡只用在剧场四页，不改全局，避免牵连其他页面。
  */
+/**
+ * 预约海报左上角状态牌：已上线（绿色实心）/ 已预约（浅强调色）。
+ * 「我的」页预约分区与剧场「预约 → 我的预约」共用，避免两处口径不一致。
+ */
+@Composable
+fun ReservationStateTag(online: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .clip(RoundedCornerShape(4.5.dp))
+            .background(if (online) Color(0xFF3BB273) else MobileColors.SoftAccent)
+            .padding(horizontal = 4.5.dp, vertical = 1.5.dp),
+    ) {
+        Text(
+            if (online) "已上线" else "已预约",
+            color = if (online) Color.White else MobileColors.AccentText,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
 @Composable
 fun MobileTheaterPosterCard(
     series: Series,
@@ -303,29 +344,29 @@ fun MobileTheaterPosterCard(
             // 右上角运营角标：官方 badgeInfo 优先（爆剧/新剧/红果首发），没有再退回调用方给的文案。
             val official = series.badgeInfo.takeIf { it.isUsable }
             if (official != null) {
-                Box(Modifier.align(Alignment.TopEnd).padding(5.dp)) {
-                    OfficialBadge(official)
+                Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) {
+                    OfficialBadge(official, compact = true)
                 }
             } else if (!cornerLabel.isNullOrBlank()) {
                 Text(
                     cornerLabel,
                     color = Color.White,
-                    fontSize = 9.5.sp,
+                    fontSize = 8.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(5.dp))
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
                         .background(MobileColors.Accent)
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                        .padding(horizontal = 4.dp, vertical = 1.5.dp),
                 )
             }
         }
         Text(
             series.title,
             color = MobileColors.Ink,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -334,7 +375,7 @@ fun MobileTheaterPosterCard(
             Text(
                 subtitle,
                 color = MobileColors.Muted,
-                fontSize = 11.sp,
+                fontSize = 10.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -828,27 +869,79 @@ fun MobileSwitchRow(
     }
 }
 
-/** 提示条（轻量 Toast，用于收藏、切换等操作反馈）。 */
+/**
+ * 提示条：全局统一提示通道的呈现层（数据来自 AppViewModel 的提示队列）。
+ *
+ * 统一样式：深色圆角胶囊 + 左侧类型图标（信息/成功/失败三色），入场轻上滑、退场淡出；
+ * 长文案自动换行、最大宽度 340dp。退场动画期间缓存最后一条非空文案，文字不会先消失。
+ */
 @Composable
-fun MobileToast(message: String?, modifier: Modifier = Modifier) {
+fun MobileToast(message: String?, kind: NoticeKind = NoticeKind.INFO, modifier: Modifier = Modifier) {
     AnimatedVisibility(
         visible = message != null,
-        enter = fadeIn(tween(150)),
-        exit = fadeOut(tween(200)),
+        enter = fadeIn(tween(180)) + slideInVertically(tween(240)) { it / 3 },
+        exit = fadeOut(tween(160)) + slideOutVertically(tween(200)) { it / 3 },
         modifier = modifier,
     ) {
-        Box(
+        // 三态配色：信息=品牌暖橘，成功=青翠，失败=珊瑚红；与深色底融合出各自的气泡质感。
+        val (tint, tintDeep, icon) = when (kind) {
+            NoticeKind.SUCCESS -> Triple(Color(0xFF4FD692), Color(0xFF2FAE6B), Icons.Rounded.Check)
+            NoticeKind.ERROR -> Triple(Color(0xFFFF7A63), Color(0xFFE2503A), Icons.Rounded.ErrorOutline)
+            NoticeKind.INFO -> Triple(Color(0xFFFF9A6B), Color(0xFFE2583A), Icons.Rounded.Info)
+        }
+        val shape = RoundedCornerShape(20.dp)
+        Row(
             Modifier
-                .padding(horizontal = 28.dp)
-                .clip(RoundedCornerShape(22.dp))
-                .background(Color(0xE61F1B18))
-                .padding(horizontal = 18.dp, vertical = 10.dp),
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 340.dp)
+                .shadow(
+                    elevation = 18.dp,
+                    shape = shape,
+                    clip = false,
+                    ambientColor = Color(0x66000000),
+                    spotColor = Color(0x73000000),
+                )
+                .clip(shape)
+                .background(Color(0xF51C1816))
+                // 顶部透出对应状态的柔光，底部保持沉稳的暖黑
+                .background(
+                    Brush.verticalGradient(
+                        listOf(tint.copy(alpha = 0.22f), tintDeep.copy(alpha = 0.04f)),
+                    ),
+                )
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color(0x33FFFFFF),
+                            tint.copy(alpha = 0.45f),
+                            tintDeep.copy(alpha = 0.18f),
+                        ),
+                    ),
+                    shape = shape,
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(
+                Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Brush.verticalGradient(listOf(tint, tintDeep)))
+                    .border(0.6.dp, Color(0x40FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, tint = Color.White, modifier = Modifier.size(15.dp))
+            }
+            Spacer(Modifier.width(10.dp))
             Text(
                 message.orEmpty(),
-                color = Color.White,
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
+                color = Color(0xFFFDF8F4),
+                fontSize = 13.5.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 0.1.sp,
+                textAlign = TextAlign.Start,
             )
         }
     }

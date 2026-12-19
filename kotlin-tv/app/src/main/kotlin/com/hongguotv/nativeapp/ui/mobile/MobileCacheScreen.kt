@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,7 +41,6 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Wifi
@@ -74,33 +74,53 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.DownloadItem
 import com.hongguotv.nativeapp.ui.data.DownloadState
 import com.hongguotv.nativeapp.ui.data.DownloadSummary
+import com.hongguotv.nativeapp.ui.data.MergeProgress
+import com.hongguotv.nativeapp.ui.data.MergedFile
 import java.util.Locale
 import kotlin.math.roundToInt
 
-/** 单部剧的下载分组视图模型。 */
-private class DramaDownloads(val id: String, items: List<DownloadItem>) {
-    val title = items.firstOrNull()?.seriesTitle.orEmpty()
-    val cover = items.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
-    val tasks = items.sortedBy { it.episodeIndex }
-    val episodeCount = (items.maxOfOrNull { it.episodeCount } ?: 0).coerceAtLeast(items.size)
-    val completedCount = items.count { it.state == DownloadState.COMPLETED }
-    val completedBytes = items.filter { it.state == DownloadState.COMPLETED }.sumOf { it.bytes }
-    val activeCount = items.count { it.state == DownloadState.DOWNLOADING }
-    val queuedCount = items.count { it.state == DownloadState.QUEUED }
-    val pausedCount = items.count { it.state == DownloadState.PAUSED }
-    val failedCount = items.count { it.state == DownloadState.FAILED }
-    val totalSpeed = items.filter { it.state == DownloadState.DOWNLOADING }.sumOf { it.speedBytesPerSec }
-    val latestCreatedAt = items.maxOfOrNull { it.createdAt } ?: 0L
+/** 单部剧的下载/合并分组视图模型；原分集删光后仍可由合并产物独立撑起条目。 */
+private class DramaDownloads(
+    val id: String,
+    val title: String,
+    val cover: String,
+    val tasks: List<DownloadItem>,
+    val mergedFiles: List<MergedFile>,
+    rawEpisodeCount: Int,
+) {
+    val completedTasks = tasks.filter { it.state == DownloadState.COMPLETED }
+    val originalCompletedCount = completedTasks.size
+    val cachedIndexes: Set<Int> = buildSet {
+        completedTasks.forEach { add(it.episodeIndex) }
+        mergedFiles.forEach { addAll(it.episodeIndexes) }
+    }
+    val episodeCount = maxOf(
+        rawEpisodeCount,
+        tasks.maxOfOrNull { it.episodeCount } ?: 0,
+        (cachedIndexes.maxOrNull() ?: -1) + 1,
+    )
+    val completedCount = cachedIndexes.size
+    val completedBytes = completedTasks.sumOf { it.bytes } + mergedFiles.sumOf { it.sizeBytes }
+    val activeCount = tasks.count { it.state == DownloadState.DOWNLOADING }
+    val queuedCount = tasks.count { it.state == DownloadState.QUEUED }
+    val pausedCount = tasks.count { it.state == DownloadState.PAUSED }
+    val failedCount = tasks.count { it.state == DownloadState.FAILED }
+    val totalSpeed = tasks.filter { it.state == DownloadState.DOWNLOADING }.sumOf { it.speedBytesPerSec }
+    val latestCreatedAt = maxOf(
+        tasks.maxOfOrNull { it.createdAt } ?: 0L,
+        mergedFiles.maxOfOrNull { it.createdAt } ?: 0L,
+    )
     val aggregateProgress: Float? = if (activeCount == 0 && queuedCount == 0) null else {
-        val total = items.size.coerceAtLeast(1)
-        val done = items.sumOf {
+        val total = episodeCount.coerceAtLeast(1)
+        val activeDone = tasks.sumOf {
             when (it.state) {
                 DownloadState.COMPLETED -> 1.0
                 DownloadState.DOWNLOADING -> it.progress.toDouble().coerceIn(0.0, 1.0)
                 else -> 0.0
             }
         }
-        (done / total).toFloat().coerceIn(0f, 1f)
+        val mergedCovered = cachedIndexes.size - completedTasks.size
+        ((activeDone + mergedCovered) / total).toFloat().coerceIn(0f, 1f)
     }
     val status: String = buildString {
         val parts = mutableListOf<String>()
@@ -121,8 +141,8 @@ private class DramaDownloads(val id: String, items: List<DownloadItem>) {
 @Composable
 internal fun CacheTabContent(
     vm: AppViewModel,
-    onOpenSettings: () -> Unit,
     onPlay: (seriesId: String, videoId: String, episodeIndex: Int) -> Unit,
+    onPlayMerged: (seriesId: String, merged: MergedFile) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val manager = vm.downloadManager
@@ -130,14 +150,32 @@ internal fun CacheTabContent(
     val summary by manager.summary.collectAsState()
     val settings by manager.settings.collectAsState()
     val errorNotice by manager.errorNotice.collectAsState()
+    val mergeStates by manager.mergeStates.collectAsState()
+    val merges by manager.merges.collectAsState()
 
-    val dramas = remember(items) {
-        items.groupBy { it.seriesId }
-            .map { (id, tasks) -> DramaDownloads(id, tasks) }
-            .sortedWith(
-                compareByDescending<DramaDownloads> { it.activeCount > 0 || it.queuedCount > 0 }
-                    .thenByDescending { it.latestCreatedAt },
+    val dramas = remember(items, merges) {
+        val itemGroups = items.groupBy { it.seriesId }
+        val mergeGroups = merges.groupBy { it.seriesId }
+        (itemGroups.keys + mergeGroups.keys).map { id ->
+            val tasks = itemGroups[id].orEmpty()
+            val mfs = mergeGroups[id].orEmpty()
+            val title = tasks.firstOrNull { it.seriesTitle.isNotBlank() }?.seriesTitle
+                ?: mfs.firstOrNull { it.seriesTitle.isNotBlank() }?.seriesTitle
+                ?: "未命名剧集"
+            val cover = tasks.firstOrNull { it.cover.isNotBlank() }?.cover
+                ?: mfs.firstOrNull { it.seriesCover.isNotBlank() }?.seriesCover
+                ?: ""
+            val count = maxOf(
+                tasks.maxOfOrNull { it.episodeCount } ?: 0,
+                mfs.maxOfOrNull { it.seriesEpisodeCount } ?: 0,
+                (tasks.filter { it.state == DownloadState.COMPLETED }.map { it.episodeIndex } +
+                    mfs.flatMap { it.episodeIndexes }).maxOrNull()?.plus(1) ?: 0,
             )
+            DramaDownloads(id, title, cover, tasks.sortedBy { it.episodeIndex }, mfs, count)
+        }.sortedWith(
+            compareByDescending<DramaDownloads> { it.activeCount > 0 || it.queuedCount > 0 }
+                .thenByDescending { it.latestCreatedAt },
+        )
     }
 
     var selectedDramaId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -146,8 +184,11 @@ internal fun CacheTabContent(
     var gridView by rememberSaveable { mutableStateOf(false) }
     var selectedSeriesIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var selectedTaskIds by rememberSaveable(selectedDramaId) { mutableStateOf<List<String>>(emptyList()) }
+    // 合并产物用 path 作为稳定标识（同一剧内每个合并文件的 path 唯一）。
+    var selectedMergedPaths by rememberSaveable(selectedDramaId) { mutableStateOf<List<String>>(emptyList()) }
 
     var deleteTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteMergedPath by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteSeriesId by rememberSaveable { mutableStateOf<String?>(null) }
     var batchDeleteConfirm by rememberSaveable { mutableStateOf(false) }
     var confirmClearAll by rememberSaveable { mutableStateOf(false) }
@@ -161,13 +202,15 @@ internal fun CacheTabContent(
                 editing = false
                 selectedSeriesIds = emptyList()
                 selectedTaskIds = emptyList()
+                selectedMergedPaths = emptyList()
             }
             else -> selectedDramaId = null
         }
     }
 
     Column(modifier.fillMaxSize()) {
-        // 顶部工具行：标题 / 管理切换 / 设置。
+        // 顶部工具行：标题 / 管理（与历史、收藏、预约分区的管理按钮同一位置、同一套样式；
+        // 原来紧挨着的设置图标与右上角设置进的是同一个页面，已去掉）。
         Row(
             Modifier
                 .fillMaxWidth()
@@ -185,15 +228,16 @@ internal fun CacheTabContent(
                 Box(
                     Modifier
                         .clip(RoundedCornerShape(16.dp))
-                        .background(if (editing) MobileColors.Accent else MobileColors.SoftAccent)
+                        .background(if (editing) MobileColors.Accent else MobileColors.Cream)
                         .clickable {
                             editing = !editing
                             if (!editing) {
                                 selectedSeriesIds = emptyList()
                                 selectedTaskIds = emptyList()
+                                selectedMergedPaths = emptyList()
                             }
                         }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -202,19 +246,6 @@ internal fun CacheTabContent(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                }
-                if (selectedDrama == null && !editing) {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(MobileColors.Cream)
-                            .clickable(onClick = onOpenSettings),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Settings, "下载设置", tint = MobileColors.Ink, modifier = Modifier.size(18.dp))
-                    }
                 }
             }
         }
@@ -277,6 +308,7 @@ internal fun CacheTabContent(
                         drama = drama,
                         editing = editing,
                         checked = drama.id in selectedSeriesIds,
+                        mergeProgress = mergeStates[drama.id],
                         onClick = {
                             if (editing) {
                                 selectedSeriesIds = if (drama.id in selectedSeriesIds) {
@@ -308,6 +340,9 @@ internal fun CacheTabContent(
             val inProgress = selectedDrama.tasks.filter { it.state != DownloadState.COMPLETED }
             val completed = selectedDrama.tasks.filter { it.state == DownloadState.COMPLETED }
             val firstPlayable = completed.firstOrNull()
+            val mergedFiles = selectedDrama.mergedFiles
+                .sortedWith(compareBy({ it.episodeIndexes.minOrNull() ?: Int.MAX_VALUE }, { it.createdAt }))
+            val firstMerged = mergedFiles.firstOrNull()
 
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
@@ -318,12 +353,23 @@ internal fun CacheTabContent(
                     SeriesHeroCard(
                         drama = selectedDrama,
                         firstPlayable = firstPlayable,
+                        firstMerged = firstMerged,
                         onPlay = { p -> p?.let { onPlay(selectedDrama.id, it.videoId, it.episodeIndex) } },
                         onPause = { manager.pauseSeries(selectedDrama.id) },
                         onResume = { manager.resumeSeries(selectedDrama.id) },
                         onRetryFailed = { manager.retryAllFailed(selectedDrama.id) },
                         onDeleteSeries = { deleteSeriesId = selectedDrama.id },
                         onDownloadMore = { pickerDrama = selectedDrama },
+                        mergeProgress = mergeStates[selectedDrama.id],
+                        mergedFiles = mergedFiles,
+                        onMerge = { manager.mergeSeries(selectedDrama.id) },
+                        onPlayMerged = { m -> onPlayMerged(selectedDrama.id, m) },
+                        editing = editing,
+                        selectedMergedPaths = selectedMergedPaths,
+                        onToggleSelectMerged = { path ->
+                            selectedMergedPaths = if (path in selectedMergedPaths) selectedMergedPaths - path else selectedMergedPaths + path
+                        },
+                        onDeleteMerged = { m -> deleteMergedPath = m.path },
                     )
                 }
                 if (inProgress.isNotEmpty()) {
@@ -404,15 +450,25 @@ internal fun CacheTabContent(
                 }
             }
             if (editing) {
-                val allIds = selectedDrama.tasks.map { it.id }
+                // 可删项 = 原分集 + 合并产物；合并产物用 path 作标识。
+                val allTaskIds = selectedDrama.tasks.map { it.id }
+                val allMergedPaths = selectedDrama.mergedFiles.map { it.path }
+                val allIds = allTaskIds + allMergedPaths
+                val allSelectedIds = selectedTaskIds + selectedMergedPaths
                 BatchFooter(
-                    selectedCount = selectedTaskIds.size,
-                    allSelected = allIds.isNotEmpty() && selectedTaskIds.size == allIds.size,
-                    unit = "集",
+                    selectedCount = allSelectedIds.size,
+                    allSelected = allIds.isNotEmpty() && allSelectedIds.size == allIds.size,
+                    unit = "项",
                     onToggleAll = {
-                        selectedTaskIds = if (selectedTaskIds.size == allIds.size) emptyList() else allIds
+                        if (allSelectedIds.size == allIds.size) {
+                            selectedTaskIds = emptyList()
+                            selectedMergedPaths = emptyList()
+                        } else {
+                            selectedTaskIds = allTaskIds
+                            selectedMergedPaths = allMergedPaths
+                        }
                     },
-                    onDelete = { if (selectedTaskIds.isNotEmpty()) batchDeleteConfirm = true },
+                    onDelete = { if (allSelectedIds.isNotEmpty()) batchDeleteConfirm = true },
                 )
             }
         }
@@ -432,6 +488,29 @@ internal fun CacheTabContent(
         )
     }
 
+    // 单个合并产物删除确认。
+    val pendingDeleteMerged = merges.firstOrNull { it.path == deleteMergedPath }
+    if (pendingDeleteMerged != null) {
+        AlertDialog(
+            onDismissRequest = { deleteMergedPath = null },
+            title = { Text("删除合并文件？") },
+            text = {
+                Text(
+                    "《${pendingDeleteMerged.seriesTitle}》" +
+                        (if (pendingDeleteMerged.qualityLabel.isNotBlank()) " · ${pendingDeleteMerged.qualityLabel}" else "") +
+                        " · 第${episodeSpanText(pendingDeleteMerged.episodeIndexes)}集\n" +
+                        "将删除该合并产物及其本地文件，不可恢复。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { manager.removeMerged(pendingDeleteMerged); deleteMergedPath = null }) {
+                    Text("删除", color = MobileColors.Danger)
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleteMergedPath = null }) { Text("取消") } },
+        )
+    }
+
     // 整剧删除确认。
     deleteSeriesId?.let { id ->
         val drama = dramas.firstOrNull { it.id == id }
@@ -439,7 +518,7 @@ internal fun CacheTabContent(
             AlertDialog(
                 onDismissRequest = { deleteSeriesId = null },
                 title = { Text("删除整部剧缓存？") },
-                text = { Text("将删除《${drama.title}》全部 ${drama.tasks.size} 条记录与已缓存视频，不可恢复。") },
+                text = { Text("将删除《${drama.title}》全部缓存原分集与已合并产物，不可恢复。") },
                 confirmButton = {
                     TextButton(onClick = {
                         manager.removeSeries(id)
@@ -455,20 +534,21 @@ internal fun CacheTabContent(
     // 批量删除确认。
     if (batchDeleteConfirm) {
         val seriesLevel = selectedDrama == null
-        val count = if (seriesLevel) selectedSeriesIds.size else selectedTaskIds.size
+        val count = if (seriesLevel) selectedSeriesIds.size else selectedTaskIds.size + selectedMergedPaths.size
         AlertDialog(
             onDismissRequest = { batchDeleteConfirm = false },
-            title = { Text(if (seriesLevel) "批量删除缓存剧集？" else "批量删除所选剧集？") },
-            text = { Text("将删除所选 $count ${if (seriesLevel) "部剧" else "集"}的缓存视频与下载记录。") },
+            title = { Text(if (seriesLevel) "批量删除缓存剧集？" else "批量删除所选缓存？") },
+            text = { Text("将删除所选 $count ${if (seriesLevel) "部剧" else "项"}的缓存视频与下载记录（含合并产物）。") },
             confirmButton = {
                 TextButton(onClick = {
                     if (seriesLevel) {
-                        val ids = items.filter { it.seriesId in selectedSeriesIds }.map { it.id }
-                        manager.deleteMany(ids)
+                        selectedSeriesIds.forEach { sid -> manager.removeSeries(sid) }
                         selectedSeriesIds = emptyList()
                     } else {
                         manager.deleteMany(selectedTaskIds)
+                        manager.removeMergedMany(selectedMergedPaths)
                         selectedTaskIds = emptyList()
+                        selectedMergedPaths = emptyList()
                     }
                     editing = false
                     batchDeleteConfirm = false
@@ -496,7 +576,7 @@ internal fun CacheTabContent(
         CacheEpisodePickerSheet(
             series = Series(id = drama.id, title = drama.title, cover = drama.cover),
             episodeCount = drama.episodeCount,
-            alreadyCached = drama.tasks.map { it.episodeIndex + 1 }.toSet(),
+            alreadyCached = drama.cachedIndexes.map { it + 1 }.toSet(),
             onDismiss = { pickerDrama = null },
             onConfirm = { numbers ->
                 pickerDrama = null
@@ -662,7 +742,7 @@ private fun CacheEpisodePickerSheet(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    ep.toString().padStart(2, '0'),
+                                    ep.toString(),
                                     fontSize = 14.sp,
                                     fontWeight = if (picked || done) FontWeight.Bold else FontWeight.Medium,
                                     color = when {
@@ -759,7 +839,13 @@ private fun GlobalTransferBar(summary: DownloadSummary, manager: com.hongguotv.n
 }
 
 @Composable
-private fun DramaCard(drama: DramaDownloads, editing: Boolean, checked: Boolean, onClick: () -> Unit) {
+private fun DramaCard(
+    drama: DramaDownloads,
+    editing: Boolean,
+    checked: Boolean,
+    mergeProgress: MergeProgress?,
+    onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(18.dp)
     Column(
         Modifier
@@ -804,6 +890,15 @@ private fun DramaCard(drama: DramaDownloads, editing: Boolean, checked: Boolean,
                     Text(drama.status, color = if (drama.failedCount > 0) MobileColors.Danger else MobileColors.Muted,
                         fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                mergeProgress?.let { mp ->
+                    Text(
+                        "正在合并整部剧 ${(mp.progress * 100).roundToInt()}%",
+                        color = MobileColors.AccentText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
             }
             if (!editing) Icon(Icons.Rounded.ChevronRight, null, tint = MobileColors.Subtle, modifier = Modifier.size(20.dp))
         }
@@ -814,15 +909,25 @@ private fun DramaCard(drama: DramaDownloads, editing: Boolean, checked: Boolean,
 private fun SeriesHeroCard(
     drama: DramaDownloads,
     firstPlayable: DownloadItem?,
+    firstMerged: MergedFile?,
     onPlay: (DownloadItem?) -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetryFailed: () -> Unit,
     onDeleteSeries: () -> Unit,
     onDownloadMore: () -> Unit,
+    mergeProgress: MergeProgress?,
+    mergedFiles: List<MergedFile>,
+    onMerge: () -> Unit,
+    onPlayMerged: (MergedFile) -> Unit,
+    editing: Boolean,
+    selectedMergedPaths: List<String>,
+    onToggleSelectMerged: (String) -> Unit,
+    onDeleteMerged: (MergedFile) -> Unit,
 ) {
     val shape = RoundedCornerShape(22.dp)
     val completion = if (drama.episodeCount > 0) drama.completedCount.toFloat() / drama.episodeCount.toFloat() else 0f
+    val primaryPlayIndex = firstPlayable?.episodeIndex ?: firstMerged?.episodeIndexes?.minOrNull()
     Column(
         Modifier
             .fillMaxWidth()
@@ -859,20 +964,23 @@ private fun SeriesHeroCard(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (firstPlayable != null) {
+            if (primaryPlayIndex != null) {
                 Row(
                     Modifier
                         .weight(1.1f)
                         .height(40.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(MobileColors.Accent)
-                        .clickable { onPlay(firstPlayable) },
+                        .clickable {
+                            if (firstPlayable != null) onPlay(firstPlayable)
+                            else firstMerged?.let(onPlayMerged)
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
                 ) {
                     Icon(Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("播放第 ${firstPlayable.episodeIndex + 1} 集", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text("播放第 ${primaryPlayIndex + 1} 集", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
             Row(
@@ -898,6 +1006,95 @@ private fun SeriesHeroCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(Icons.Rounded.DeleteOutline, "删除整剧", tint = MobileColors.Danger, modifier = Modifier.size(18.dp))
+            }
+        }
+        // 整部剧合并：进行中显示进度；已完成 >=2 集且空闲时给手动入口。
+        if (mergeProgress != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LinearProgressIndicator(
+                    progress = { mergeProgress.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    color = MobileColors.Accent,
+                    trackColor = MobileColors.Line,
+                )
+                Text(
+                    "正在合并整部剧 ${(mergeProgress.progress * 100).roundToInt()}%" +
+                        if (mergeProgress.label.isNotBlank()) " · ${mergeProgress.label}" else "",
+                    color = MobileColors.AccentText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        } else if (drama.originalCompletedCount >= 1) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MobileColors.SoftAccent)
+                    .clickable(onClick = onMerge),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(Icons.Rounded.Download, null, tint = MobileColors.AccentText, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "合并为整部剧（已缓存 ${drama.completedCount} 集）",
+                    color = MobileColors.AccentText,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (mergedFiles.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                mergedFiles.forEach { f ->
+                    val coverage = episodeSpanText(f.episodeIndexes)
+                    val detail = buildList {
+                        if (f.qualityLabel.isNotBlank()) add(f.qualityLabel)
+                        if (coverage.isNotBlank()) add("第${coverage}集")
+                        add(formatBytes(f.sizeBytes))
+                    }.joinToString(" · ")
+                    val mergedChecked = f.path in selectedMergedPaths
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MobileColors.Cream)
+                            .border(
+                                1.dp,
+                                if (editing && mergedChecked) MobileColors.Accent else Color.Transparent,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable {
+                                if (editing) onToggleSelectMerged(f.path) else onPlayMerged(f)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (editing) {
+                            SelectionCircle(mergedChecked)
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, "播放合并文件", tint = MobileColors.AccentText, modifier = Modifier.size(15.dp))
+                        }
+                        Text(
+                            "已合并：$detail",
+                            color = MobileColors.InkSoft,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!editing) {
+                            CircleIconButton(Icons.Rounded.DeleteOutline, "删除合并文件") { onDeleteMerged(f) }
+                            Icon(Icons.Rounded.ChevronRight, null, tint = MobileColors.Subtle, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
             }
         }
         // 队列快捷控制。
@@ -973,10 +1170,21 @@ private fun ActiveTaskRow(
                 SelectionCircle(checked)
             } else {
                 Box(
-                    Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(MobileColors.SoftAccent),
+                    Modifier
+                        .height(38.dp)
+                        .widthIn(min = 38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(MobileColors.SoftAccent)
+                        .padding(horizontal = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("${item.episodeIndex + 1}", color = MobileColors.AccentText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${item.episodeIndex + 1}",
+                        color = MobileColors.AccentText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1071,10 +1279,21 @@ private fun CompletedRow(
             SelectionCircle(checked)
         } else {
             Box(
-                Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(MobileColors.Cream),
+                Modifier
+                    .height(38.dp)
+                    .widthIn(min = 38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(MobileColors.Cream)
+                    .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(item.episodeIndex.toString().padStart(2, '0'), color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    (item.episodeIndex + 1).toString(),
+                    color = MobileColors.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1206,6 +1425,27 @@ private fun BatchFooter(selectedCount: Int, allSelected: Boolean, unit: String, 
                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
     }
+}
+
+/** 0 基集号压缩成「1-8,10-15」形式，供已合并产物展示范围。 */
+private fun episodeSpanText(indexes: List<Int>): String {
+    val sorted = indexes.distinct().sorted()
+    if (sorted.isEmpty()) return ""
+    val parts = ArrayList<String>()
+    var start = sorted.first()
+    var prev = start
+    for (i in 1 until sorted.size) {
+        val cur = sorted[i]
+        if (cur == prev + 1) {
+            prev = cur
+        } else {
+            parts += if (start == prev) "${start + 1}" else "${start + 1}-${prev + 1}"
+            start = cur
+            prev = cur
+        }
+    }
+    parts += if (start == prev) "${start + 1}" else "${start + 1}-${prev + 1}"
+    return parts.joinToString(",")
 }
 
 /** 复制管理器字节格式化，供 UI 局部使用，避免到处传 manager。 */

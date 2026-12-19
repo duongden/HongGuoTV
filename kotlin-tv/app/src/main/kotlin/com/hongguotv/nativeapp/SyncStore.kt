@@ -25,17 +25,20 @@ class SyncStore(context: Context) {
     var accountKey: String = ""
         private set
 
+    @Synchronized
     fun bindAccount(key: String) {
         accountKey = key
     }
 
     private fun keyOf(suffix: String) = "sync:$accountKey:$suffix"
 
+    @Synchronized
     fun record(): SyncRecord {
         if (accountKey.isBlank()) return SyncRecord()
         return SyncRecord.decode(prefs.getString(keyOf("record"), null))
     }
 
+    @Synchronized
     fun save(record: SyncRecord) {
         if (accountKey.isBlank()) return
         prefs.edit().putString(keyOf("record"), record.encode()).apply()
@@ -65,22 +68,73 @@ class SyncStore(context: Context) {
     }
 
     /** CLOUD_WINS 以账号为准时，本机此前的删除意图全部作废。 */
+    @Synchronized
     fun clearAllTombstones() {
         if (accountKey.isBlank()) return
         save(record().copy(tombstones = emptyList()))
     }
 
+    /**
+     * 重新观看某剧时撤回「删除历史」意图：清 HISTORY 墓碑，并移除队列里同剧尚未发出的
+     * 历史删除动作。漏掉队列那步的后果：重看新进度刚入队，旧的 HistoryDelete 晚到又把云端
+     * 刚写入的记录删掉；漏掉墓碑那步的后果：下一轮 MERGE 按墓碑把新记录从本机抹掉。
+     * 没有相关墓碑时直接返回，不产生任何读写开销。
+     */
+    @Synchronized
+    fun clearHistoryTombstone(seriesId: String) {
+        if (accountKey.isBlank() || seriesId.isBlank()) return
+        val current = record()
+        val hit = current.tombstones.filterNot { it.seriesId == seriesId && it.kind == SyncTombstone.Kind.HISTORY }
+        if (hit.size == current.tombstones.size) return
+        save(current.copy(tombstones = hit))
+        val raw = prefs.getString(keyOf("outbox"), null) ?: return
+        runCatching {
+            val box = SyncOutbox.decode(raw)
+            val stale = box.snapshot()
+                .filterIsInstance<SyncOp.HistoryDelete>()
+                .filter { it.seriesId == seriesId }
+            if (stale.isNotEmpty()) {
+                stale.forEach { box.remove(it) }
+                prefs.edit().putString(keyOf("outbox"), box.encode()).apply()
+            }
+        }
+    }
+
+    @Synchronized
     fun setMode(mode: SyncMode) {
         if (accountKey.isBlank()) return
         save(record().copy(mode = mode))
     }
 
+    /**
+     * 同步命名空间迁移：登录或冷启动时 profile 偶发失败会先落在 deviceId/cookie 临时 key 下，
+     * 之后拿到真实 profile.id 时把旧 key 的记录（开关/墓碑/游标）与待上行队列搬到正式 key。
+     *
+     * 旧 key 代表「当前这次登录会话」已生效的状态（含用户手动关闭的 OFF），因此整体覆盖
+     * 目标 key，避免正式 key 下上次会话遗留的 MERGE 把用户手动关闭的状态又顶回开启。
+     */
+    @Synchronized
+    fun migrate(fromKey: String, toKey: String) {
+        if (fromKey.isBlank() || toKey.isBlank() || fromKey == toKey) return
+        val oldRaw = prefs.getString("sync:$fromKey:record", null) ?: return
+        val editor = prefs.edit().putString("sync:$toKey:record", oldRaw)
+        val oldOutbox = prefs.getString("sync:$fromKey:outbox", null)
+        if (oldOutbox != null) {
+            editor.putString("sync:$toKey:outbox", oldOutbox)
+        } else {
+            editor.remove("sync:$toKey:outbox")
+        }
+        editor.remove("sync:$fromKey:record").remove("sync:$fromKey:outbox").apply()
+    }
+
+    @Synchronized
     fun setLastSyncAt(time: Long) {
         if (accountKey.isBlank()) return
         save(record().copy(lastSyncAt = time))
     }
 
     /** 账号退出时只解绑，不删数据——重新登录同一账号要记得开关与墓碑。 */
+    @Synchronized
     fun unbind() {
         accountKey = ""
     }
