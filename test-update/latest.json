@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "b0da2d2580c1d3f44b97082af4f5bcd473968f25",
-  "versionCode": 158,
-  "versionName": "0.0.158",
+  "sourceCommit": "b961d9b7060f5418c99c925ef50cd200effb0f1d",
+  "versionCode": 159,
+  "versionName": "0.0.159",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.158",
+  "tag": "hongguotv-bate-v0.0.159",
   "apk": {
-    "name": "HongguoTV-0.0.158.apk",
-    "size": 7169989,
-    "sha256": "6e33f30dc09b5bce7e98166ceb8d95ce9df6bac30764bb5e5b4d993930f87e23",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.158/HongguoTV-0.0.158.apk"
+    "name": "HongguoTV-0.0.159.apk",
+    "size": 7301108,
+    "sha256": "312ef1755ab9bf3554b95be000055c002d7bec62b965017b1e5b9926074560b9",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.159/HongguoTV-0.0.159.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 排行榜剧种/榜类型两行对调并自动隐藏不支持的榜，完善账号窗口与预约实时性"
+  "notes": "【播放与播放器】\n- 手机端缓存合并/识别页/三列布局/底栏50dp/切tab缓冲修复等优化\n- 修复手机端从视频流进第二层自动连播切集后重建回旧集及双播放器混音\n【片源与数据管理】\n- 修复登录后我的页点不动、收藏剧种分类全归真人剧，并改删除角标为管理模式"
 }
