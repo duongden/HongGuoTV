@@ -730,14 +730,23 @@ private fun MobileAppContent(
             is MobileRoute.Player -> {
                 // 只把共享 session 交给暗场 feed 进来的这一路；series 不匹配（详情/搜索/缓存入口）
                 // 或已释放时传 null，播放页按原样自建，行为零变化。
-                val handoff = sharedPlayer?.takeIf {
-                    !it.isReleased && it.series.id == current.series.id &&
-                        it.episodes.isNotEmpty() &&
-                        // 只有「同一部剧 + 同一集表 + 同一集」才零重建复用（暗场 feed 进全屏续播）。
-                        // 详情覆盖层选集后 route 带明确目标集；若仍复用 feed 旧 session，播放页会
-                        // 忽略 episodeIndex/positionMs，表现为「详情页选集没反应」。此时传 null，
-                        // 让播放页按 route 参数自建会话，选集立即生效。
-                        it.episodes == current.episodes && it.index == current.episodeIndex
+                //
+                // handoff 必须「进入本 route 那一刻」判定一次，并在整个 route 生命周期内粘住。
+                // 原因：播放页自动连播会让 session.index 从 0 漂移到 1，而 route 是 immutable
+                // data class，episodeIndex 永远是进入时的 0。若每次重组都重算，判定会从
+                // 「index==episodeIndex 成立→复用」翻成「不成立→null」，externalSession 随之变化，
+                // 播放页 remember(route.series.id, externalSession) 的 key 改变 → 销毁正在播的
+                // 会话、按旧参数（index=0）重建，表现为「自动连播切了又回旧集」，且旧会话未释放
+                // 形成「两个播放器」。粘住后 route 不变→externalSession 稳定→不重建；
+                // 详情/搜索/缓存入口选集会 navigate 新 route（episodeIndex 变）→key 变化→重新判定，
+                // 仍按目标集自建会话，选集照常生效。
+                val handoff = remember(current) {
+                    sharedPlayer?.takeIf {
+                        !it.isReleased && it.series.id == current.series.id &&
+                            it.episodes.isNotEmpty() &&
+                            // 同一部剧 + 同一集表 + 同一集才零重建复用（暗场 feed 进全屏续播）。
+                            it.episodes == current.episodes && it.index == current.episodeIndex
+                    }
                 }
                 MobilePlayerScreen(
                     route = current,
