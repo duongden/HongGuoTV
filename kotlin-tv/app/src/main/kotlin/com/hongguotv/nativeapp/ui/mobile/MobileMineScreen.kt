@@ -61,6 +61,7 @@ import com.hongguotv.core.WatchState
 import com.hongguotv.nativeapp.ui.components.badgeEpisodeCount
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
+import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 
 /**
  * 手机端「我的」：把观看历史、收藏与预约整合到同一页。
@@ -92,7 +93,20 @@ fun MobileMineScreen(
     // 也不随云端变化。按开关切换后，隔离模式展示的就是账号云端缓存，进页刷新即可实时变动。
     val useLocalData = account.syncEnabled
     val mirrorHistory = if (useLocalData) library.history else account.cloudCacheHistory
-    val mirrorFavorites = if (useLocalData) library.favorites else account.cloudCacheFavorites
+    val rawFavorites = if (useLocalData) library.favorites else account.cloudCacheFavorites
+    // 与 TV 端 LibraryScreen 收藏分类读本机库 library.favorites 对齐：本机库收藏时带正确 contentType。
+    // 手机端隔离态改读云端缓存后，云端收藏接口常不下发可识别剧种编码，脚本解析一律 fallback 成
+    // SHORT（真人剧），于是「真人剧/漫剧/AI剧」分类里漫剧、AI 剧全落到真人剧、另两类空。
+    // 用本机库同 id 剧的正确剧种校正云端缓存；本机库没有该剧时保留云端原值，不误伤、渐进生效。
+    // 同步开启时 rawFavorites 就是本机库，校正等于自身、无变化。
+    val localFavoriteTypes = remember(library.favorites) {
+        library.favorites.associateBy({ it.id }, { it.contentType })
+    }
+    val mirrorFavorites = remember(rawFavorites, localFavoriteTypes) {
+        rawFavorites.map { fav ->
+            localFavoriteTypes[fav.id]?.let { fav.copy(contentType = it) } ?: fav
+        }
+    }
     val rawReservations = if (useLocalData) library.reservations else account.cloudCacheReservations
     // 官方 subscribe 接口偶发把已上线剧仍标未上线；用详情二次校验的结果覆盖 online 分类。
     // TV 端不读此表，行为不变。校正结果到位后列表渐进刷新，先按云端原样显示。
@@ -109,6 +123,9 @@ fun MobileMineScreen(
     var reserveFilter by remember { mutableIntStateOf(0) }
     var favoriteFilter by remember { mutableIntStateOf(0) }
     var confirmClear by remember { mutableStateOf(false) }
+    // 管理模式：普通态不显示任何删除/取消角标，点「管理」才进入并显示。
+    // 切换分区后自动退出，避免留在上一分区的管理态误触。
+    var manageMode by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (account.signedIn) {
@@ -150,6 +167,18 @@ fun MobileMineScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.weight(1f))
+                // 管理模式开关：普通态隐藏所有删除/取消角标，进入后才显示。
+                Text(
+                    text = if (manageMode) "完成" else "管理",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (manageMode) MobileColors.AccentText else MobileColors.Muted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { manageMode = !manageMode }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+                Spacer(Modifier.width(4.dp))
                 TopIconButton(
                     icon = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                     description = if (dark) "切换到日间模式" else "切换到夜间模式",
@@ -220,7 +249,11 @@ fun MobileMineScreen(
                 favoriteCount = mirrorFavorites.size,
                 reserveCount = mirrorReservations.distinctBy { it.series.id }.size,
                 cacheCount = downloadSummary.inProgressCount,
-                onSelect = onSectionChange,
+                onSelect = { next ->
+                    PlaybackDiagnostics.event("MINE_UI", "section tab click: ${section.name} -> ${next.name}")
+                    manageMode = false
+                    onSectionChange(next)
+                },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(Modifier.height(10.dp))
@@ -256,7 +289,7 @@ fun MobileMineScreen(
                                 items = entries,
                                 totalCount = mirrorHistory.size,
                                 onResume = { onResume(it.series) },
-                                onRemove = if (useLocalData) { { vm.removeHistory(it.series.id) } } else null,
+                                onRemove = if (manageMode && useLocalData) { { vm.removeHistory(it.series.id) } } else null,
                                 onDiscover = onDiscover,
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                             )
@@ -276,10 +309,10 @@ fun MobileMineScreen(
                                 selected = favoriteFilter,
                                 onSelect = { favoriteFilter = it },
                             )
-                            FavoritesGrid(
+                                FavoritesGrid(
                                 items = favEntries,
                                 onDetail = onDetail,
-                                onRemove = if (useLocalData) { { series ->
+                                onRemove = if (manageMode && useLocalData) { { series ->
                                     val added = vm.toggleFavorite(series)
                                     if (added) vm.toast("已取消收藏《${series.title}》")
                                 } } else null,
@@ -320,7 +353,7 @@ fun MobileMineScreen(
                             ReservationGrid(
                                 items = entries,
                                 onDetail = onDetail,
-                                onCancel = { vm.toggleReserveWithId(it.series, it.reservationId) },
+                                onCancel = if (manageMode) { { vm.toggleReserveWithId(it.series, it.reservationId) } } else null,
                                 onDiscover = onDiscover,
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                             )
@@ -616,7 +649,7 @@ private fun FavoritesGrid(
 private fun ReservationGrid(
     items: List<CloudReservation>,
     onDetail: (Series) -> Unit,
-    onCancel: (CloudReservation) -> Unit,
+    onCancel: ((CloudReservation) -> Unit)?,
     onDiscover: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -664,17 +697,19 @@ private fun ReservationGrid(
                     cornerLabel = status,
                     titleLines = 1,
                 )
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x99000000))
-                        .clickable { onCancel(entry) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.Close, "取消预约", tint = Color.White, modifier = Modifier.size(17.dp))
+                if (onCancel != null) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x99000000))
+                            .clickable { onCancel(entry) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Close, "取消预约", tint = Color.White, modifier = Modifier.size(17.dp))
+                    }
                 }
             }
         }

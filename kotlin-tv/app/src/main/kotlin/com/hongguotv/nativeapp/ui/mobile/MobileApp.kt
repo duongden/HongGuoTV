@@ -515,6 +515,15 @@ private fun MobileAppContent(
             )
         }
     }
+    // 定位「登录后我的页点不动」：登录完成那一刻记录面板是否残留。正常应为
+    // signedIn=true 且 accountSheetOpen=false（finishLogin 已关面板）；若仍为 true，
+    // 就是 MobileSheet 全屏遮罩吞点击的直接证据。
+    LaunchedEffect(state.account.signedIn, state.accountSheetOpen) {
+        PlaybackDiagnostics.event(
+            "ACCOUNT_UI",
+            "状态观测 signedIn=${state.account.signedIn} accountSheetOpen=${state.accountSheetOpen} tab=$tab route=$route",
+        )
+    }
 
     // 二级页面的系统返回：交给页面栈回退（播放页与底部面板各有自己的更内层返回处理）。
     // 播放页详情覆盖层打开时让位给覆盖层自己的 BackHandler（关闭覆盖层、原样续播）。

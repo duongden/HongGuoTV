@@ -7022,6 +7022,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val keepNickname = current.account.nickname
                 val keepAvatar = current.account.avatar
                 current.copy(
+                    // 登录成功即关账号面板并清登录门控：否则登录是在 MobileSheet 内扫码完成，
+                    // finishLogin 不关面板 → MobileSheet 的全屏半透明遮罩持续盖在底层「我的」页上，
+                    // 遮罩 .clickable(onDismiss) 吞掉点击，表现为「未登录能点、登录后分区标签/卡片点不动」。
+                    // 登录成功回到原页即可；想配置云同步再点头像进来，行为与 TV 端一致。
+                    accountSheetOpen = false,
+                    loginRequired = 0,
+                    loginMessage = "",
                     account = current.account.copy(
                         signedIn = true,
                         busy = false,
