@@ -238,8 +238,10 @@ private fun MobileAppContent(
     // 导航状态声明提前到系统栏同步之前，作为 key 使用。
     val backStack = remember { mutableStateListOf<MobileRoute>() }
     var route by remember { mutableStateOf<MobileRoute>(MobileRoute.Main) }
-    // 播放页点剧名弹出的详情覆盖层：盖在播放页之上，播放页 session 全程存活、静默暂停，
-    // 关闭覆盖层后原样续播（不切路由、不重建播放器、进度不丢）。
+    // 全局详情覆盖层：所有来源（各 tab 列表、播放页点剧名、搜索/日历/排行等二级页）的详情
+    // 都走这里，盖在当前页之上、不切路由。底层页面全程存活不 dispose，滚动位置/Pager 页码/
+    // 筛选状态原样保留，关闭后精确回到打开详情前的位置（"从哪儿来回哪儿去"）。
+    // 播放页 session 也借此静默暂停、关闭后续播（不重建播放器、进度不丢）。
     var playerDetailOverlay by remember { mutableStateOf<Series?>(null) }
     val detailOverlayOpen = playerDetailOverlay != null
     var tab by rememberSaveable { mutableStateOf(MobileTab.HOME) }
@@ -335,11 +337,14 @@ private fun MobileAppContent(
     // 若放在 early-return 之后，点击那一刻只要有一次重组走了启动页分支，这些 remember
     // 就被移出组合树并销毁，条件恢复后重建为初始值 → 置位丢失、面板永远打不开。
     // 真机埋点证实：账号连点 12 次无重组、评论置位后 8ms 被重置回 null，均是此因。
-    var libraryTarget by remember { mutableStateOf<LibrarySection?>(null) }
+    // 「我的」页当前分区：提升到本层跨 route 保持。点剧进详情时 route 切走，
+    // MobileMineScreen 被移出组合树销毁；若分区状态留在页面内部 remember，返回重建后
+    // 就会丢、回到默认历史（"没有从哪儿来回哪儿去"）。放这里即可让返回精确回到原分区。
+    var mineSection by remember { mutableStateOf(LibrarySection.HISTORY) }
     // 缓存页设置图标入口的瞬态标志：置位后进设置页直接落到「网络与下载」，用完即清。
     var settingsJumpToNetwork by remember { mutableStateOf(false) }
     // 账号面板（vm.state.accountSheetOpen）与评论弹框（vm.commentSheet）均已提升到 VM，
-    // 只在组合层收集；此处仅保留真正属于本页瞬态的 libraryTarget / resumingId。
+    // 只在组合层收集；此处仅保留真正属于本页瞬态的 resumingId。
     var resumingId by remember { mutableStateOf<String?>(null) }
 
     // 首次启动、本地没有任何可用脚本：先下载数据接口再进主界面。
@@ -370,22 +375,24 @@ private fun MobileAppContent(
     }
 
     fun openLibrary(section: LibrarySection) {
-        libraryTarget = section
+        mineSection = section
         tab = MobileTab.MINE
         backStack.clear()
         route = MobileRoute.Main
     }
 
     /**
-     * 打开详情页（常规页面栈导航：首页/搜索/片单等来源）。
+     * 打开详情页：统一走 [playerDetailOverlay] 覆盖层，不切路由。
      *
-     * 播放页点剧名进详情不走这里，而是打开 [playerDetailOverlay] 覆盖层：播放页 session
-     * 全程存活、静默暂停，关闭覆盖层后原样续播，不切路由、不重建播放器。
+     * 之前用 navigate(MobileRoute.Detail) 切路由，会让 when(route) 里当前的页面子树整棵
+     * dispose —— 首页/剧场/发现/我的以及搜索、日历等二级页的内部 remember（LazyGrid 滚动
+     * 位置、Pager 页码、筛选状态）全部丢失，返回重建后便"回顶端 / 位置不对 / 回错分区"。
+     * 覆盖层下底层页面全程存活，关闭后精确回到打开详情前的位置；播放页 session 也借此
+     * 静默暂停、关闭后续播，不重建播放器。
      */
     fun openDetail(series: Series) {
-        val current = route
-        if (current is MobileRoute.Detail && current.seriesId == series.id) return
-        navigate(MobileRoute.Detail(series.id, series))
+        if (playerDetailOverlay?.id == series.id) return
+        playerDetailOverlay = series
     }
 
     fun openSearch() {
@@ -512,7 +519,10 @@ private fun MobileAppContent(
     // 二级页面的系统返回：交给页面栈回退（播放页与底部面板各有自己的更内层返回处理）。
     // 播放页详情覆盖层打开时让位给覆盖层自己的 BackHandler（关闭覆盖层、原样续播）。
     BackHandler(enabled = route != MobileRoute.Main && !detailOverlayOpen) { goBack() }
-    BackHandler(enabled = route == MobileRoute.Main && tab != MobileTab.HOME) { tab = MobileTab.HOME }
+    // 详情覆盖层打开时同样让位：从非首页 tab（剧场/发现/我的）进详情时 route 仍是 Main、
+    // tab != HOME，若不排除 detailOverlayOpen，本处理器会与覆盖层自己的返回处理器同时 enabled，
+    // 返回可能被这里抢先消费成"跳回首页 tab"而非"关详情回到原分区"。
+    BackHandler(enabled = route == MobileRoute.Main && tab != MobileTab.HOME && !detailOverlayOpen) { tab = MobileTab.HOME }
 
     val backdrop = rememberMobileBackdrop()
     // 主 tab 底栏悬浮绘制在页面内容之上；页面内的 Sheet（剧场筛选、清空确认等）贴底时
@@ -619,8 +629,8 @@ private fun MobileAppContent(
                         MobileTab.MINE -> MobileMineScreen(
                             state = state,
                             vm = vm,
-                            initialSection = libraryTarget,
-                            onSectionConsumed = { libraryTarget = null },
+                            section = mineSection,
+                            onSectionChange = { mineSection = it },
                             dark = dark,
                             onToggleDark = {
                                 val next = if (dark) MobileThemeMode.LIGHT else MobileThemeMode.DARK
@@ -904,9 +914,9 @@ private fun MobileAppContent(
             MobileAccountSheetContent(
                 state = state,
                 vm = vm,
-                onOpenSeries = { series ->
+                onOpenLibrary = { section ->
                     vm.closeAccountSheet()
-                    openDetail(series)
+                    openLibrary(section)
                 },
             )
         }

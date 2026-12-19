@@ -84,3 +84,5 @@ keystore.properties
 
 # 解密后的本地脚本明文，不入库（仅本地留存）
 decrypted-script/*.js
+# 任何 JS 脚本明文一律不入库（解析/补丁脚本仅本地留存，避免误推送到远端）
+*.js

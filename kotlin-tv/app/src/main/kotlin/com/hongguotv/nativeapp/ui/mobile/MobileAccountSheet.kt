@@ -18,8 +18,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -27,10 +25,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -48,7 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.hongguotv.core.Series
+import com.hongguotv.core.SyncMode
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.LoginMode
@@ -57,7 +58,7 @@ import com.hongguotv.nativeapp.ui.data.LoginMode
 fun MobileAccountSheetContent(
     state: AppState,
     vm: AppViewModel,
-    onOpenSeries: (Series) -> Unit,
+    onOpenLibrary: (LibrarySection) -> Unit,
 ) {
     val account = state.account
     PlaybackDiagnostics.event(
@@ -71,7 +72,7 @@ fun MobileAccountSheetContent(
         }
     }
     if (account.signedIn) {
-        SignedInContent(state, vm, onOpenSeries)
+        SignedInContent(state, vm, onOpenLibrary)
     } else {
         LoginContent(state, vm)
     }
@@ -81,9 +82,20 @@ fun MobileAccountSheetContent(
 private fun SignedInContent(
     state: AppState,
     vm: AppViewModel,
-    onOpenSeries: (Series) -> Unit,
+    onOpenLibrary: (LibrarySection) -> Unit,
 ) {
     val account = state.account
+    val library = state.library
+    // 与 TV 端一致：云同步是数据隔离总开关。开启时数字读本机库（同步结果），
+    // 关闭时读云端缓存计数；关闭时三个账号数据入口置灰、点击只弹门控提示不跳转。
+    val useLocalData = account.syncEnabled
+    val dataGated = !account.syncEnabled
+    // 首次开启前弹三选一；首次成功后 VM 内部降级为 MERGE，之后恒为双向同步。
+    var showSyncConfirm by remember { mutableStateOf(false) }
+    var selectedSyncMode by remember { mutableStateOf(SyncMode.MERGE) }
+    // 未开云同步点历史/收藏/预约，弹这个提示而不是跳转。
+    var showSyncGateTip by remember { mutableStateOf(false) }
+
     Column(Modifier.padding(horizontal = 20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(54.dp).clip(CircleShape).background(MobileColors.SoftAccent), contentAlignment = Alignment.Center) {
@@ -100,34 +112,48 @@ private fun SignedInContent(
             }
         }
         Spacer(Modifier.height(16.dp))
+        // 三个账号数据入口：云端历史 / 云端收藏 / 云端预约，做成可点击。
+        // 开启同步后点进去跳「我的」页对应分区；未开则置灰 + 弹门控提示（同 TV 端）。
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            CloudStat("云端收藏", account.cloudFavorites, Modifier.weight(1f))
-            CloudStat("云端看过", account.cloudHistory, Modifier.weight(1f))
-            CloudStat("云端预约", account.cloudReservationCount, Modifier.weight(1f))
-        }
-        if (account.cloudCacheFavorites.isNotEmpty()) {
-            Spacer(Modifier.height(16.dp))
-            Text("账号片单 · 最近收藏", style = MaterialTheme.typography.labelLarge, color = MobileColors.Muted)
-            Spacer(Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(account.cloudCacheFavorites.take(12), key = { it.id }) { series ->
-                    MobilePosterCard(
-                        series = series,
-                        onClick = { onOpenSeries(series) },
-                        modifier = Modifier.width(96.dp),
-                        titleLines = 1,
-                        tailText = "",
-                    )
-                }
-            }
+            CloudStat(
+                label = "云端历史",
+                value = if (useLocalData) library.history.size else account.cloudHistory,
+                modifier = Modifier.weight(1f),
+                enabled = !dataGated,
+            ) { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibrarySection.HISTORY) }
+            CloudStat(
+                label = "云端收藏",
+                value = if (useLocalData) library.favorites.size else account.cloudFavorites,
+                modifier = Modifier.weight(1f),
+                enabled = !dataGated,
+            ) { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibrarySection.FAVORITES) }
+            CloudStat(
+                label = "云端预约",
+                value = if (useLocalData) library.reservations.size else account.cloudReservationCount,
+                modifier = Modifier.weight(1f),
+                enabled = !dataGated,
+            ) { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibrarySection.RESERVATIONS) }
         }
         Spacer(Modifier.height(14.dp))
         Column(Modifier.fillMaxWidth().mobileCard(18.dp).padding(vertical = 4.dp)) {
             MobileSwitchRow(
                 title = "云同步本机片单",
-                subtitle = "开启后本机与账号的收藏、观看进度双向合并",
+                subtitle = when {
+                    account.syncBusy -> "正在同步…"
+                    account.syncEnabled -> "收藏与进度自动跟随账号"
+                    else -> "已关闭 · 本机与账号隔离"
+                },
                 checked = account.syncEnabled,
-                onCheckedChange = { vm.setSyncEnabled(it) },
+                onCheckedChange = { enabled ->
+                    if (account.syncBusy) return@MobileSwitchRow
+                    if (enabled) {
+                        // 开启走首次三选一确认；关闭直接落 OFF。
+                        selectedSyncMode = SyncMode.MERGE
+                        showSyncConfirm = true
+                    } else {
+                        vm.setSyncEnabled(false, SyncMode.OFF)
+                    }
+                },
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -142,7 +168,27 @@ private fun SignedInContent(
             Spacer(Modifier.height(8.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            MobileGhostButton("立即同步", onClick = { vm.runSync() }, modifier = Modifier.weight(1f), icon = Icons.Rounded.Refresh)
+            // 与 TV 端 IdentityCard 同口径：云同步关闭时 runSync 走 OFF 模式（merge 空操作），
+            // 点了等于没反应。这里关闭时置灰并弹门控提示，同步中显示「同步中…」并防重复点击。
+            val syncReady = account.syncEnabled && !account.syncBusy
+            val syncLabel = when {
+                !account.syncEnabled -> "先开启云同步"
+                account.syncBusy -> "同步中…"
+                else -> "立即同步"
+            }
+            MobileGhostButton(
+                syncLabel,
+                onClick = {
+                    when {
+                        !account.syncEnabled -> showSyncGateTip = true
+                        account.syncBusy -> Unit
+                        else -> vm.runSync()
+                    }
+                },
+                modifier = Modifier.weight(1f).alpha(if (syncReady) 1f else 0.5f),
+                icon = Icons.Rounded.Refresh,
+                contentColor = if (syncReady) MobileColors.Ink else MobileColors.Muted,
+            )
             MobileGhostButton(
                 "退出登录",
                 onClick = { vm.signOut() },
@@ -152,19 +198,120 @@ private fun SignedInContent(
         }
         Spacer(Modifier.height(18.dp))
     }
+
+    // 首次开启云同步：三选一确认（合并 / 云端覆盖 / 本地覆盖），确认后交给 VM 落模式并 runSync。
+    if (showSyncConfirm) {
+        val localCount = library.favorites.size + library.history.size
+        val cloudCount = account.cloudFavorites + account.cloudHistory
+        AlertDialog(
+            onDismissRequest = { showSyncConfirm = false },
+            title = { Text("开启云同步") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "本机 $localCount 条记录 · 账号 $cloudCount 条 · 只决定首次同步，之后自动双向同步",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MobileColors.Muted,
+                    )
+                    SyncModeChoice(
+                        title = "合并云端数据",
+                        desc = "两边取并集，冲突按最新时间取新；之后自动双向同步",
+                        selected = selectedSyncMode == SyncMode.MERGE,
+                    ) { selectedSyncMode = SyncMode.MERGE }
+                    SyncModeChoice(
+                        title = "云端覆盖到本地",
+                        desc = "首次用账号内容替换本机收藏与历史，本机独有记录会丢弃",
+                        selected = selectedSyncMode == SyncMode.CLOUD_WINS,
+                    ) { selectedSyncMode = SyncMode.CLOUD_WINS }
+                    SyncModeChoice(
+                        title = "本地覆盖到云端",
+                        desc = "首次把本机收藏与历史上传到账号，账号多出的记录会移除",
+                        selected = selectedSyncMode == SyncMode.LOCAL_WINS,
+                    ) { selectedSyncMode = SyncMode.LOCAL_WINS }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSyncConfirm = false
+                    vm.setSyncEnabled(true, selectedSyncMode)
+                }) { Text("确认开启") }
+            },
+            dismissButton = { TextButton(onClick = { showSyncConfirm = false }) { Text("取消") } },
+        )
+    }
+
+    // 数据隔离门控提示：未开云同步点历史/收藏/预约时说明为什么不能进、怎么开。
+    if (showSyncGateTip) {
+        AlertDialog(
+            onDismissRequest = { showSyncGateTip = false },
+            title = { Text("需要先开启云同步") },
+            text = {
+                Text(
+                    "云同步关闭时，本机追剧与账号数据完全隔开，历史 / 收藏 / 预约暂不可用。\n请先打开下方「云同步本机片单」开关，即可查看和管理账号数据。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MobileColors.InkSoft,
+                )
+            },
+            confirmButton = { TextButton(onClick = { showSyncGateTip = false }) { Text("知道了") } },
+        )
+    }
 }
 
+/** 统计卡做成可点击入口：enabled=false 时置灰（云同步关闭），但点击仍会回调以弹门控提示。 */
 @Composable
-private fun CloudStat(label: String, value: Int, modifier: Modifier = Modifier) {
+private fun CloudStat(
+    label: String,
+    value: Int,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Column(
         modifier
             .mobileCard(16.dp)
+            .clickable { onClick() }
+            .alpha(if (enabled) 1f else 0.45f)
             .padding(vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(value.toString(), fontSize = 21.sp, fontWeight = FontWeight.Bold, color = MobileColors.Ink)
         Spacer(Modifier.height(2.dp))
         Text(label, fontSize = 11.5.sp, color = MobileColors.Muted)
+    }
+}
+
+/** 同步方式单选项：整行可点，右侧圆点表示选中，选中态用主题强调色。 */
+@Composable
+private fun SyncModeChoice(
+    title: String,
+    desc: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MobileColors.Cream)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(if (selected) MobileColors.Accent else MobileColors.Line),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) Box(Modifier.size(8.dp).clip(CircleShape).background(MobileColors.Card))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, color = MobileColors.Ink)
+            Spacer(Modifier.height(2.dp))
+            Text(desc, style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted)
+        }
     }
 }
 

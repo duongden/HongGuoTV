@@ -94,7 +94,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.net.Inet4Address
 import java.net.URI
@@ -257,6 +259,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (policy == FeedHistoryPolicy.LEGACY) return
         _feedHistoryPolicy.value = policy
         prefs.edit().putString("feed_history_policy", policy.key).apply()
+    }
+
+    /**
+     * 预约「上线状态」校正表（手机端「我的-预约」用）：seriesId -> 是否实际已上线。
+     *
+     * 背景：官方 subscribe/list 接口偶发把「已上线且可播」的剧仍标 is_online=false
+     * （实测 30 部预约里有 2 部：67 集 / 78 集却落在「未上线」）。预约数据里没有任何
+     * 可用信号能就地识别（publishAt 恒 0、episodes 恒 0），只能查详情确认剧集数。
+     *
+     * 为避免几百条预约逐部查详情拖慢：只查「标未上线」的剧，后台限并发（6 路），
+     * 结果按 seriesId 缓存在此表（含 true/false），同一会话内每部最多查一次；
+     * 列表先用云端原样显示，校正结果到位后再渐进纠正，UI 全程不阻塞。
+     * TV 端不读此表，行为完全不变。
+     */
+    private val _reservationOnlineFix = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val reservationOnlineFix: StateFlow<Map<String, Boolean>> = _reservationOnlineFix.asStateFlow()
+    private val reservationOnlineFixCache = ConcurrentHashMap<String, Boolean>()
+    private var verifyReservationJob: Job? = null
+
+    /**
+     * 校正预约列表的上线分类（手机端进「我的-预约」页时调用）。
+     * 只处理「被标未上线」且本会话尚未校验过的剧：查详情，有剧集则判为已上线。
+     * 结果写入 [reservationOnlineFix]，UI 据此把错标剧挪回「已上线」。
+     */
+    fun verifyReservationOnline(reservations: List<com.hongguotv.core.CloudReservation>) {
+        val candidates = reservations
+            .filter { !it.online }
+            .map { it.series }
+            .distinctBy { it.id }
+            .filter { !reservationOnlineFixCache.containsKey(it.id) }
+        if (candidates.isEmpty()) return
+        verifyReservationJob?.cancel()
+        verifyReservationJob = viewModelScope.launch {
+            // 限并发 6 路，避免几百条瞬间打满请求触发限流；结果逐个写入，UI 渐进刷新。
+            val gate = Semaphore(6)
+            coroutineScope {
+                candidates.map { series ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            val detail = runCatching { repository.detail(series.id) }.getOrNull()
+                            // 只有「明确拿到剧集列表」才判已上线；查询失败/空详情按未上线处理，
+                            // 且失败不缓存，留待下次进页重试。
+                            if (detail != null) {
+                                val online = detail.episodes.isNotEmpty()
+                                reservationOnlineFixCache[series.id] = online
+                                _reservationOnlineFix.update { it + (series.id to online) }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
     }
 
     /**

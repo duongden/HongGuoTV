@@ -434,6 +434,10 @@ fun MobileReserveScreen(
     var tab by remember { mutableStateOf(0) } // 0=新剧预约 1=我的预约
     val upcoming = state.upcoming
     val signedIn = state.account.signedIn
+    val useLocalData = state.account.syncEnabled
+    // 与「我的」页 / TV 端同口径：同步开→读本机库（云端预约由 runSync 拉回），
+    // 同步关→读云端缓存。此前固定读缓存，开启同步后缓存被清空，导致「我的预约」永远空白。
+    val myReservations = if (useLocalData) state.library.reservations else state.account.cloudCacheReservations
     val reservedIds = remember(state.library.reservations, state.account.cloudCacheReservations) {
         (state.library.reservations + state.account.cloudCacheReservations).map { it.series.id }.toSet()
     }
@@ -442,8 +446,8 @@ fun MobileReserveScreen(
         vm.loadUpcomingPanel()
         vm.loadUpcoming()
     }
-    LaunchedEffect(tab, signedIn) {
-        if (tab == 1 && signedIn && state.account.cloudCacheReservations.isEmpty()) vm.loadCloudReservations()
+    LaunchedEffect(tab, signedIn, useLocalData) {
+        if (tab == 1 && signedIn && myReservations.isEmpty()) vm.loadCloudReservations()
     }
 
     Column(Modifier.fillMaxSize().background(MobileColors.Canvas)) {
@@ -536,8 +540,8 @@ fun MobileReserveScreen(
                 }
             }
         } else {
-            // 我的预约：云端预约列表
-            val reservations = state.account.cloudCacheReservations
+            // 我的预约：按云同步口径取本机库或云端缓存
+            val reservations = myReservations
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 modifier = Modifier.fillMaxSize(),

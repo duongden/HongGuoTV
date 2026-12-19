@@ -18,22 +18,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
@@ -52,11 +50,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.ContentType
 import com.hongguotv.core.ProgressText
 import com.hongguotv.core.Series
 import com.hongguotv.core.WatchState
@@ -74,8 +72,8 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 fun MobileMineScreen(
     state: AppState,
     vm: AppViewModel,
-    initialSection: LibrarySection?,
-    onSectionConsumed: () -> Unit,
+    section: LibrarySection,
+    onSectionChange: (LibrarySection) -> Unit,
     dark: Boolean,
     onToggleDark: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -88,38 +86,50 @@ fun MobileMineScreen(
 ) {
     val account = state.account
     val library = state.library
-    val downloadSummary by vm.downloadManager.summary.collectAsStateWithLifecycle()
-    var section by remember {
-        mutableStateOf(
-            when (initialSection) {
-                LibrarySection.FAVORITES -> LibrarySection.FAVORITES
-                LibrarySection.RESERVATIONS -> LibrarySection.RESERVATIONS
-                else -> LibrarySection.HISTORY
-            },
-        )
+    // 与 TV 端 AccountScreen 同一口径：同步开→读本机库（runSync 的同步结果）；
+    // 同步关（数据隔离，默认）→读账号云端缓存。此前手机端三栏硬编码读本机库，
+    // 隔离模式下本机库不从云端取数，导致登录后收藏/历史/预约看不到账号真实数据、
+    // 也不随云端变化。按开关切换后，隔离模式展示的就是账号云端缓存，进页刷新即可实时变动。
+    val useLocalData = account.syncEnabled
+    val mirrorHistory = if (useLocalData) library.history else account.cloudCacheHistory
+    val mirrorFavorites = if (useLocalData) library.favorites else account.cloudCacheFavorites
+    val rawReservations = if (useLocalData) library.reservations else account.cloudCacheReservations
+    // 官方 subscribe 接口偶发把已上线剧仍标未上线；用详情二次校验的结果覆盖 online 分类。
+    // TV 端不读此表，行为不变。校正结果到位后列表渐进刷新，先按云端原样显示。
+    val reservationOnlineFix by vm.reservationOnlineFix.collectAsStateWithLifecycle()
+    val mirrorReservations = remember(rawReservations, reservationOnlineFix) {
+        rawReservations.map { r ->
+            reservationOnlineFix[r.series.id]?.let { fixedOnline ->
+                if (fixedOnline != r.online) r.copy(online = fixedOnline) else r
+            } ?: r
+        }
     }
+    val downloadSummary by vm.downloadManager.summary.collectAsStateWithLifecycle()
     var historyFilter by remember { mutableIntStateOf(0) }
     var reserveFilter by remember { mutableIntStateOf(0) }
+    var favoriteFilter by remember { mutableIntStateOf(0) }
     var confirmClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (account.signedIn) {
+            // 与 TV 端账号页一致：同步开时 syncIfStale 补拉本机库；同步关（隔离）时
+            // syncIfStale 会直接返回，必须改为刷新账号云端缓存，否则收藏/历史缓存
+            // 只在登录那一刻拉一次，之后在别处的云端变动回到此页永远看不到。
             vm.syncIfStale()
-            vm.loadCloudReservations()
+            if (!account.syncEnabled) vm.refreshCloudCache()
+            // force=true：进页无条件重拉预约，保证他端预约/上线状态实时反映到这里。
+            vm.loadCloudReservations(force = true)
         }
         vm.refreshLibraryState()
     }
-    LaunchedEffect(initialSection) {
-        if (initialSection != null) {
-            section = when (initialSection) {
-                LibrarySection.FAVORITES -> LibrarySection.FAVORITES
-                LibrarySection.RESERVATIONS -> LibrarySection.RESERVATIONS
-                else -> LibrarySection.HISTORY
-            }
-            onSectionConsumed()
+    // 云同步关闭（隔离模式，默认）时账号页读云端缓存；对其中「标未上线」的剧做后台
+    // 详情二次校验，修正官方 is_online 滞后。只在此分区可见时触发，且 VM 内按 id 缓存、
+    // 每会话每部最多查一次，不会因反复切 tab 重复请求。
+    LaunchedEffect(section, rawReservations) {
+        if (!useLocalData && account.signedIn && rawReservations.isNotEmpty()) {
+            vm.verifyReservationOnline(rawReservations)
         }
     }
-
     Box(Modifier.fillMaxSize().background(MobileColors.Canvas)) {
         Column(
             Modifier
@@ -187,8 +197,13 @@ fun MobileMineScreen(
                     Spacer(Modifier.height(3.dp))
                     val subtitle = if (account.signedIn) {
                         buildString {
-                            append("云端收藏 ${account.cloudFavorites} · 看过 ${account.cloudHistory}")
-                            if (account.cloudReservationCount > 0) append(" · 预约 ${account.cloudReservationCount}")
+                            val favCount = if (useLocalData) library.favorites.size else account.cloudFavorites
+                            val histCount = if (useLocalData) library.history.size else account.cloudHistory
+                            val reserveCount = if (useLocalData) {
+                                library.reservations.distinctBy { it.series.id }.size
+                            } else account.cloudReservationCount
+                            append("云端收藏 $favCount · 看过 $histCount")
+                            if (reserveCount > 0) append(" · 预约 $reserveCount")
                         }
                     } else {
                         "登录后收藏、历史与预约可跨设备同步"
@@ -201,12 +216,11 @@ fun MobileMineScreen(
             Spacer(Modifier.height(12.dp))
             MineSectionTabs(
                 current = section,
-                historyCount = library.history.size,
-                favoriteCount = library.favorites.size,
-                reserveCount = (library.reservations + account.cloudCacheReservations)
-                    .distinctBy { it.series.id }.size,
+                historyCount = mirrorHistory.size,
+                favoriteCount = mirrorFavorites.size,
+                reserveCount = mirrorReservations.distinctBy { it.series.id }.size,
                 cacheCount = downloadSummary.inProgressCount,
-                onSelect = { picked -> section = picked },
+                onSelect = onSectionChange,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
             Spacer(Modifier.height(10.dp))
@@ -216,15 +230,15 @@ fun MobileMineScreen(
                     LibrarySection.HISTORY -> {
                         Column(Modifier.fillMaxSize()) {
                             val entries = when (historyFilter) {
-                                1 -> library.history.filter { !WatchState.isSeriesFinished(it) }
-                                2 -> library.history.filter { WatchState.isSeriesFinished(it) }
-                                else -> library.history
+                                1 -> mirrorHistory.filter { !WatchState.isSeriesFinished(it) }
+                                2 -> mirrorHistory.filter { WatchState.isSeriesFinished(it) }
+                                else -> mirrorHistory
                             }
                             MineSubTabs(
                                 titles = listOf("全部", "未看完", "已看完"),
                                 selected = historyFilter,
                                 onSelect = { historyFilter = it },
-                                trailing = if (library.history.isNotEmpty()) {
+                                trailing = if (useLocalData && mirrorHistory.isNotEmpty()) {
                                     {
                                         Text(
                                             "清空",
@@ -238,36 +252,47 @@ fun MobileMineScreen(
                                     }
                                 } else null,
                             )
-                            HistoryList(
+                            HistoryGrid(
                                 items = entries,
-                                totalCount = library.history.size,
+                                totalCount = mirrorHistory.size,
                                 onResume = { onResume(it.series) },
-                                onRemove = { vm.removeHistory(it.series.id) },
+                                onRemove = if (useLocalData) { { vm.removeHistory(it.series.id) } } else null,
                                 onDiscover = onDiscover,
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                             )
                         }
                     }
 
-                    LibrarySection.FAVORITES -> FavoritesGrid(
-                        items = library.favorites,
-                        onDetail = onDetail,
-                        onRemove = { series ->
-                            val added = vm.toggleFavorite(series)
-                            if (added) vm.toast("已取消收藏《${series.title}》")
-                        },
-                        onDiscover = onDiscover,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    LibrarySection.FAVORITES -> {
+                        Column(Modifier.fillMaxSize()) {
+                            val favEntries = when (favoriteFilter) {
+                                1 -> mirrorFavorites.filter { it.contentType == ContentType.SHORT }
+                                2 -> mirrorFavorites.filter { it.contentType == ContentType.COMIC }
+                                3 -> mirrorFavorites.filter { it.contentType == ContentType.AI }
+                                else -> mirrorFavorites
+                            }
+                            MineSubTabs(
+                                titles = listOf("全部", "真人剧", "漫剧", "AI剧"),
+                                selected = favoriteFilter,
+                                onSelect = { favoriteFilter = it },
+                            )
+                            FavoritesGrid(
+                                items = favEntries,
+                                onDetail = onDetail,
+                                onRemove = if (useLocalData) { { series ->
+                                    val added = vm.toggleFavorite(series)
+                                    if (added) vm.toast("已取消收藏《${series.title}》")
+                                } } else null,
+                                onDiscover = onDiscover,
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                            )
+                        }
+                    }
 
                     LibrarySection.RESERVATIONS -> {
                         Column(Modifier.fillMaxSize()) {
-                            val reservations = remember(
-                                library.reservations,
-                                account.cloudCacheReservations,
-                            ) {
-                                (library.reservations + account.cloudCacheReservations)
-                                    .distinctBy { it.series.id }
+                            val reservations = remember(mirrorReservations) {
+                                mirrorReservations.distinctBy { it.series.id }
                             }
                             val entries = when (reserveFilter) {
                                 1 -> reservations.filter { it.online }
@@ -292,7 +317,7 @@ fun MobileMineScreen(
                                     }
                                 } else null,
                             )
-                            ReservationList(
+                            ReservationGrid(
                                 items = entries,
                                 onDetail = onDetail,
                                 onCancel = { vm.toggleReserveWithId(it.series, it.reservationId) },
@@ -450,11 +475,11 @@ private fun MineSubTabs(
 }
 
 @Composable
-private fun HistoryList(
+private fun HistoryGrid(
     items: List<BackupProgress>,
     totalCount: Int,
     onResume: (BackupProgress) -> Unit,
-    onRemove: (BackupProgress) -> Unit,
+    onRemove: ((BackupProgress) -> Unit)?,
     onDiscover: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -469,12 +494,14 @@ private fun HistoryList(
         )
         return
     }
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 108.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = modifier,
     ) {
-        item {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
                 "共 ${items.size} 部 · 按最近观看排序",
                 style = MaterialTheme.typography.bodySmall,
@@ -483,85 +510,39 @@ private fun HistoryList(
             )
         }
         items(items, key = { it.series.id }) { entry ->
-            val progress = if (entry.duration > 0) (entry.position.toFloat() / entry.duration).coerceIn(0f, 1f) else 0f
+            // 已播完不再显示进度条；未播完才把续播进度画在海报底部。
+            val finished = WatchState.isSeriesFinished(entry)
+            val progress = if (!finished && entry.duration > 0) {
+                (entry.position.toFloat() / entry.duration).coerceIn(0f, 1f)
+            } else null
             val episode = (entry.episodeIndex + 1).coerceAtLeast(1)
             val total = entry.episodeCount
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .mobileCard(20.dp)
-                    .clickable { onResume(entry) }
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .width(62.dp)
-                        .height(84.dp)
-                        .clip(RoundedCornerShape(13.dp)),
-                ) {
-                    MobileImage(entry.series.cover, Modifier.fillMaxSize(), fallback = entry.series.title)
-                }
-                Spacer(Modifier.width(13.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        entry.series.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MobileColors.Ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    val episodeText = if (total > 0) "第 $episode 集 / 共 $total 集" else "第 $episode 集"
-                    val line = when {
-                        WatchState.isSeriesFinished(entry) -> "$episodeText · ${ProgressText.FINISHED}"
-                        entry.position > 0 -> "$episodeText · ${ProgressText.clock(entry.position)}"
-                        else -> episodeText
-                    }
-                    Text(line, style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted, maxLines = 1)
-                    Spacer(Modifier.height(9.dp))
+            val tail = if (finished) {
+                ProgressText.FINISHED
+            } else if (total > 0) {
+                "看到第 $episode / $total 集"
+            } else "看到第 $episode 集"
+            Box {
+                MobilePosterCard(
+                    series = entry.series,
+                    onClick = { onResume(entry) },
+                    modifier = Modifier.fillMaxWidth(),
+                    progress = progress,
+                    tailText = tail,
+                    titleLines = 1,
+                )
+                if (onRemove != null) {
                     Box(
                         Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(MobileColors.Cream),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth(progress)
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(MobileColors.Accent),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                        Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(MobileColors.SoftAccent)
-                            .clickable { onResume(entry) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, "继续观看", tint = MobileColors.Accent, modifier = Modifier.size(22.dp))
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Box(
-                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
                             .size(30.dp)
                             .clip(CircleShape)
+                            .background(Color(0x99000000))
                             .clickable { onRemove(entry) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            Icons.Rounded.DeleteOutline,
-                            "移除记录",
-                            tint = MobileColors.Subtle,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Icon(Icons.Rounded.DeleteOutline, "移除记录", tint = Color.White, modifier = Modifier.size(17.dp))
                     }
                 }
             }
@@ -573,7 +554,7 @@ private fun HistoryList(
 private fun FavoritesGrid(
     items: List<Series>,
     onDetail: (Series) -> Unit,
-    onRemove: (Series) -> Unit,
+    onRemove: ((Series) -> Unit)?,
     onDiscover: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -597,7 +578,7 @@ private fun FavoritesGrid(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
-                "共 ${items.size} 部 · 本机收藏",
+                "共 ${items.size} 部",
                 style = MaterialTheme.typography.bodySmall,
                 color = MobileColors.Muted,
                 modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
@@ -610,18 +591,21 @@ private fun FavoritesGrid(
                     onClick = { onDetail(series) },
                     modifier = Modifier.fillMaxWidth(),
                     tailText = series.badgeEpisodeCount().takeIf { it > 0 }?.let { "$it 集" },
+                    titleLines = 1,
                 )
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x99000000))
-                        .clickable { onRemove(series) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.Star, "取消收藏", tint = MobileColors.Gold, modifier = Modifier.size(17.dp))
+                if (onRemove != null) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x99000000))
+                            .clickable { onRemove(series) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Star, "取消收藏", tint = MobileColors.Gold, modifier = Modifier.size(17.dp))
+                    }
                 }
             }
         }
@@ -629,7 +613,7 @@ private fun FavoritesGrid(
 }
 
 @Composable
-private fun ReservationList(
+private fun ReservationGrid(
     items: List<CloudReservation>,
     onDetail: (Series) -> Unit,
     onCancel: (CloudReservation) -> Unit,
@@ -647,12 +631,14 @@ private fun ReservationList(
         )
         return
     }
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 108.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = modifier,
     ) {
-        item {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
                 "共 ${items.size} 部 · 来自账号预约",
                 style = MaterialTheme.typography.bodySmall,
@@ -661,75 +647,36 @@ private fun ReservationList(
             )
         }
         items(items, key = { it.series.id }) { entry ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .mobileCard(18.dp)
-                    .clickable { onDetail(entry.series) }
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            val episodes = entry.series.badgeEpisodeCount()
+            val status = if (entry.online) {
+                buildString {
+                    append("已上线")
+                    if (episodes > 0) append(" · 全 $episodes 集")
+                }
+            } else {
+                entry.publishText.ifBlank { "待公布上线时间" }
+            }
+            Box {
+                MobilePosterCard(
+                    series = entry.series,
+                    onClick = { onDetail(entry.series) },
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerLabel = status,
+                    titleLines = 1,
+                )
                 Box(
                     Modifier
-                        .width(58.dp)
-                        .height(78.dp)
-                        .clip(RoundedCornerShape(12.dp)),
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x99000000))
+                        .clickable { onCancel(entry) },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    MobileImage(entry.series.cover, Modifier.fillMaxSize(), fallback = entry.series.title)
+                    Icon(Icons.Rounded.Close, "取消预约", tint = Color.White, modifier = Modifier.size(17.dp))
                 }
-                Spacer(Modifier.width(13.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        entry.series.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MobileColors.Ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    val episodes = entry.series.badgeEpisodeCount()
-                    val status = if (entry.online) {
-                        buildString {
-                            append("已上线")
-                            if (episodes > 0) append(" · 全 $episodes 集")
-                        }
-                    } else {
-                        entry.publishText.ifBlank { "待公布上线时间" }
-                    }
-                    Text(status, style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted, maxLines = 1)
-                }
-                Spacer(Modifier.width(8.dp))
-                MineReserveChip(
-                    label = if (entry.online) "去观看" else "取消预约",
-                    active = !entry.online,
-                    onClick = { if (entry.online) onDetail(entry.series) else onCancel(entry) },
-                )
             }
         }
-    }
-}
-
-@Composable
-private fun MineReserveChip(
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier
-            .height(30.dp)
-            .clip(CircleShape)
-            .background(if (active) MobileColors.SoftAccent else MobileColors.Accent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label,
-            color = if (active) MobileColors.AccentText else Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
     }
 }

@@ -96,25 +96,25 @@ fun RankingScreen(
         }.collect { nearEnd -> if (nearEnd) onLoadMore() }
     }
 
-    // 第一行是「榜」（页面主控），第二行是「内容」（次级筛选），焦点默认落第一行。
-    val kindFoci = remember(entryFocus) {
-        RankKind.entries.associateWith { kind ->
-            if (kind == RankKind.entries.first() && entryFocus != null) entryFocus else FocusRequester()
+    // 第一行是「剧种」（主控，行尾带演员榜），第二行是「榜」（次级筛选），焦点默认落第一行。
+    val boardFoci = remember(entryFocus) {
+        RankBoard.entries.associateWith { board ->
+            if (board == RankBoard.entries.first() && entryFocus != null) entryFocus else FocusRequester()
         }
     }
-    val boardFoci = remember { RankBoard.entries.associateWith { FocusRequester() } }
+    val kindFoci = remember { RankKind.entries.associateWith { FocusRequester() } }
 
-    // 只跟着「榜」走：切内容时焦点本来就在内容签上，没必要把它抢回第一行。
+    // 只跟着「剧种」走：切榜时焦点本来就在榜签上，没必要把它抢回第一行。
     // items 从空变非空也要再试一次——首屏加载时签还没进组合树，requestFocus 会失败。
-    LaunchedEffect(state.kind, state.items.isEmpty()) {
+    LaunchedEffect(state.board, state.items.isEmpty()) {
         repeat(6) {
-            val target = kindFoci[state.kind]
+            val target = boardFoci[state.board]
             if (target != null && target.tryRequestFocus()) return@LaunchedEffect
             withFrameNanos { }
         }
     }
 
-    // 换榜/换内容都回顶部：旧榜的滚动位置留在这里会让人以为「榜单没切换」。
+    // 换剧种/换榜都回顶部：旧榜的滚动位置留在这里会让人以为「榜单没切换」。
     LaunchedEffect(state.kind, state.board) { listState.scrollToItem(0) }
     // 焦点回到顶栏时回顶：只在确实偏离顶部时滚，避免无谓触发。
     LaunchedEffect(returnToTopTick) {
@@ -155,23 +155,26 @@ fun RankingScreen(
                             }
                         }
                         Spacer(Modifier.height(d(18)))
-                        // 第一行 = 榜（主控）：实心胶囊，选中红底，五个口径按「热度→发现→时效→口碑→期待」排。
+                        // 第一行 = 剧种（主控）：细描边小签，综合→系列剧→漫剧→真人剧→AI剧。
+                        // 与手机端同款顺序：上排剧种、下排榜类型，演员榜挪到剧种行末尾。
+                        // 剧种行常驻（不再随 availableBoards 隐藏）——演员榜入口必须一直在，
+                        // 否则切到只覆盖单一剧种的榜（臻果/预约）时入口会跟着消失。
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(d(10)),
+                            horizontalArrangement = Arrangement.spacedBy(d(8)),
                         ) {
-                            RankKind.entries.forEach { kind ->
-                                SelectChip(
-                                    text = kind.label,
-                                    selected = state.kind == kind,
-                                    onClick = { onKind(kind) },
-                                    accent = Rouge.Core,
-                                    focusRequester = kindFoci[kind],
+                            RankBoard.entries.forEach { board ->
+                                TypeChip(
+                                    text = board.label,
+                                    selected = state.board == board,
+                                    onClick = { onBoard(board) },
+                                    accent = Gold.Core,
+                                    focusRequester = boardFoci[board],
                                     upFocus = upFocus,
                                 )
                             }
-                            // 竖线把「换榜」和「换到人榜」隔开：金色实心、图标开场，
-                            // 一眼能看出它不是第五个榜签，按下去是另一页。
+                            // 竖线把「换剧种」和「换到人榜」隔开：金色实心、图标开场，
+                            // 一眼能看出它不是剧种签，按下去是另一页。
                             Box(
                                 Modifier
                                     .padding(horizontal = d(4))
@@ -182,33 +185,23 @@ fun RankingScreen(
                             ActorRankChip(onClick = onActorRank, upFocus = upFocus)
                         }
                         Spacer(Modifier.height(d(12)))
-                        // 第二行 = 内容（次级）：细描边小签，一眼能和上面区分开。
-                        // 榜只覆盖一类时（臻果/预约）整行不渲染：既没有可选内容签，
-                        // 也不再留一句写死的说明占位——臻果榜现已含漫剧，
-                        // 旧文案「仅真人剧参与评分」已不准确。
-                        if (state.kind.availableBoards.size > 1) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(d(8)),
-                            ) {
-                                Text(
-                                    "内容",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Paper.Tertiary,
-                                    modifier = Modifier.padding(end = d(2)),
+                        // 第二行 = 榜（次级）：实心胶囊，选中红底。
+                        // 按当前剧种过滤：系列剧只有推荐/新季、漫剧没有臻果/追更/必看/收藏，
+                        // 不支持的榜自动隐藏（对齐手机端 filter { it.supports(board) }）。
+                        // VM 保证当前 kind 一定 supports 当前 board，选中态不会落到被隐藏的签上。
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(d(10)),
+                        ) {
+                            RankKind.entries.filter { it.supports(state.board) }.forEach { kind ->
+                                SelectChip(
+                                    text = kind.label,
+                                    selected = state.kind == kind,
+                                    onClick = { onKind(kind) },
+                                    accent = Rouge.Core,
+                                    focusRequester = kindFoci[kind],
+                                    upFocus = boardFoci[state.board],
                                 )
-                                RankBoard.entries.forEach { board ->
-                                    if (board in state.kind.availableBoards) {
-                                        TypeChip(
-                                            text = board.label,
-                                            selected = state.board == board,
-                                            onClick = { onBoard(board) },
-                                            accent = Gold.Core,
-                                            focusRequester = boardFoci[board],
-                                            upFocus = kindFoci[state.kind],
-                                        )
-                                    }
-                                }
                             }
                         }
                         // 切榜/切内容时旧列表还在，标签下方给一条流光带作反馈——

@@ -1000,12 +1000,14 @@ private fun UpcomingTabContent(
 ) {
     val upcoming = state.upcoming
     val signedIn = state.account.signedIn
-    val myReservations = state.account.cloudCacheReservations
+    val useLocalData = state.account.syncEnabled
+    // 与「我的」页同口径：同步开读本机库，同步关读云端缓存；固定读缓存会在开同步后空白。
+    val myReservations = if (useLocalData) state.library.reservations else state.account.cloudCacheReservations
     val reservedIds = remember(state.library.reservations, state.account.cloudCacheReservations) {
         (state.library.reservations + state.account.cloudCacheReservations).map { it.series.id }.toSet()
     }
 
-    LaunchedEffect(selectedSubTab, signedIn) {
+    LaunchedEffect(selectedSubTab, signedIn, useLocalData) {
         if (selectedSubTab == 1 && signedIn && myReservations.isEmpty()) vm.loadCloudReservations()
     }
 
