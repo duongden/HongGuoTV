@@ -102,10 +102,14 @@ fun OfficialBadge(
     // d()/toPx() 是 composable 的，预算成 px 再交给 draw lambda（lambda 内不是 composable 上下文）。
     val trimPx = with(LocalDensity.current) { topTrim.toPx() }
     val radiusPx = with(LocalDensity.current) { (if (compact) 4.5.dp else d(7)).toPx() }
+    // 紧凑规格：行盒收紧到贴近字号，背景框不再比文字高出一大截。
+    // 旧值 lineHeight=10.5.sp + vertical=1.5.dp，8.5sp 的字在框里上下各空一截，
+    // 三列小海报上看着就是「背景层高、字上下留白多」。收紧行盒与内边距让框贴合文字。
+    val compactVertical = 0.5.dp
     Text(
         badge.text.take(maxChars),
         style = if (compact) {
-            MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, lineHeight = 10.5.sp)
+            MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, lineHeight = 9.sp)
         } else {
             MaterialTheme.typography.labelSmall
         },
@@ -126,7 +130,7 @@ fun OfficialBadge(
             }
             .padding(
                 horizontal = if (compact) 4.dp else d(8),
-                vertical = if (compact) 1.5.dp else d(3),
+                vertical = if (compact) compactVertical else d(3),
             ),
     )
 }

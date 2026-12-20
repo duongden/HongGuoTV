@@ -88,6 +88,25 @@ data class TheaterState(
     val error: String? = null,
 )
 
+/**
+ * 手机「筛选页」独立状态：筛选页走 landpage 筛选接口（固定真人剧口径，拿到 groups + 结果），
+ * 与剧场首页的 [TheaterState] 完全解耦——综合/真人/漫剧/AI tab 只管首页海报流，互不覆盖。
+ * 这样从任意 tab 点进筛选页都只影响本状态，返回后剧场首页 tab 不变，也不需要
+ * 「groups 为空就偷偷切口径」这类补丁。
+ */
+data class FilterPanelState(
+    val groups: List<TheaterFilterGroup> = emptyList(),
+    val selection: Map<String, String> = emptyMap(),
+    val items: List<Series> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = true,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+    /** 首屏是否已成功拉过筛选项；避免每次进筛选页都重复请求。 */
+    val loaded: Boolean = false,
+)
+
 data class RankingState(
     /** 内容类型：综合 / 真人剧 / 漫剧 / AI剧。 */
     val board: RankBoard = RankBoard.TOTAL,
@@ -524,6 +543,8 @@ data class AppState(
     val bootError: String? = null,
     val home: HomeState = HomeState(),
     val theater: TheaterState = TheaterState(),
+    /** 手机筛选页独立状态，与剧场首页 theater 解耦。 */
+    val filterPanel: FilterPanelState = FilterPanelState(),
     val ranking: RankingState = RankingState(),
     val newDrama: NewDramaState = NewDramaState(),
     val upcoming: UpcomingState = UpcomingState(),

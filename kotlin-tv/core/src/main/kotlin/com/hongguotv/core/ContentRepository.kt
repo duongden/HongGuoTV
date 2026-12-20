@@ -21,6 +21,12 @@ open class ContentRepository(
         return js.home(page, type)
     }
 
+    /** 剧场「综合」流：官方 bookmall 找剧首页，不按剧种过滤。 */
+    open fun homeComprehensive(page: Int = 1): CatalogPage {
+        require(page in 1..100)
+        return js.homeComprehensive(page)
+    }
+
     /** 首页信息流（无限刷 feed）：启动自动播放从中选取推荐内容。 */
     open fun feed(page: Int = 1, scope: String = "all"): CatalogPage {
         require(page in 1..100)

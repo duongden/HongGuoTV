@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -163,20 +164,23 @@ fun MobileTheaterFilterScreen(
     onBack: () -> Unit,
     onDetail: (Series) -> Unit,
 ) {
-    val theater = state.theater
-    var draft by remember(theater.selection) { mutableStateOf(theater.selection) }
+    // 筛选页用独立状态：进页面直接走 landpage 筛选接口拿 groups + 结果，
+    // 与剧场首页 theater 完全解耦——从任意 tab 进来都只影响本页，返回后首页 tab 不变。
+    val panel = state.filterPanel
+    var draft by remember(panel.selection) { mutableStateOf(panel.selection) }
     var expanded by remember { mutableStateOf(false) }
-    val groups = if (expanded) theater.groups else theater.groups.take(4)
+    val groups = if (expanded) panel.groups else panel.groups.take(4)
     val gridState = rememberLazyGridState()
+    LaunchedEffect(Unit) { vm.loadFilterPanel() }
     val nearEnd by remember {
         derivedStateOf {
             val last = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             last >= gridState.layoutInfo.totalItemsCount - 5
         }
     }
-    LaunchedEffect(nearEnd, theater.hasMore, theater.loadingMore, theater.loading, theater.items.size) {
-        if (nearEnd && theater.hasMore && !theater.loadingMore && !theater.loading && theater.items.isNotEmpty()) {
-            vm.loadMoreTheater()
+    LaunchedEffect(nearEnd, panel.hasMore, panel.loadingMore, panel.loading, panel.items.size) {
+        if (nearEnd && panel.hasMore && !panel.loadingMore && !panel.loading && panel.items.isNotEmpty()) {
+            vm.loadMoreFilterPanel()
         }
     }
 
@@ -200,7 +204,9 @@ fun MobileTheaterFilterScreen(
                         .padding(horizontal = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    if (theater.groups.isEmpty()) {
+                    if (panel.loading && panel.groups.isEmpty()) {
+                        Text("正在加载筛选条件…", color = MobileColors.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(vertical = 16.dp))
+                    } else if (panel.groups.isEmpty()) {
                         Text("当前内容暂无筛选条件", color = MobileColors.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(vertical = 16.dp))
                     } else {
                         groups.forEach { group ->
@@ -222,7 +228,7 @@ fun MobileTheaterFilterScreen(
                                 }
                             }
                         }
-                        if (theater.groups.size > 4) {
+                        if (panel.groups.size > 4) {
                             Box(
                                 Modifier
                                     .fillMaxWidth()
@@ -247,18 +253,22 @@ fun MobileTheaterFilterScreen(
                     Text("筛选结果", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.weight(1f))
                     Text(
-                        "共 ${theater.items.size} 部",
+                        "共 ${panel.items.size} 部",
                         color = MobileColors.Muted,
                         fontSize = 11.5.sp,
                     )
                 }
             }
-            if (theater.loading && theater.items.isEmpty()) {
+            if (panel.loading && panel.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) { MobileLoading("正在筛选…") }
-            } else if (theater.items.isEmpty()) {
+            } else if (panel.error != null && panel.items.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    MobileError(panel.error, onRetry = { vm.applyFilterPanelFilters(panel.selection) })
+                }
+            } else if (panel.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) { MobileEmpty("没有符合条件的剧目", "试试减少筛选条件") }
             }
-            itemsIndexed(theater.items, key = { _, s -> s.id }) { _, series ->
+            itemsIndexed(panel.items, key = { _, s -> s.id }) { _, series ->
                 MobileTheaterPosterCard(
                     series = series,
                     onClick = { onDetail(series) },
@@ -282,14 +292,14 @@ fun MobileTheaterFilterScreen(
                 modifier = Modifier.weight(1f),
                 onClick = {
                     draft = emptyMap()
-                    vm.applyTheaterFilters(emptyMap())
+                    vm.applyFilterPanelFilters(emptyMap())
                 },
             )
             DiscoverPillButton(
                 label = if (draft.isEmpty()) "查看结果" else "查看结果 · ${draft.count { it.value.isNotBlank() }}",
                 selected = true,
                 modifier = Modifier.weight(1.4f),
-                onClick = { vm.applyTheaterFilters(draft) },
+                onClick = { vm.applyFilterPanelFilters(draft) },
             )
         }
     }
@@ -569,13 +579,19 @@ fun MobileReserveScreen(
                 itemsIndexed(reservations, key = { _, r -> r.series.id }) { _, r ->
                     // 左上角统一状态牌：已上线「已上线」/ 未上线「已预约」，与「我的」页预约分区一致；
                     // 不再叠「取消预约」胶囊，取消统一进详情页或用「我的」页管理模式。
-                    Box {
+                    BoxWithConstraints {
+                        // 状态牌按海报卡实测宽度自适应，与卡内自有角标同一口径。
+                        val spec = badgeSpecFor(maxWidth)
                         MobileTheaterPosterCard(
                             series = r.series,
                             onClick = { onDetail(r.series) },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        ReservationStateTag(r.online, Modifier.align(Alignment.TopStart).padding(4.5.dp))
+                        ReservationStateTag(
+                            r.online,
+                            Modifier.align(Alignment.TopStart).padding(spec.inset),
+                            spec = spec,
+                        )
                     }
                 }
             }

@@ -5,12 +5,28 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Main-thread-owned library. JSON is parsed once, and getters never parse or sort. */
-class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = emptyMap()) {
-    private var favoriteRows = data.favorites.distinctBy { it.id }.take(500)
+class LibraryIndex(
+    data: BackupData,
+    updates: Map<String, FavoriteUpdate> = emptyMap(),
+    private val maxFavorites: Int = MAX_FAVORITES,
+    private val maxHistory: Int = MAX_HISTORY,
+) {
+    companion object {
+        /**
+         * 本机收藏/历史上限必须 ≥ 云端可能下发的全集，否则云同步会陷入死循环：
+         * 合并出云端全集 → 本机只存前 N 条 → 下一轮把剩下的判成「云端有本机无」再下载一遍，
+         * 「已同步 · 下载 N 条」永远降不下来、永远不显示「已是最新」。
+         * 真实账号云端历史可达 800+ 条（2026-12 实测 862），旧的 200/500 上限远远不够。
+         * 5000 足够覆盖任何合理规模；UI 侧本就按 20 条分页滚动，增大上限不影响渲染性能。
+         */
+        const val MAX_FAVORITES = 5000
+        const val MAX_HISTORY = 5000
+    }
+    private var favoriteRows = data.favorites.distinctBy { it.id }.take(maxFavorites)
     private var favoriteIds = favoriteRows.map { it.id }.toSet()
     private var laterRows = data.later.distinctBy { it.id }.take(100)
     private var laterIds = laterRows.map { it.id }.toSet()
-    private var historyRows = data.history.sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
+    private var historyRows = data.history.sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(maxHistory)
     private val progressById = historyRows.associateBy { it.series.id }.toMutableMap()
     private var watchedIds = data.watched.toSet()
     private var hiddenIds = data.hidden.take(500).toSet()
@@ -69,7 +85,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
 
     fun toggle(series: Series): Boolean {
         val added = !favorite(series.id)
-        favoriteRows = (if (added) listOf(series) + favoriteRows else favoriteRows.filterNot { it.id == series.id }).take(500)
+        favoriteRows = (if (added) listOf(series) + favoriteRows else favoriteRows.filterNot { it.id == series.id }).take(maxFavorites)
         favoriteIds = favoriteRows.map { it.id }.toSet()
         updateRows = updateRows.filterKeys { it in favoriteIds }
         updateCount = updateRows.values.count { it.added > 0 }
@@ -89,7 +105,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
         val settled = WatchState.settle(progress)
         val previous = progressById[settled.series.id]
         if (previous != null && previous.copy(updatedAt = settled.updatedAt) == settled) return false
-        historyRows = (listOf(settled) + historyRows.filterNot { it.series.id == settled.series.id }).take(200).sortedByDescending { it.updatedAt }
+        historyRows = (listOf(settled) + historyRows.filterNot { it.series.id == settled.series.id }).take(maxHistory).sortedByDescending { it.updatedAt }
         progressById.clear()
         historyRows.forEach { progressById[it.series.id] = it }
         return true
@@ -127,7 +143,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
      * 否则会在电视盒子的 eMMC 上无谓地反复落盘（并且触发无意义的 UI 刷新）。
      */
     fun replaceFavorites(rows: List<Series>): Boolean {
-        val next = rows.distinctBy { it.id }.take(500)
+        val next = rows.distinctBy { it.id }.take(maxFavorites)
         if (next.size == favoriteRows.size &&
             next.indices.all { seriesSig(next[it]) == seriesSig(favoriteRows[it]) }
         ) return false
@@ -147,7 +163,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
      */
     fun replaceHistory(rows: List<BackupProgress>): Boolean {
         // 云端没有 completed 字段，合并进来的进度一律重新判一次「看完」，与本机口径统一。
-        val next = rows.map(WatchState::settle).sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
+        val next = rows.map(WatchState::settle).sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(maxHistory)
         val same = next.size == historyRows.size && next.indices.all { i ->
             val a = next[i]
             val b = historyRows[i]

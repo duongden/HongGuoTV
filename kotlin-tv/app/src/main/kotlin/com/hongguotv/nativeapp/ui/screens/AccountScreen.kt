@@ -2,6 +2,7 @@
 package com.hongguotv.nativeapp.ui.screens
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -1428,6 +1429,7 @@ private fun IdentityCard(
                     focusRequester = syncNowFocus,
                     upFocus = upFocus,
                     modifier = Modifier.weight(1f),
+                    spinning = state.syncBusy,
                 )
                 IdentityActionButton(
                     icon = Icons.Rounded.Lock,
@@ -1457,7 +1459,15 @@ private fun IdentityActionButton(
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    spinning: Boolean = false,
 ) {
+    val spin = rememberInfiniteTransition(label = "identitySpin")
+    val angle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "identitySpinAngle",
+    )
     val shape = RoundedCornerShape(d(12))
     FocusSurface(
         onClick = onClick,
@@ -1493,7 +1503,7 @@ private fun IdentityActionButton(
                 Icon(
                     icon, null,
                     tint = if (focused) Rouge.Bright else Paper.Secondary,
-                    modifier = Modifier.size(d(15)),
+                    modifier = Modifier.size(d(15)).graphicsLayer { rotationZ = if (spinning) angle else 0f },
                 )
             }
             Spacer(Modifier.width(d(8)))

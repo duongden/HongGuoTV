@@ -81,6 +81,7 @@ import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.js.JsRuntimeDiagnostics
 import com.hongguotv.nativeapp.ui.nav.CollectionKind
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -170,6 +171,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     @Volatile private var syncInFlight = false
     /**
+     * 手动「立即同步」撞上正在跑的静默同步时置位：静默同步不占 syncBusy，按钮看起来可点，
+     * 但 runSync 开头会被 syncInFlight 挡掉，过去直接 return 且无任何反馈（「点了没反应」）。
+     * 记下这一次手动意图，等当前轮结束后补跑一轮，并即时给提示。
+     */
+    @Volatile private var pendingManualSync = false
+    /**
      * 账号会话代号：登录成功 / 退出登录时自增。异步请求返回后若代号已变，说明
      * 已切换账号或已退出，结果必须丢弃，不能写回新会话的状态/本机库/账号缓存。
      */
@@ -184,6 +191,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 还能把刚删的项写回去。串行化牺牲一点延迟，换「云端最终等于本机最后一次操作」。
      */
     private val upstreamMutex = Mutex()
+
+    /**
+     * 删除快速通道专用闸门：只串行化「取消收藏 / 删历史」这两个即时请求。
+     *
+     * 故意不用 upstreamMutex —— 那个闸门被 runSync 的全量合并长期占用（几百条进度串行
+     * 上传，几十秒），删除若排在它后面，用户就是「本地删了、云端迟迟没反应」。JS runtime
+     * 从池里借独立实例（见 JsScriptRunner.call），并发调用是安全的，所以删除不必等那把大锁。
+     * 这里的小锁只保证「同一部剧的删除不会自己跟自己并发」，不与进度上传互相阻塞。
+     */
+    private val deleteMutex = Mutex()
+
     /** 待上行队列的排空任务：同一时刻只允许一个，避免多线程各起一个 flush。 */
     private var outboxJob: Job? = null
     private val outboxLock = Any()
@@ -659,6 +677,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 连续空页计数：服务端返回空页但 has_more=true 时用来跳过并最终收尾。 */
     private var theaterEmptyPages = 0
     private var rankingEmptyPages = 0
+    // 手机筛选页独立请求链：与剧场首页 theater 系列完全分开，互不取消、互不覆盖。
+    private var filterPanelJob: Job? = null
+    private var filterPanelMoreJob: Job? = null
+    private var filterPanelGeneration = 0L
+    private var filterPanelMoreFailures = 0
+    private var filterPanelEmptyPages = 0
     private var searchJob: Job? = null
     private var suggestJob: Job? = null
     /** 演员作品的请求；切演员或关闭弹窗时取消，避免旧结果覆盖新演员。 */
@@ -2492,7 +2516,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun runSync(silent: Boolean = false) {
         if (syncStore.accountKey.isBlank() || !_state.value.account.signedIn) return
-        if (syncInFlight) return
+        if (syncInFlight) {
+            // 手动点「立即同步」时若正有一轮静默同步在跑：静默同步不占 syncBusy，按钮是亮的，
+            // 直接 return 会让用户觉得「点了没反应」。记下意图、给出提示，当前轮结束后补跑。
+            if (!silent) {
+                pendingManualSync = true
+                _state.update {
+                    it.copy(account = it.account.copy(syncBusy = true, syncStatus = "正在同步，完成后将立即刷新…"))
+                }
+                toast("正在同步中，完成后会自动刷新一次")
+            }
+            return
+        }
         val credentials = runCatching {
             com.hongguotv.core.AccountCredentials.fromJson(
                 accountPrefs.getString("credentials", null) ?: return
@@ -2549,15 +2584,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val favChanged = library.replaceFavoritesMerged(merged.mergedFavorites)
                         val histChanged = library.replaceHistoryMerged(merged.mergedHistory)
 
+                        // 上行并发化：这些写操作每一条都是「借一次 JS runtime + 一次官方 HTTP 往返」，
+                        // 串行几百条要几分钟。用信号量把在途数限制在 runtime 池默认档位（4）以内，
+                        // 既吃到并发加速，又不至于占满池/触发官方风控。四类写操作互不依赖，整体并发跑完。
+                        val uploadGate = Semaphore(SYNC_UPSTREAM_PARALLELISM)
+                        val uploads = ArrayList<Deferred<Result<Unit>>>()
+                        fun submit(block: () -> Unit) {
+                            uploads += async(Dispatchers.IO) {
+                                uploadGate.withPermit { runCatching(block) }
+                            }
+                        }
                         // 上传本机独有的收藏。
                         merged.favoritesToUpload.forEach { series ->
-                            runCatching { jsAccount.setFavorite(credentials, series.id, true) }
+                            submit { jsAccount.setFavorite(credentials, series.id, true) }
                         }
-                        // 推送收藏删除墓碑到云端，成功后清墓碑。
+                        // 推送收藏删除墓碑到云端。这里不因「接口返回成功」就清墓碑：
+                        // 服务端删除有传播延迟，过早清墓碑会让下一轮把仍留在云端的记录拉回来复活。
+                        // 墓碑统一由下方「云端确认该项已不在」的逻辑清除。
                         merged.favoriteIdsToRemove.forEach { id ->
-                            if (runCatching { jsAccount.setFavorite(credentials, id, false) }.isSuccess) {
-                                syncStore.clearTombstone(id, SyncTombstone.Kind.FAVORITE)
-                            }
+                            submit { jsAccount.setFavorite(credentials, id, false) }
                         }
                         // 上传进度（云端缺失或本机更新）。
                         merged.progressToUpload.forEach { cp ->
@@ -2567,19 +2612,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             val storedCount = library.progress(cp.series.id)?.episodeCount ?: 0
                             val episodeCount = storedCount.takeIf { it > 0 }
                                 ?: (cp.episodeIndex + 1).coerceAtLeast(1)
-                            runCatching { jsAccount.uploadProgress(credentials, cp, episodeCount) }
+                            submit { jsAccount.uploadProgress(credentials, cp, episodeCount) }
                         }
                         // LOCAL_WINS 覆盖 / MERGE 补删：云端有、本机没有的历史（含命中墓碑的项）→ 软删除。
-                        // 删除成功才清 HISTORY 墓碑：CLOUD_WINS 之外的路径过去从不清历史墓碑，
-                        // LOCAL_WINS 还会把队列清空，留下的墓碑永久生效、以后重看这部剧会被合并剔除。
+                        // 同样不在这里清墓碑：软删除有传播延迟，统一交给下方云端确认逻辑，
+                        // 避免「删了又复活」。LOCAL_WINS 清空队列不会动墓碑，留下来的墓碑由下方
+                        // 2600+ 的云端确认清除，不会永久挡住重看。
                         merged.historyToRemove.forEach { cp ->
-                            if (runCatching {
-                                    jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
-                                }.isSuccess
-                            ) {
-                                syncStore.clearTombstone(cp.series.id, SyncTombstone.Kind.HISTORY)
+                            submit {
+                                jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
                             }
                         }
+                        // 等全部上行结束再进入墓碑清理/状态更新，保持原有「先上传后确认」语义。
+                        uploads.awaitAll()
                         // 云端本来就没有的墓碑：删除意图已满足，清掉避免永久挡住后续重新收藏/重看。
                         val cloudFavIds = cloudFav.mapTo(HashSet()) { it.series.id }
                         val cloudHistIds = cloudHist.mapTo(HashSet()) { it.series.id }
@@ -2654,6 +2699,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
           } finally {
             syncInFlight = false
+            // 用户手动点过「立即同步」但撞上静默同步被挡回：当前轮结束后补跑一轮兑现它。
+            // 先清标志再补跑，避免补跑这轮结束时又递归触发。账号已退出则丢弃这次意图。
+            if (pendingManualSync && _state.value.account.signedIn) {
+                pendingManualSync = false
+                runSync(silent = false)
+            }
           }
         }
     }
@@ -2840,13 +2891,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 已发成功的动作先攒着，一轮结束再一次性落盘。中途失败就把已成功那批提交掉，
         // 失败的那条留在队列里等下一轮 —— 顺序不丢，也不做逐条全量序列化。
         val sentOk = ArrayList<SyncOp>()
-        for (op in syncStore.outbox().snapshot()) {
-            val sent = runCatching {
+        // 用户意图优先：收藏/删除排到进度前面。
+        // 过去按入队 FIFO 发送，outbox 里积压几百条播放进度时，一条「取消收藏/删除历史」
+        // 要等前面几百次串行 HTTP 全发完（还可能中途失败退避 15s）才轮到，用户看到的就是
+        // 「本地删了、云端没反应」。进度有 runSync 全量合并兜底、晚发不影响最终一致性，
+        // 而收藏/删除是用户当下就想在云端看到的动作，必须先发。
+        val ordered = syncStore.outbox().snapshot().sortedWith(
+            compareBy {
+                when (it) {
+                    is SyncOp.Favorite, is SyncOp.HistoryDelete -> 0
+                    is SyncOp.Progress -> 1
+                }
+            }
+        )
+        for (op in ordered) {
+            PlaybackDiagnostics.event("SYNC_UPSTREAM", "send ${op::class.simpleName} key=${op.key}")
+            val result = runCatching {
                 when (op) {
                     is SyncOp.Favorite -> {
                         jsAccount.setFavorite(credentials, op.seriesId, op.add)
-                        // 取消收藏已在云端生效，墓碑使命结束。
-                        if (!op.add) syncStore.clearTombstone(op.seriesId, SyncTombstone.Kind.FAVORITE)
+                        // 不在这里清墓碑：接口返回 code=0 只代表「请求被接受」，不代表云端数据
+                        // 已从列表里消失（服务端有传播延迟）。过早清墓碑会让下一轮 runSync 把
+                        // 「云端仍有、本机已删」的记录当新增拉回来 —— 就是用户看到的「删了又复活」。
+                        // 墓碑统一由 runSync 拉到真实云端数据、确认该项确实不在后才清。
                     }
 
                     is SyncOp.Progress -> {
@@ -2872,14 +2939,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                     is SyncOp.HistoryDelete -> {
                         jsAccount.deleteHistory(credentials, op.seriesId, op.videoId, op.updatedAt)
-                        syncStore.clearTombstone(op.seriesId, SyncTombstone.Kind.HISTORY)
+                        // 同收藏：墓碑交给 runSync 云端确认后清，避免软删除传播延迟导致复活。
                     }
                 }
-            }.isSuccess
+            }
+            val sent = result.isSuccess
             if (!sent) {
+                // 失败原因必须留痕：过去 runCatching{...}.isSuccess 把异常吞掉，
+                // 用户只看到「删除没反应」却查不到接口到底报了什么。
+                PlaybackDiagnostics.event(
+                    "SYNC_UPSTREAM_FAIL",
+                    "${op::class.simpleName} key=${op.key} err=${result.exceptionOrNull()?.message}",
+                )
                 syncStore.removeOutboxAll(sentOk)
                 return false to syncStore.outbox().size()
             }
+            PlaybackDiagnostics.event("SYNC_UPSTREAM_OK", "${op::class.simpleName} key=${op.key}")
             sentOk += op
         }
         syncStore.removeOutboxAll(sentOk)
@@ -2933,7 +3008,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 与 library 的改动贴在一起同步完成，尽量缩小「本机已改、墓碑未跟」的窗口。
         if (!added) syncStore.addTombstone(series.id, SyncTombstone.Kind.FAVORITE)
         // 连点合并：250ms 内对同一部剧的多次切换，队列里只剩最后一次状态。
-        enqueueUpstream(SyncOp.Favorite(series.id, added, System.currentTimeMillis()), debounceMs = 250L)
+        val op = SyncOp.Favorite(series.id, added, System.currentTimeMillis())
+        enqueueUpstream(op, debounceMs = 250L)
+        // 取消收藏走快速通道即时删云端；加入收藏仍走 outbox（不影响删除的及时性，
+        // 且连点防抖对 add 更有意义）。
+        if (!added) deleteNow(op)
     }
 
     /**
@@ -2964,11 +3043,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** 同步开启时，移除历史先记本机墓碑，再把软删除加入队列。 */
+    /** 同步开启时，移除历史先记本机墓碑，再走快速通道即时删云端。 */
     private fun onSyncHistoryRemoved(seriesId: String, videoId: String, updatedAt: Long) {
         if (!_state.value.account.syncEnabled) return
         syncStore.addTombstone(seriesId, SyncTombstone.Kind.HISTORY)
-        enqueueUpstream(SyncOp.HistoryDelete(seriesId, videoId, updatedAt))
+        val op = SyncOp.HistoryDelete(seriesId, videoId, updatedAt)
+        enqueueUpstream(op)
+        deleteNow(op)
+    }
+
+    /**
+     * 删除快速通道：取消收藏 / 删历史时立即直达云端，不等 outbox 排队。
+     *
+     * 背景：删除动作虽会入 outbox 并马上触发 worker，但 worker 与 runSync 共用
+     * upstreamMutex。一次全量同步持锁串行上传几百条进度（几十秒），期间用户点的删除
+     * 一直拿不到锁 —— 表现就是「本地删了、云端没反应」。这里走独立的 deleteMutex，
+     * 不碰那把大锁，删除真正即时。
+     *
+     * 确认语义（实时确认制）：
+     * - 成功（服务端返回 code=0，脚本层已把业务失败抛成异常）：从 outbox 移除该 op，
+     *   避免 worker 再发一次；但**不清墓碑** —— 墓碑统一交给 runSync 拉云端确认那条
+     *   真的消失后才清，避免「接口返回成功但服务端数据延迟」导致的复活。
+     * - 失败：保留墓碑 + outbox（worker 会退避重试），toast 明确提示，用户不再被蒙在鼓里。
+     *
+     * 墓碑的写入由调用方（onSync*）负责，这里不重复写。
+     */
+    private fun deleteNow(op: SyncOp) {
+        val state = _state.value.account
+        if (!state.syncEnabled || !state.signedIn) return
+        val credentials = currentCredentials() ?: return
+        val epoch = accountEpoch
+        val label = when (op) {
+            is SyncOp.Favorite -> if (op.add) "加入收藏" else "取消收藏"
+            is SyncOp.HistoryDelete -> "删除观看记录"
+            is SyncOp.Progress -> return // 进度不走快速通道
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                deleteMutex.withLock {
+                    if (epoch != accountEpoch) return@withLock
+                    when (op) {
+                        is SyncOp.Favorite -> jsAccount.setFavorite(credentials, op.seriesId, op.add)
+                        is SyncOp.HistoryDelete ->
+                            jsAccount.deleteHistory(credentials, op.seriesId, op.videoId, op.updatedAt)
+                        is SyncOp.Progress -> Unit
+                    }
+                    // 服务端已确认，从队列移除，避免 worker 重复发送。
+                    syncStore.removeOutboxAll(listOf(op))
+                    refreshPendingUploads()
+                }
+            }
+            if (epoch != accountEpoch) return@launch
+            if (result.isSuccess) {
+                PlaybackDiagnostics.event("SYNC_DELETE_NOW_OK", "$label key=${op.key}")
+            } else {
+                PlaybackDiagnostics.event(
+                    "SYNC_DELETE_NOW_FAIL",
+                    "$label key=${op.key} err=${result.exceptionOrNull()?.message}",
+                )
+                withContext(Dispatchers.Main) {
+                    toast("${label}已记录，联网后自动同步", NoticeKind.ERROR)
+                }
+            }
+        }
     }
 
     private fun currentCredentials(): com.hongguotv.core.AccountCredentials? {
@@ -4222,10 +4359,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return page.withOwnCommentsMarked()
     }
 
-    /** 回复某条评论；调用方需先确认已登录。返回回复 id（脚本未返回时为空串）。 */
-    suspend fun replyOfficialComment(seriesId: String, vid: String, commentId: String, text: String): String {
+    /**
+     * 回复某条评论 / 回复；调用方需先确认已登录。返回回复 id（脚本未返回时为空串）。
+     * [replyId] 非空表示回复的是某条回复（楼中楼中楼）。
+     */
+    suspend fun replyOfficialComment(
+        seriesId: String,
+        vid: String,
+        commentId: String,
+        text: String,
+        replyId: String = "",
+    ): String {
         if (seriesId.isBlank() || vid.isBlank() || commentId.isBlank()) error("评论信息不完整")
-        return detailIoRequest { jsAccount.officialCommentReply(seriesId, vid, commentId, text) }
+        return detailIoRequest { jsAccount.officialCommentReply(seriesId, vid, commentId, text, replyId) }
     }
 
     /** 删除本人评论/回复/弹幕；需要登录态。返回是否提交成功（服务端确认）。 */
@@ -4532,23 +4678,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         theaterMoreFailures = 0
         theaterEmptyPages = 0
         theaterJob = viewModelScope.launch {
+            // 「综合」tab 走官方 bookmall 找剧首页流（catalogPage 空分类），与真人剧/漫剧/AI剧
+            // 的 landpage 筛选流、选剧 tab 是三套不同接口。之前误用 theater(null)=landpage default，
+            // 拉到的不是官方综合首页内容；这里改为独立的 homeComprehensive。
+            if (comprehensive) {
+                val result = withContext(Dispatchers.IO) { runCatching { repository.homeComprehensive(1) } }
+                result.onSuccess { catalog ->
+                    if (generation != theaterGeneration) return@onSuccess
+                    _state.update {
+                        it.copy(theater = it.theater.copy(
+                            groups = emptyList(), // 综合流无筛选面板
+                            items = catalog.items,
+                            hasMore = catalog.hasMore,
+                            loading = false,
+                            page = 1,
+                            error = null,
+                        ))
+                    }
+                    if (catalog.hasMore) loadMoreTheater()
+                }.onFailure { error ->
+                    if (error is kotlinx.coroutines.CancellationException || generation != theaterGeneration) return@onFailure
+                    _state.update {
+                        it.copy(theater = it.theater.copy(loading = false, error = error.message ?: "综合加载失败"))
+                    }
+                }
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching { repository.theater(1, effectiveType, selection) }
             }
             result.onSuccess { page ->
                 if (generation != theaterGeneration) return@onSuccess
-                // 「找剧」综合口径：脚本若不认 type=null 返回空，回退到真人剧保证有内容。
-                val finalPage = if (comprehensive && page.catalog.items.isEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { repository.theater(1, ContentType.SHORT, selection) }.getOrNull()
-                    } ?: page
-                } else page
                 _state.update {
                     it.copy(
                         theater = it.theater.copy(
-                            groups = finalPage.filters.ifEmpty { page.filters },
-                            items = finalPage.catalog.items,
-                            hasMore = finalPage.catalog.hasMore,
+                            groups = page.filters,
+                            items = page.catalog.items,
+                            hasMore = page.catalog.hasMore,
                             loading = false,
                             page = 1,
                         ),
@@ -4566,6 +4732,125 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ───────────────────────── 手机筛选页（独立接口 / 独立状态，与剧场首页解耦） ────
+    // 筛选页走 landpage 筛选接口（固定真人剧口径），一次拿到 groups + 结果。
+    // 剧场首页的综合/真人/漫剧/AI tab 只走 theater/homeComprehensive，互不覆盖。
+
+    /** 进入筛选页拉首屏；已拉过则不重复请求。 */
+    fun loadFilterPanel() {
+        val s = _state.value.filterPanel
+        if (s.loaded || s.loading) return
+        val generation = ++filterPanelGeneration
+        filterPanelJob?.cancel()
+        filterPanelMoreJob?.cancel()
+        filterPanelMoreJob = null
+        filterPanelMoreFailures = 0
+        filterPanelEmptyPages = 0
+        _state.update {
+            it.copy(filterPanel = it.filterPanel.copy(loading = true, loadingMore = false, page = 1, hasMore = true, error = null))
+        }
+        filterPanelJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { repository.theater(1, ContentType.SHORT, emptyMap()) } }
+            result.onSuccess { page ->
+                if (generation != filterPanelGeneration) return@onSuccess
+                _state.update {
+                    it.copy(filterPanel = it.filterPanel.copy(
+                        groups = page.filters, items = page.catalog.items,
+                        hasMore = page.catalog.hasMore, loading = false, loaded = true, page = 1, error = null,
+                    ))
+                }
+                if (page.catalog.hasMore) loadMoreFilterPanel()
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException || generation != filterPanelGeneration) return@onFailure
+                _state.update {
+                    it.copy(filterPanel = it.filterPanel.copy(loading = false, error = error.message ?: "筛选加载失败"))
+                }
+            }
+        }
+    }
+
+    /** 筛选页「查看结果 / 重置」：整份草稿一次应用，独立筛选链只发一次请求。 */
+    fun applyFilterPanelFilters(selection: Map<String, String>) {
+        val clean = selection.filterValues { it.isNotBlank() }
+        val applied = clean.count { it.value.isNotBlank() }
+        toast(if (applied > 0) "筛选已应用 · $applied 个条件" else "已清空筛选")
+        val generation = ++filterPanelGeneration
+        filterPanelJob?.cancel()
+        filterPanelMoreJob?.cancel()
+        filterPanelMoreJob = null
+        filterPanelMoreFailures = 0
+        filterPanelEmptyPages = 0
+        _state.update {
+            it.copy(filterPanel = it.filterPanel.copy(
+                selection = clean, loading = true, loadingMore = false, page = 1, hasMore = true, error = null,
+            ))
+        }
+        filterPanelJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { repository.theater(1, ContentType.SHORT, clean) } }
+            result.onSuccess { page ->
+                if (generation != filterPanelGeneration) return@onSuccess
+                _state.update {
+                    it.copy(filterPanel = it.filterPanel.copy(
+                        groups = page.filters, items = page.catalog.items,
+                        hasMore = page.catalog.hasMore, loading = false, loaded = true, page = 1, error = null,
+                    ))
+                }
+                if (page.catalog.hasMore) loadMoreFilterPanel()
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException || generation != filterPanelGeneration) return@onFailure
+                _state.update {
+                    it.copy(filterPanel = it.filterPanel.copy(loading = false, error = error.message ?: "筛选失败"))
+                }
+            }
+        }
+    }
+
+    fun loadMoreFilterPanel() {
+        val s = _state.value.filterPanel
+        if (s.loading || s.loadingMore || !s.hasMore) return
+        val generation = filterPanelGeneration
+        val next = s.page + 1
+        _state.update { it.copy(filterPanel = it.filterPanel.copy(loadingMore = true)) }
+        filterPanelMoreJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { repository.theater(next, ContentType.SHORT, s.selection).catalog }
+            }
+            if (generation != filterPanelGeneration) return@launch
+            result.onSuccess { page ->
+                if (generation != filterPanelGeneration) return@onSuccess
+                filterPanelMoreFailures = 0
+                val empty = page.items.isEmpty()
+                filterPanelEmptyPages = if (empty) filterPanelEmptyPages + 1 else 0
+                _state.update { state ->
+                    if (generation != filterPanelGeneration || state.filterPanel.selection != s.selection ||
+                        state.filterPanel.page != s.page
+                    ) state else state.copy(filterPanel = state.filterPanel.copy(
+                        items = (state.filterPanel.items + page.items).distinctBy { it.id },
+                        hasMore = page.hasMore && filterPanelEmptyPages < 2,
+                        loadingMore = false, page = next, error = null,
+                    ))
+                }
+                if (empty && page.hasMore && filterPanelEmptyPages < 2 && generation == filterPanelGeneration) loadMoreFilterPanel()
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException || generation != filterPanelGeneration) return@onFailure
+                filterPanelMoreFailures++
+                val giveUp = filterPanelMoreFailures >= MAX_LOAD_MORE_RETRIES
+                _state.update { state ->
+                    if (generation != filterPanelGeneration || state.filterPanel.selection != s.selection ||
+                        state.filterPanel.page != s.page
+                    ) state else state.copy(filterPanel = state.filterPanel.copy(
+                        loadingMore = false, hasMore = !giveUp,
+                        error = if (giveUp) "加载更多失败，稍后重试" else state.filterPanel.error,
+                    ))
+                }
+                if (!giveUp && generation == filterPanelGeneration) {
+                    kotlinx.coroutines.delay(1_500)
+                    if (generation == filterPanelGeneration) loadMoreFilterPanel()
+                }
+            }
+        }
+    }
+
     fun selectTheaterFilter(group: TheaterFilterGroup, optionId: String) {
         val current = _state.value.theater
         val selection = current.selection.toMutableMap()
@@ -4577,13 +4862,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearTheaterFilters() {
         if (_state.value.theater.selection.isEmpty()) return
         loadTheaterWith(emptyMap())
-    }
-
-    /** 筛选面板「查看结果 / 重置」：整份草稿一次应用，只发一次请求。 */
-    fun applyTheaterFilters(selection: Map<String, String>) {
-        val clean = selection.filterValues { it.isNotBlank() }
-        if (clean == _state.value.theater.selection && _state.value.theater.items.isNotEmpty()) return
-        loadTheaterWith(clean)
     }
 
     private fun loadTheaterWith(selection: Map<String, String>) {
@@ -4634,25 +4912,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val effectiveType: ContentType? = if (s.comprehensive) null else s.type
         _state.update { it.copy(theater = it.theater.copy(loadingMore = true)) }
         theaterMoreJob = viewModelScope.launch {
+            // 综合 tab 翻页走 bookmall 找剧流；其余 tab 走 landpage 筛选流。
             val result = withContext(Dispatchers.IO) {
-                runCatching { repository.theater(next, effectiveType, s.selection) }
+                if (s.comprehensive) runCatching { repository.homeComprehensive(next) }
+                else runCatching { repository.theater(next, effectiveType, s.selection).catalog }
             }
             if (generation != theaterGeneration) return@launch
             result.onSuccess { page ->
                 if (generation != theaterGeneration) return@onSuccess
                 theaterMoreFailures = 0
-                val empty = page.catalog.items.isEmpty()
+                val empty = page.items.isEmpty()
                 theaterEmptyPages = if (empty) theaterEmptyPages + 1 else 0
                 _state.update { state ->
                     if (generation != theaterGeneration || state.theater.type != s.type ||
                         state.theater.selection != s.selection || state.theater.page != s.page
                     ) state else state.copy(theater = state.theater.copy(
-                    items = (state.theater.items + page.catalog.items).distinctBy { item -> item.id },
-                        hasMore = page.catalog.hasMore && theaterEmptyPages < 2,
+                    items = (state.theater.items + page.items).distinctBy { item -> item.id },
+                        hasMore = page.hasMore && theaterEmptyPages < 2,
                         loadingMore = false, page = next, error = null,
                     ))
                 }
-                if (empty && page.catalog.hasMore && theaterEmptyPages < 2 && generation == theaterGeneration) loadMoreTheater()
+                if (empty && page.hasMore && theaterEmptyPages < 2 && generation == theaterGeneration) loadMoreTheater()
             }.onFailure { error ->
                 if (error is kotlinx.coroutines.CancellationException || generation != theaterGeneration) return@onFailure
                 theaterMoreFailures++
@@ -4671,6 +4951,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /**
+     * 剧场下拉刷新：穿透脚本侧 host KV 缓存（catalog:page 的 45s 缓存）与宿主 TtlCache，
+     * 重新拉当前 tab 首屏。综合 tab 尤其需要——官方找剧流是推荐流，缓存期内下拉应拿到新一屏。
+     */
+    fun refreshTheater() {
+        if (!library.isLoaded) return
+        // 清脚本侧剧目页缓存（综合/三剧种/筛选落地页统一前缀），否则下拉还是旧那批。
+        installedJs?.clearScriptCachePrefix("catalog:page:v1:")
+        installedJs?.clearScriptCachePrefix("theater:")
+        // 清宿主侧综合流 TtlCache（90s）。
+        installedContentGateway?.clearComprehensiveCache()
+        val s = _state.value.theater
+        toast("剧场已刷新")
+        loadTheater(type = s.type, reset = true, comprehensive = s.comprehensive)
     }
 
     // ---------------------------------------------------------------- 榜单
@@ -8134,6 +8430,11 @@ private const val SCRIPT_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000L
  * 60 秒既能让另一台设备上的改动在一分钟内回流，又不会频繁起 JS runtime。
  */
 private const val AUTO_SYNC_INTERVAL_MS = 60_000L
+/**
+ * 同步上行并发度：单个写操作 = 借一次 runtime + 一次 HTTP 往返。默认 4，
+ * 与 runtime 池均衡档位的许可数一致——再高也只是抢同一池子，边际收益递减且更易触发风控。
+ */
+private const val SYNC_UPSTREAM_PARALLELISM = 4
 /**
  * 进页按需同步的最小间隔：只用来防抖（来回切页、详情页往返），
  * 不是限制实时性——超过这个间隔再进页面就立刻拉一轮。

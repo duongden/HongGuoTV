@@ -37,6 +37,20 @@ import org.json.JSONObject
 import java.io.IOException
 
 /**
+ * 账号写入接口（收藏/进度/历史）只认裸数字 id：脚本侧 identity() 用 /^[1-9]\d{9,29}$/ 校验，
+ * 带 "hongguo:" 前缀会被洗成空串，官方直接判「账号剧集编号无效」，上行静默失败。
+ * 本机 Series.id 形如 "hongguo:7690..."，而云端拉回的 id 是纯数字——两端格式不一致。
+ * 所有写操作入参统一过一遍这里：去掉前缀；复合 id（"hongguo:series:video"）取最后一段。
+ */
+internal fun bareAccountId(raw: String): String {
+    var s = raw.trim()
+    if (s.startsWith("hongguo:")) s = s.removePrefix("hongguo:")
+    // 兼容 "seriesId:videoId" 复合形式，账号接口需要的是单段数字。
+    if (s.contains(':')) s = s.substringAfterLast(':')
+    return s
+}
+
+/**
  * 账号能力的 JS 门面实现。
  *
  * 所有账号接口（扫码/验证码登录、资料/收藏/历史/进度/预约）的请求构造、签名、
@@ -164,7 +178,7 @@ class HongguoJsAccount(
         history(credentials).map { it.series }
 
     override fun setFavorite(credentials: AccountCredentials, seriesId: String, add: Boolean) {
-        call("favoriteUpdate", JSONObject().put("id", seriesId).put("follow", if (add) "1" else "0"), credentials)
+        call("favoriteUpdate", JSONObject().put("id", bareAccountId(seriesId)).put("follow", if (add) "1" else "0"), credentials)
     }
 
     override fun uploadProgress(
@@ -173,10 +187,10 @@ class HongguoJsAccount(
         episodeCount: Int,
     ) {
         val payload = JSONObject()
-            .put("id", progress.series.id)
+            .put("id", bareAccountId(progress.series.id))
             // 没有分集信息的剧（episodes 为空 / 索引越界）episodeId 是空串，
             // 直接传空 itemId 会被官方当成无效记录丢掉 —— 与 deleteHistory 一样退回剧 id。
-            .put("itemId", progress.episodeId.ifBlank { progress.series.id })
+            .put("itemId", bareAccountId(progress.episodeId.ifBlank { progress.series.id }))
             .put("positionMs", progress.position)
             .put("durationMs", progress.duration)
             .put("episode", progress.episodeIndex + 1)
@@ -187,8 +201,8 @@ class HongguoJsAccount(
 
     override fun deleteHistory(credentials: AccountCredentials, seriesId: String, videoId: String, updatedAt: Long) {
         val payload = JSONObject()
-            .put("id", seriesId)
-            .put("itemId", videoId.ifBlank { seriesId })
+            .put("id", bareAccountId(seriesId))
+            .put("itemId", bareAccountId(videoId.ifBlank { seriesId }))
             .put("updatedAt", updatedAt.takeIf { it > 0 } ?: System.currentTimeMillis())
         call("historyDelete", payload, credentials)
     }
@@ -665,6 +679,7 @@ class HongguoJsAccount(
             liked = optBoolean("liked"),
             own = optBoolean("own"),
             userId = optString("userId"),
+            replyToReplyId = optString("replyToReplyId"),
         )
     }
 
@@ -722,12 +737,19 @@ class HongguoJsAccount(
         return data.optString("id")
     }
 
-    override fun officialCommentReply(seriesId: String, vid: String, commentId: String, text: String): String {
+    override fun officialCommentReply(
+        seriesId: String,
+        vid: String,
+        commentId: String,
+        text: String,
+        replyId: String,
+    ): String {
         val payload = JSONObject()
             .put("bookId", seriesId)
             .put("vid", vid)
             .put("commentId", commentId)
             .put("text", text)
+            .put("replyId", replyId)
         val data = call("officialCommentReply", payload)
         return data.optString("id")
     }

@@ -307,7 +307,16 @@ fun MobileImmersiveHomeScreen(
         val s = sharedSession ?: return@LaunchedEffect
         if (pagerScrolling) return@LaunchedEffect
         val active = items.getOrNull(settledPage) ?: return@LaunchedEffect
-        if (s.isReleased || s.series.id == active.id) return@LaunchedEffect
+        if (s.isReleased) return@LaunchedEffect
+        // 切频道时先 pauseAndSave() 挂起了异步起播（pauseAfterAsyncReady=true）。
+        // 若新频道首部剧恰好和暂停前是同一部，下面的 switchSeries 守卫（同剧不切）会跳过，
+        // 于是没有任何地方清这个标志 → 卡在暂停态、显示「继续播放」。这里同剧但确实处于
+        // 暂停态时主动 play() 起播：play() 会清 pauseAfterAsyncReady 并恢复播放。
+        // 注意只针对「本次 effect 由 channel 变化触发、且确实没在播」的情况，不影响用户主动暂停。
+        if (s.series.id == active.id) {
+            if (!s.playing) s.play()
+            return@LaunchedEffect
+        }
         CrashReporter.log(
             "FEED",
             "切剧 page=$settledPage ${s.series.id}->${active.id} eps=${active.episodes.size} pool=${items.size}",

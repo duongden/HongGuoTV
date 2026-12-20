@@ -77,6 +77,11 @@ data class OfficialComment(
     val own: Boolean = false,
     /** 评论作者用户 id；用于与当前登录账号比对「本人评论」并显示删除入口。 */
     val userId: String = "",
+    /**
+     * 该回复所回复的上一条回复 id（楼中楼）；空表示直接回复主评论。
+     * 官方 reply/list 把多层回复平铺在同一列表，靠此字段表达层级。
+     */
+    val replyToReplyId: String = "",
 )
 
 /** 普通评论分页，游标 [nextCursor] 原样回传。 */

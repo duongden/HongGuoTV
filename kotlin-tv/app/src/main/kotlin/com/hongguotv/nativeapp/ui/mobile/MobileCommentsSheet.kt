@@ -67,6 +67,50 @@ import java.util.Locale
 
 private const val MAX_COMMENT_LENGTH = 200
 
+/**
+ * 回复树节点。官方 reply/list 把多层回复平铺在一个列表里，仅靠 replyToReplyId 表达层级；
+ * 这里还原成树，逐层递归渲染，避免楼中楼中楼中楼全部挤在同一层显得乱。
+ */
+private data class ReplyNode(
+    val comment: OfficialComment,
+    val depth: Int,
+    val children: List<ReplyNode> = emptyList(),
+)
+
+/** 缩进封顶：再深也只缩进这么多层，防止多层回复把正文挤成窄条。 */
+private const val MAX_REPLY_INDENT_DEPTH = 3
+
+/**
+ * 把扁平回复列表还原成树。
+ * - replyToReplyId 为空、或指向的父回复不在本列表（分页/脏数据）→ 顶层；
+ * - 检测到环（A→B→A）时用 visited 打断，避免递归栈溢出；
+ * - 同层保持接口返回顺序（时间序）。
+ */
+private fun buildReplyTree(replies: List<OfficialComment>): List<ReplyNode> {
+    if (replies.isEmpty()) return emptyList()
+    val byId = replies.associateBy { it.id }
+    val childrenMap = HashMap<String, MutableList<OfficialComment>>()
+    val roots = ArrayList<OfficialComment>()
+    for (r in replies) {
+        val parentId = r.replyToReplyId
+        val parent = if (parentId.isBlank()) null else byId[parentId]
+        if (parent == null || parent.id == r.id) {
+            roots += r
+        } else {
+            childrenMap.getOrPut(parent.id) { ArrayList() } += r
+        }
+    }
+    fun build(node: OfficialComment, depth: Int, visiting: Set<String>): ReplyNode {
+        if (node.id in visiting) return ReplyNode(node, depth) // 环：不再展开子节点
+        val nextVisiting = visiting + node.id
+        val kids = childrenMap[node.id].orEmpty()
+            .filter { it.id !in nextVisiting }
+            .map { build(it, depth + 1, nextVisiting) }
+        return ReplyNode(node, depth, kids)
+    }
+    return roots.map { build(it, 0, emptySet()) }
+}
+
 /** 暗场首页打开评论弹框所需的目标信息。 */
 data class MobileCommentTarget(
     val series: Series,
@@ -138,6 +182,8 @@ internal fun MobileCommentsSheet(
     var deletingId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
     // 回复：当前要回复的评论（非空时底部输入框切为回复模式）。
     var replyTarget by remember(series.id, episodeId) { mutableStateOf<OfficialComment?>(null) }
+    // 楼中楼中楼：回复的目标是某条回复时，记录其 id（reply_to_reply_id）；回复主评论时为空。
+    var replyToId by remember(series.id, episodeId) { mutableStateOf("") }
     // 展开回复的那条评论（单开）及其回复分页状态。
     var expandedId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
     var replies by remember(series.id, episodeId) { mutableStateOf<List<OfficialComment>>(emptyList()) }
@@ -312,14 +358,16 @@ internal fun MobileCommentsSheet(
         notice = null
         scope.launch {
             val result = runCatching {
-                if (target != null) vm.replyOfficialComment(series.id, vid, target.id, text)
+                if (target != null) vm.replyOfficialComment(series.id, vid, target.id, text, replyToId)
                 else vm.publishOfficialComment(series.id, vid, text)
             }
             result.onSuccess { id ->
                 if (draft == submitted) draft = ""
                 if (target != null) {
                     // 回复：退出回复模式，展开该评论的回复并把本地一条立刻补进去，再后台对齐云端。
+                    val sentReplyToId = replyToId
                     replyTarget = null
+                    replyToId = ""
                     items = items.map {
                         if (it.id == target.id) it.copy(replies = it.replies + 1) else it
                     }
@@ -335,6 +383,7 @@ internal fun MobileCommentsSheet(
                         author = "我",
                         createdAt = System.currentTimeMillis() / 1000L,
                         own = true,
+                        replyToReplyId = sentReplyToId,
                     )
                     if (replies.none { it.id == local.id }) replies = listOf(local) + replies
                     notice = "回复已发布"
@@ -584,6 +633,7 @@ internal fun MobileCommentsSheet(
                                 onReply = {
                                     if (signedIn) {
                                         replyTarget = comment
+                                        replyToId = ""   // 直接回复主评论
                                         notice = null
                                     } else {
                                         onRequestLogin()
@@ -594,6 +644,17 @@ internal fun MobileCommentsSheet(
                                     if (!repliesLoading) scope.launch { fetchReplies(comment.id, append = true) }
                                 },
                                 onDeleteReply = { reply -> deleteOwnReply(comment.id, reply) },
+                                onReplyToReply = { reply ->
+                                    if (signedIn) {
+                                        replyTarget = comment
+                                        replyToId = reply.id   // 回复这条回复（楼中楼中楼）
+                                        notice = null
+                                    } else {
+                                        onRequestLogin()
+                                    }
+                                },
+                                replyAuthorOf = { rid -> replies.firstOrNull { it.id == rid }?.author.orEmpty() },
+                                activeReplyToId = replyToId,
                             )
                         }
                         if (loadingMore) {
@@ -637,6 +698,12 @@ internal fun MobileCommentsSheet(
                     )
                 }
                 replyTarget?.let { target ->
+                    // 楼中楼回复时显示被回复的那条回复作者；直接回复主评论则用主评论作者。
+                    val mentionName = if (replyToId.isNotBlank()) {
+                        replies.firstOrNull { it.id == replyToId }?.author.orEmpty().ifBlank { "红果用户" }
+                    } else {
+                        target.author.ifBlank { "红果用户" }
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -644,7 +711,7 @@ internal fun MobileCommentsSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "回复 @${target.author.ifBlank { "红果用户" }}",
+                            "回复 @$mentionName",
                             color = MobileColors.Muted,
                             fontSize = 11.5.sp,
                             maxLines = 1,
@@ -658,7 +725,7 @@ internal fun MobileCommentsSheet(
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable { replyTarget = null }
+                                .clickable { replyTarget = null; replyToId = "" }
                                 .padding(horizontal = 6.dp, vertical = 3.dp),
                         )
                     }
@@ -696,10 +763,17 @@ internal fun MobileCommentsSheet(
                                 modifier = Modifier.weight(1f),
                                 decorationBox = { inner ->
                                     if (draft.isEmpty()) {
+                                        val mention = if (replyToId.isNotBlank()) {
+                                            replies.firstOrNull { it.id == replyToId }?.author.orEmpty().ifBlank { "红果用户" }
+                                        } else {
+                                            replyTarget?.author.orEmpty().ifBlank { "红果用户" }
+                                        }
                                         Text(
-                                            replyTarget?.let { "回复 @${it.author.ifBlank { "红果用户" }}…" } ?: "写下本集评论…",
+                                            if (replyTarget != null) "回复 @$mention…" else "写下本集评论…",
                                             color = MobileColors.Subtle,
                                             fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     inner()
@@ -770,6 +844,11 @@ private fun CommentRow(
     onToggleReplies: (() -> Unit)? = null,
     onLoadMoreReplies: (() -> Unit)? = null,
     onDeleteReply: ((OfficialComment) -> Unit)? = null,
+    onReplyToReply: ((OfficialComment) -> Unit)? = null,
+    /** 回复列表里每条回复的作者名，用于「回复 @xxx」提示；key=replyId。 */
+    replyAuthorOf: (String) -> String = { "" },
+    /** 当前正在回复的回复 id，用于高亮目标行。 */
+    activeReplyToId: String = "",
 ) {
     Row(
         Modifier
@@ -874,13 +953,16 @@ private fun CommentRow(
                     if (!repliesLoading && replies.isEmpty()) {
                         Text("还没有回复，来说一句吧", color = MobileColors.Muted, fontSize = 11.5.sp)
                     }
-                    replies.forEach { reply ->
-                        ReplyRow(
-                            reply = reply,
-                            deleting = deletingReplyId == reply.id,
-                            onDelete = if (reply.own && reply.id.isNotBlank() && onDeleteReply != null) {
-                                { onDeleteReply.invoke(reply) }
-                            } else null,
+                    // 还原成树后递归渲染：逐层缩进，层级一目了然。
+                    val replyTree = remember(replies) { buildReplyTree(replies) }
+                    replyTree.forEach { node ->
+                        ReplyNodeRow(
+                            node = node,
+                            replyAuthorOf = replyAuthorOf,
+                            deletingReplyId = deletingReplyId,
+                            onDeleteReply = onDeleteReply,
+                            onReplyToReply = onReplyToReply,
+                            activeReplyToId = activeReplyToId,
                         )
                     }
                     if (repliesHasMore && !repliesLoading && onLoadMoreReplies != null) {
@@ -916,13 +998,84 @@ private fun CommentRow(
     }
 }
 
+/**
+ * 递归渲染一个回复节点：左侧按层级缩进 + 细竖线，正文行 + 子回复。
+ * 层级缩进封顶，超过后靠「回复 @xxx」引用文字继续表达关系，避免正文被挤窄。
+ */
+@Composable
+private fun ReplyNodeRow(
+    node: ReplyNode,
+    replyAuthorOf: (String) -> String,
+    deletingReplyId: String?,
+    onDeleteReply: ((OfficialComment) -> Unit)?,
+    onReplyToReply: ((OfficialComment) -> Unit)?,
+    activeReplyToId: String,
+) {
+    val indent = (node.depth.coerceAtMost(MAX_REPLY_INDENT_DEPTH) * 12).dp
+    Row(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.width(indent))
+        if (node.depth > 0 && node.depth <= MAX_REPLY_INDENT_DEPTH) {
+            // 层级连线：让多层回复的从属关系一眼可见。
+            Box(
+                Modifier
+                    .width(1.5.dp)
+                    .heightIn(min = 28.dp)
+                    .background(MobileColors.Line)
+            )
+            Spacer(Modifier.width(7.dp))
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .padding(top = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ReplyRow(
+                reply = node.comment,
+                replyToAuthor = node.comment.replyToReplyId.let { rid ->
+                    if (rid.isBlank()) "" else replyAuthorOf(rid).ifBlank { "上一条回复" }
+                },
+                deleting = deletingReplyId == node.comment.id,
+                highlighted = activeReplyToId.isNotBlank() && activeReplyToId == node.comment.id,
+                onDelete = if (node.comment.own && node.comment.id.isNotBlank() && onDeleteReply != null) {
+                    { onDeleteReply.invoke(node.comment) }
+                } else null,
+                onReply = if (onReplyToReply != null) {
+                    { onReplyToReply.invoke(node.comment) }
+                } else null,
+            )
+            node.children.forEach { child ->
+                ReplyNodeRow(
+                    node = child,
+                    replyAuthorOf = replyAuthorOf,
+                    deletingReplyId = deletingReplyId,
+                    onDeleteReply = onDeleteReply,
+                    onReplyToReply = onReplyToReply,
+                    activeReplyToId = activeReplyToId,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ReplyRow(
     reply: OfficialComment,
+    replyToAuthor: String = "",
     deleting: Boolean = false,
+    highlighted: Boolean = false,
     onDelete: (() -> Unit)? = null,
+    onReply: (() -> Unit)? = null,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    val bg = if (highlighted) MobileColors.SoftAccent else Color.Transparent
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -952,23 +1105,52 @@ private fun ReplyRow(
                     Text(whenText, color = MobileColors.Subtle, fontSize = 10.sp)
                 }
             }
+            // 「回复 @xxx」单独一行，紧跟被回复者标注，层级关系明确。
+            if (replyToAuthor.isNotBlank()) {
+                Text(
+                    "回复 @$replyToAuthor",
+                    color = MobileColors.Muted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
                 reply.text,
                 color = MobileColors.Ink,
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,
             )
-        }
-        if (onDelete != null) {
-            Text(
-                if (deleting) "删除中" else "删除",
-                color = if (deleting) MobileColors.Subtle else MobileColors.Danger,
-                fontSize = 11.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = !deleting, onClick = onDelete)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
+            if (onReply != null || onDelete != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    if (onReply != null) {
+                        Text(
+                            "回复",
+                            color = MobileColors.AccentText,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onReply)
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (onDelete != null) {
+                        Text(
+                            if (deleting) "删除中" else "删除",
+                            color = if (deleting) MobileColors.Subtle else MobileColors.Danger,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !deleting, onClick = onDelete)
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -14,6 +14,9 @@ interface JsKeyValueStore {
     fun setSync(key: String, value: String) { set(key, value, null) }
     /** 同步删除并落盘：用于紧接着要 killProcess 的场景（apply 异步会丢）。 */
     fun removeSync(key: String) {}
+
+    /** 按前缀清除（下拉刷新穿透脚本侧缓存用）；默认空实现，保持二进制兼容。 */
+    fun removeByPrefix(prefix: String) {}
 }
 
 /** 进程内实现：单测与无 Context 场景使用，不持久化。 */
@@ -38,6 +41,10 @@ class InMemoryJsKeyValueStore : JsKeyValueStore {
         }
         val expiresAt = ttlMillis?.takeIf { it > 0 }?.let { System.currentTimeMillis() + it }
         map[key] = Entry(value, expiresAt)
+    }
+
+    override fun removeByPrefix(prefix: String) {
+        map.keys.removeIf { it.startsWith(prefix) }
     }
 }
 
@@ -82,6 +89,18 @@ class SharedPrefsJsKeyValueStore(context: Context, name: String = "hongguo-js-kv
 
     override fun removeSync(key: String) {
         prefs.edit().remove(key).remove(expiryKey(key)).commit()
+    }
+
+    override fun removeByPrefix(prefix: String) {
+        val editor = prefs.edit()
+        var changed = false
+        for (key in prefs.all.keys) {
+            if (key.startsWith(prefix) || key.startsWith(prefix + "__expiry")) {
+                editor.remove(key)
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
     }
 
     private fun expiryKey(key: String) = "${key}__expiry"

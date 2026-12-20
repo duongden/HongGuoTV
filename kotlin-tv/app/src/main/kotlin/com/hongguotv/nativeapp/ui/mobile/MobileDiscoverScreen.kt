@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Leaderboard
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.Icon
@@ -62,8 +63,12 @@ import com.hongguotv.nativeapp.ui.components.badgeEpisodeCount
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 
-/** 剧种标签：去掉「找剧」综合，只保留真人剧/漫剧/AI剧，默认真人剧。 */
-internal val DiscoverGenres: List<Pair<ContentType, String>> = listOf(
+/**
+ * 剧场频道标签：综合（官方 bookmall 找剧首页流，用 null 表示）+ 真人剧/漫剧/AI剧（landpage 筛选流）。
+ * 默认「综合」。综合走 catalogPage 空分类，与剧种筛选、选剧页是三套不同接口。
+ */
+internal val DiscoverGenres: List<Pair<ContentType?, String>> = listOf(
+    null to "综合",
     ContentType.SHORT to "真人剧",
     ContentType.COMIC to "漫剧",
     ContentType.AI to "AI 剧",
@@ -84,10 +89,10 @@ fun MobileDiscoverScreen(
     val gridState = rememberLazyGridState()
 
     LaunchedEffect(Unit) {
-        // 去掉「找剧」后剧场只按剧种展示：进入时若残留综合态（之前点过找剧），
-        // 或列表为空，一律以「真人剧」为默认频道。
-        if (theater.comprehensive || (theater.items.isEmpty() && !theater.loading)) {
-            vm.loadTheater(ContentType.SHORT)
+        // 剧场默认进「综合」（官方找剧首页流）。只有列表为空（首次进入）时才加载；
+        // 切 tab 离开再回来若已有列表则保留用户上次所在频道。
+        if (theater.items.isEmpty() && !theater.loading) {
+            vm.loadTheater(null, comprehensive = true)
         }
     }
     val nearEnd by remember {
@@ -122,32 +127,57 @@ fun MobileDiscoverScreen(
                     ) {
                         Row(
                             Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
                             verticalAlignment = Alignment.Bottom,
                         ) {
                             DiscoverGenres.forEach { (type, label) ->
-                                val selected = !theater.comprehensive && type == theater.type
+                                val selected = if (type == null) theater.comprehensive
+                                               else !theater.comprehensive && type == theater.type
                                 DiscoverGenreTab(
                                     label = label,
                                     selected = selected,
                                     onClick = {
-                                        if (!selected) vm.loadTheater(type)
+                                        if (!selected) {
+                                            if (type == null) vm.loadTheater(null, comprehensive = true)
+                                            else vm.loadTheater(type)
+                                        }
                                     },
                                 )
                             }
                         }
                         Row(
-                            Modifier
-                                .height(38.dp)
-                                .clip(CircleShape)
-                                .background(MobileColors.Cream)
-                                .clickable(onClick = onSearch)
-                                .padding(horizontal = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Rounded.Search, "搜索", tint = MobileColors.Muted, modifier = Modifier.size(16.dp))
-                            Text("搜索", color = MobileColors.Muted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Row(
+                                Modifier
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MobileColors.Cream)
+                                    .clickable(onClick = onSearch)
+                                    .padding(horizontal = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Rounded.Search, "搜索", tint = MobileColors.Muted, modifier = Modifier.size(16.dp))
+                                Text("搜索", color = MobileColors.Muted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                            // 下拉/点击刷新：穿透脚本侧 45s 缓存，重新拉当前 tab 首屏。
+                            Box(
+                                Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MobileColors.Cream)
+                                    .clickable(enabled = !theater.loading, onClick = { vm.refreshTheater() }),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    "刷新剧场",
+                                    tint = if (theater.loading) MobileColors.Accent else MobileColors.Muted,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                         }
                     }
                     // 切剧种时旧列表还在、新数据没回来：扫动光带给即时反馈（对齐 TV 端 LoadingSweep）。
@@ -254,13 +284,13 @@ private fun DiscoverGenreTab(
     Text(
         label,
         color = color,
-        fontSize = (16f + 8f * emphasis).sp,
-        fontWeight = if (selected) FontWeight.Black else FontWeight.Medium,
+        fontSize = (13f + 3f * emphasis).sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
         maxLines = 1,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(start = 2.dp, end = 2.dp, top = 4.dp, bottom = 2.dp),
+            .padding(start = 1.dp, end = 1.dp, top = 4.dp, bottom = 2.dp),
     )
 }
 

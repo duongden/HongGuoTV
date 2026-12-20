@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -853,7 +854,9 @@ private fun ReservationGrid(
             } else {
                 entry.publishText.ifBlank { "待公布上线时间" }
             }
-            Box {
+            BoxWithConstraints {
+                // 状态牌按海报卡实测宽度自适应，与卡内自有角标同一口径。
+                val spec = badgeSpecFor(maxWidth)
                 MobilePosterCard(
                     series = entry.series,
                     onClick = { if (manageMode) onToggleSelect(id) else onDetail(entry.series) },
@@ -863,7 +866,11 @@ private fun ReservationGrid(
                     compact = true,
                 )
                 // 左上角状态牌：未上线「已预约」、已上线「已上线」，两种状态位置和尺寸一致。
-                ReservationStateTag(entry.online, Modifier.align(Alignment.TopStart).padding(4.5.dp))
+                ReservationStateTag(
+                    entry.online,
+                    Modifier.align(Alignment.TopStart).padding(spec.inset),
+                    spec = spec,
+                )
                 if (manageMode) {
                     SelectMarker(selected, Modifier.align(Alignment.TopEnd).padding(4.5.dp))
                 }

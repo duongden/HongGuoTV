@@ -2,6 +2,7 @@
 package com.hongguotv.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -268,6 +269,25 @@ class Mp4MergeTest {
     }
 
     @Test
+    fun hvcCFrameRateAndArrayCountDiffCollapsesToSameGroup() {
+        // 减少合并产物分组：avgFrameRate(byte19-20)、时间层标志(byte21 高6位)、numOfArrays(byte22)
+        // 都是逐集变化的元数据，不能因此把同画质拆成多组；但 lengthSizeMinusOne(byte21 低2位)
+        // 和真正的规格字节(byte0-11/13-18)必须保留，否则会误合并真正不兼容的编码。
+        val base = byteArrayOf(1,1,96,0,0,0,0,0,0,0,0,0,186.toByte(),240.toByte(),0,252.toByte(),253.toByte(),248.toByte(),248.toByte(),0,0,23,4)
+        val epA = base.clone().also { it[19]=0; it[20]=0; it[21]=23; it[22]=4 }
+        val epB = base.clone().also { it[19]=30; it[20]=1; it[21]=175.toByte(); it[22]=3 } // 帧率/时间层/数组数不同，lengthSize 同为3
+        val ka = Mp4Merge.canonicalVideoConfig("hvcC", epA)
+        val kb = Mp4Merge.canonicalVideoConfig("hvcC", epB)
+        assertTrue("帧率/数组数差异应归一为同组", ka.contentEquals(kb))
+        // lengthSizeMinusOne 不同（低2位 3 vs 2）：必须判为不同组
+        val epC = base.clone().also { it[21]=22 }
+        assertFalse("lengthSize 不同不能归一", ka.contentEquals(Mp4Merge.canonicalVideoConfig("hvcC", epC)))
+        // 真正的编码规格不同（byte2=profile 兼容标志）：必须判为不同组
+        val epD = base.clone().also { it[2]=97 }
+        assertFalse("编码规格不同不能归一", ka.contentEquals(Mp4Merge.canonicalVideoConfig("hvcC", epD)))
+    }
+
+    @Test
     fun hvcCDifferentLevelMerges() {
         // level=186 与 level=90 仅是能力上限标签不同，真实解码参数一致，规范化后应同组。
         val fixed186 = byteArrayOf(1,1,96,0,0,0,0,0,0,0,0,0,186.toByte(),240.toByte(),0,252.toByte(),253.toByte(),248.toByte(),248.toByte(),0,0,23,4)
@@ -355,6 +375,61 @@ class Mp4MergeTest {
             Mp4Merge.canonicalResolutionKey(1920, 1080), // 16:9
             Mp4Merge.canonicalResolutionKey(2560, 1080), // 21:9
         )
+    }
+
+    /**
+     * 用 ffprobe 读取音轨所有包的 dts（解码时间戳），返回是否单调递增、包数、回退次数。
+     *
+     * 这是「越到后面越音画不同步」的回归检测：旧的多段 elst 方案会让播放器在集边界
+     * 把音频时间戳回退（实测 dts 从 44032 跳回 0、音轨包从 135 变 221），正确方案下
+     * audio dts 必须全程单调、包数 = 每集样本数之和。
+     */
+    private data class AudioTs(val count: Int, val regressions: Int, val first: Long, val last: Long)
+
+    private fun probeAudioTimestamps(file: File): AudioTs {
+        val ffprobe = ffmpeg!!.replace("ffmpeg", "ffprobe")
+        val process = ProcessBuilder(
+            ffprobe, "-v", "error", "-select_streams", "a",
+            "-show_packets", "-show_entries", "packet=dts", "-of", "csv=p=0", file.absolutePath,
+        ).redirectErrorStream(true).start()
+        val lines = process.inputStream.bufferedReader().readLines().mapNotNull { it.trim().toLongOrNull() }
+        process.waitFor()
+        if (lines.isEmpty()) return AudioTs(0, -1, 0L, 0L)
+        var reg = 0
+        for (i in 1 until lines.size) if (lines[i] < lines[i - 1]) reg++
+        return AudioTs(lines.size, reg, lines.first(), lines.last())
+    }
+
+    @Test
+    fun mergedAudioTimelineIsMonotonicForAvSync() {
+        requireFfmpeg()
+        val dir = Files.createTempDirectory("mp4merge-avsync").toFile()
+        try {
+            // 每集带 AAC priming（首样本 1024）+ B 帧重排，单集 elst 各有一段跳过开头延迟。
+            // 合并后音轨时间戳必须单调递增（无集边界回退），否则越到后面越音画不同步。
+            val eps = listOf(
+                makeEpisode(dir, "e1.mp4", 1.0, videoEncoder = "mpeg4", extraVideoArgs = listOf("-bf", "2"), freq = 440),
+                makeEpisode(dir, "e2.mp4", 1.0, videoEncoder = "mpeg4", extraVideoArgs = listOf("-bf", "2"), freq = 660),
+                makeEpisode(dir, "e3.mp4", 1.0, videoEncoder = "mpeg4", extraVideoArgs = listOf("-bf", "2"), freq = 880),
+            )
+            val infos = eps.mapIndexed { i, f -> Mp4Merge.probe("第${i + 1}集") { FileMergeSource(f) } }
+            assertEquals(infos[0].signatureKey(), infos[1].signatureKey())
+            val outFile = File(dir, "merged.mp4")
+            outFile.outputStream().use { os ->
+                Mp4Merge.merge(eps.mapIndexed { i, f -> MergeInput(infos[i]) { FileMergeSource(f) } }, os)
+            }
+            val dur = probeDuration(outFile)
+            assertTrue("合并总时长异常：$dur", dur in 2.7..3.3)
+            decodeClean(outFile)
+            // 关键断言：合并后音轨 dts 全程单调、无回退。多段 elst 方案此处会失败：
+            // 集边界 dts 回退（regressions > 0），且包数膨胀（priming 段被重复解码）。
+            val ts = probeAudioTimestamps(outFile)
+            assertTrue("音轨时间戳应单调递增，实际回退 ${ts.regressions} 次（包数 ${ts.count}）", ts.regressions == 0)
+            // 3 集每集约 45 个 AAC 帧，合并后音轨包数应 ≈135，而不是膨胀到 220+。
+            assertTrue("音轨包数异常（${ts.count}），疑似 priming 段被重复解码", ts.count in 120..150)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

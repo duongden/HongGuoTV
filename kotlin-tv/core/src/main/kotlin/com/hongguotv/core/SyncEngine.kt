@@ -148,7 +148,10 @@ object SyncEngine {
             // 云端收藏接口不下发剧种/tags（脚本条目只有 id/标题/封面），只能落成默认 SHORT。
             // 两边都有时保留本机的剧种与题材元数据，避免同步把漫剧/AI 剧刷成真人剧。
             mergedFav[id] = mergeSeriesMeta(cf.series, localFavById[id])
-            downloadedFav++ // 云端带来的一条（含两边都有的，计数按云端贡献）
+            // 只有云端有、本机确实没有的才算「下载」——两边都有的那条本机早就有，
+            // 再计入会让「已同步 · 下载 N 条」恒等于云端收藏总数（几百条），
+            // totalChanges 也永远 >0，用户永远看不到「已是最新」。
+            if (id !in localFavById) downloadedFav++
         }
         localFavAlive.forEach { (id, series) ->
             if (mergedFav.containsKey(id)) return@forEach
@@ -266,8 +269,15 @@ object SyncEngine {
         episodeIndex = episodeIndex,
         position = position,
         duration = duration,
-        // 云端没有 completed 概念：与本地同一套「片尾余量」判据，口径不会再分叉。
-        completed = WatchState.isFinished(position, duration),
+        // 云端没有 completed 字段，且官方 read_history/list 的 current_play_position 是「当前集
+        // 播放位置」（看完归零）、duration 是「整剧累计时长」（几百万 ms），两者语义与本地
+        // 「单集位置/单集时长」不同，单纯靠 isFinished(position,duration) 判不出看完——
+        // 实测官方 APP 已看完的 110 条到这里全被判成未看完，本机只剩 1 条。
+        // 官方是以「看到最后一集」(vid_index>=episode_cnt) 认定已看完的，这里对齐同一口径：
+        // episodeIndex 是 0-based（见 mapProgress），>= 最后一集即视为整部看完。
+        // 位置/时长的片尾余量判据仍保留，兼容历史/别的设备写来的单集口径进度。
+        completed = WatchState.isFinished(position, duration) ||
+            (episodeCount > 0 && episodeIndex >= episodeCount - 1),
         updatedAt = updatedAt,
         // 云端进度自带总集数，下行时带上，海报卡才能显示「共 N 集」。
         episodeCount = episodeCount,

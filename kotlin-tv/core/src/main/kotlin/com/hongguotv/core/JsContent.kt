@@ -19,6 +19,16 @@ interface JsContentGateway {
     fun home(page: Int, type: ContentType): CatalogPage
 
     /**
+     * 剧场「综合」流：官方 bookmall 找剧首页（catalogPage 的空分类），不按剧种过滤。
+     * 与 [home] 的剧种分类流、[theater] 的 landpage 筛选流是三套不同接口。
+     * 默认实现回退到真人剧，保证旧实现/测试 mock 不破坏。
+     */
+    fun homeComprehensive(page: Int): CatalogPage = home(page, ContentType.SHORT)
+
+    /** 清除宿主侧「综合」流缓存（下拉刷新穿透用）；默认空实现。 */
+    fun clearComprehensiveCache() {}
+
+    /**
      * 搜索。[type] 为 null 时是官方统一搜索（综合结果）；
      * 短剧/漫剧由官方响应里的 content_type 过滤（1004=短剧，1=漫剧）。
      */

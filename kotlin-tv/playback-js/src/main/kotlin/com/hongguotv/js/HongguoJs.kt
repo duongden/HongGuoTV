@@ -20,6 +20,8 @@ import java.io.File
  */
 class HongguoJs private constructor(
     private val runner: JsScriptRunner,
+    /** 脚本侧 KV 缓存（host.cacheGet/cacheSet）；下拉刷新时按前缀清除。 */
+    private val store: JsKeyValueStore,
     /** 当前脚本 sha256 前 16 位，用于字节码缓存键与诊断。 */
     val scriptDigest: String,
     /** 当前脚本完整 sha256，用于与远端清单比对。 */
@@ -37,6 +39,9 @@ class HongguoJs private constructor(
         val scope = RequestScope.currentScope() ?: RequestScope()
         return scope.runSuspending { runner.call(function, argsJson) }
     }
+
+    /** 清除脚本侧 KV 缓存中指定前缀的条目（下拉刷新穿透 45s 缓存用）。 */
+    fun clearScriptCachePrefix(prefix: String) = store.removeByPrefix(prefix)
 
     companion object {
         private const val UPDATE_DIR = "hongguo-js"
@@ -66,6 +71,7 @@ class HongguoJs private constructor(
             )
             return HongguoJs(
                 runner = runner,
+                store = store,
                 scriptDigest = runner.scriptDigest(),
                 contentDigest = loaded.digest,
                 fromUpdate = loaded.fromUpdate,

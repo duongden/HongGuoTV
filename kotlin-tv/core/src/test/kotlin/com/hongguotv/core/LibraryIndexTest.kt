@@ -44,7 +44,9 @@ class LibraryIndexTest {
     }
 
     @Test fun `history and favorite eviction remove corresponding indexes`() {
-        val state = LibraryIndex(data(), (1..500).associate { "$it" to FavoriteUpdate(81, 80, 1) })
+        // 用旧的 500/200 上限验证淘汰语义本身；生产默认上限已提到 5000（见 companion 注释）。
+        val state = LibraryIndex(data(), (1..500).associate { "$it" to FavoriteUpdate(81, 80, 1) },
+            maxFavorites = 500, maxHistory = 200)
         assertEquals(500, state.updatedFavorites())
         state.save(progress(201, updated = 1000))
         assertEquals(200, state.history().size)
@@ -127,5 +129,18 @@ class LibraryIndexTest {
         val restored = LibraryDisk.decode(values)
         assertEquals(mapOf("1" to "追剧"), restored.groupsSnapshot())
         assertEquals(emptyMap<String, String>(), LibraryDisk.decode(mapOf("favoriteGroups" to "bad")).groupsSnapshot())
+    }
+
+    @Test fun `cloud full history is stored without truncation so resync reports no downloads`() {
+        // 回归：真实账号云端历史 862 条（2026-12 实测）。旧的 200 上限会截成 200，
+        // 下一轮同步把剩下 662 条判成「云端有本机无」，「下载 662 条」永远降不下来。
+        val cloud = (1..862).map { progress(it, updated = it.toLong()) }
+        val state = LibraryIndex(BackupData(emptyList(), emptyList(), emptySet(), emptyList(), BackupSettings(720, 1.5f, false, VideoFrameMode.FIT)))
+        assertTrue(state.replaceHistory(cloud))
+        assertEquals(862, state.history().size)
+        assertNotNull(state.progress("1"))
+        assertNotNull(state.progress("862"))
+        // 第二轮：同一份云端全集写回，内容无变化 → replaceHistory 返回 false → 不落盘、不刷 UI。
+        assertFalse(state.replaceHistory(cloud))
     }
 }

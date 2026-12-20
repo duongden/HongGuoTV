@@ -3,6 +3,7 @@ package com.hongguotv.nativeapp.ui.mobile
 
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.view.WindowManager
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
@@ -305,11 +306,17 @@ fun MobilePlayerScreen(
     }
 
     // 进入播放页放开方向（跟随系统自动旋转）；退出恢复应用默认竖屏。
+    // 同时保持屏幕常亮：手机端窗口默认不设 FLAG_KEEP_SCREEN_ON（休眠交给系统），
+    // 但播放时若按系统超时息屏，视频还在放、声音还在响，用户体验很差。进播放页加锁、退出解锁。
     DisposableEffect(activity) {
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        runCatching { activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            runCatching { activity?.window?.attributes = activity.window.attributes.apply { screenBrightness = -1f } }
+            runCatching {
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                activity?.window?.attributes = activity.window.attributes.apply { screenBrightness = -1f }
+            }
         }
     }
 

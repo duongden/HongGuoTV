@@ -48,7 +48,23 @@ class SyncEngineTest {
         assertEquals(setOf("1", "2", "3"), r.mergedFavorites.map { it.id }.toSet())
         assertEquals(1, r.uploadedFavorites)
         assertEquals(listOf("3"), r.favoritesToUpload.map { it.id })
-        assertEquals(2, r.downloadedFavorites)
+        // 只有 id=1 是云端有、本机没有的真正新增；id=2 两边都有，不算下载。
+        assertEquals(1, r.downloadedFavorites)
+    }
+
+    @Test fun `MERGE 两边收藏完全重合时下载上传都为 0`() {
+        // 回归：过去 downloadedFav 对每条云端收藏都 +1，导致本机早就有全部收藏时
+        // 仍显示「下载 800 条」，且 totalChanges 恒 >0 永远显示不出「已是最新」。
+        val r = SyncEngine.merge(
+            input(
+                SyncMode.MERGE,
+                cloudFav = listOf(cloudFav(1), cloudFav(2), cloudFav(3)),
+                localFav = listOf(series(1), series(2), series(3)),
+            )
+        )
+        assertEquals(0, r.downloadedFavorites)
+        assertEquals(0, r.uploadedFavorites)
+        assertEquals(0, r.totalChanges)
     }
 
     @Test fun `MERGE 历史按更新时间取新`() {
@@ -163,6 +179,47 @@ class SyncEngineTest {
         // 同时要补传一次，否则云端永远停在 0。
         assertEquals(1, r.uploadedHistory)
         assertEquals(60_000L, r.progressToUpload.single().position)
+    }
+
+    @Test fun `云端看到最后一集的记录判为整部已看完`() {
+        // 官方 read_history/list 的 current_play_position 是「当前集位置」（看完归零），
+        // duration 是「整剧累计时长」；官方以 vid_index>=episode_cnt 认定已看完。
+        // 这类记录下行时若只按 isFinished(position,duration) 判，会全被当成未看完：
+        // 实测用户账号 110 条已看完只剩 1 条。这里验证用集数补判后能正确恢复。
+        val cloudLastEpisode = CloudProgress(series(9), "1009", 23, 0L, 8_000_000L, 900, episodeCount = 24)
+        val r = SyncEngine.merge(
+            input(
+                SyncMode.CLOUD_WINS,
+                cloudHist = listOf(cloudLastEpisode),
+            )
+        )
+        val got = r.mergedHistory.single()
+        assertTrue("看到最后一集应判 completed", got.completed)
+        assertTrue("应判为整部已看完", WatchState.isSeriesFinished(got))
+
+        // 反面：中间集（第 5 集）即使 position=0 也不能判整部看完。
+        val cloudMidEpisode = CloudProgress(series(10), "1010", 4, 0L, 8_000_000L, 900, episodeCount = 24)
+        val r2 = SyncEngine.merge(input(SyncMode.CLOUD_WINS, cloudHist = listOf(cloudMidEpisode)))
+        assertFalse("中间集不应判 completed", r2.mergedHistory.single().completed)
+        assertFalse("中间集不应判整部已看完", WatchState.isSeriesFinished(r2.mergedHistory.single()))
+
+        // episodeCount 未知（=0）时不靠集数补判，退回位置判据，避免误伤。
+        val cloudNoCount = CloudProgress(series(11), "1011", 23, 0L, 8_000_000L, 900, episodeCount = 0)
+        val r3 = SyncEngine.merge(input(SyncMode.CLOUD_WINS, cloudHist = listOf(cloudNoCount)))
+        assertFalse("无总集数时不靠集数补判", r3.mergedHistory.single().completed)
+    }
+
+    @Test fun `本机已有云端历史全集时下载数归零`() {
+        // 回归：云端 862 条历史，上一轮已全部落到本机（上限提到 5000 后）。
+        // 第二轮的 merge 必须识别为「两边都有且 updatedAt 相同」，下载/上传/变更全为 0，
+        // 界面才能显示「已是最新」，而不是永远「下载 662 条」。
+        val cloud = (1..862).map { cloudProgress(it, 100, it.toLong()) }
+        val local = (1..862).map { localProgress(it, 100, it.toLong()) }
+        val r = SyncEngine.merge(input(SyncMode.MERGE, cloudHist = cloud, localHist = local))
+        assertEquals(0, r.downloadedHistory)
+        assertEquals(0, r.uploadedHistory)
+        assertEquals(0, r.totalChanges)
+        assertEquals(862, r.mergedHistory.size)
     }
 
     @Test fun `墓碑编解码往返`() {

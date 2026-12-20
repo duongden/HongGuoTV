@@ -124,7 +124,10 @@ internal object PlaybackDiagnostics {
         // 或首帧未就绪时点按钮，事件会被丢弃、无法定位「点了没反应」。这类事件写固定文件。
         // MINE_UI 必须在此白名单内：它就是为定位「我的页历史/收藏/预约/缓存分区点不动」加的埋点，
         // 若漏加会被静默丢弃，日志里永远看不到分区点击 → 无法判断点击是否到达，形成诊断盲区。
+        // SYNC_UPSTREAM* 也要无会话落盘：同步队列在播放页之外（账号页/我的页）触发，
+        // 没有活跃播放会话时若被丢弃，就无法定位「删除/收藏点了云端没反应」到底有没有入队/发送。
         val uiEvent = name == "COMMENT_UI" || name == "ACCOUNT_UI" || name == "MINE_UI"
+            || name == "SYNC_UPSTREAM" || name == "SYNC_UPSTREAM_OK" || name == "SYNC_UPSTREAM_FAIL"
         val file = sessionFile ?: if (uiEvent) {
             val dir = File(context.filesDir, "playback-diagnostics")
             if (!dir.exists()) dir.mkdirs()

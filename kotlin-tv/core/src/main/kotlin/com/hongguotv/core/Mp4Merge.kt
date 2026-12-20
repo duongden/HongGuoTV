@@ -264,8 +264,17 @@ object Mp4Merge {
                     // 但只是时间基不同，帧时长等价，可直接重采样进同一时间轴。
                     val trackDstTs = m.template.timescale.coerceAtLeast(1L)
                     val trackSrcTs = tbl.timescale.coerceAtLeast(1L)
+                    // 音轨：从 stts 首样本扣掉 priming（AAC encoder delay），让样本时间轴
+                    // 在无 edit list 的情况下也天然对齐。不这么做而依赖多段 elst 跳过 priming，
+                    // 播放器对多段 elst 处理有兼容问题：后续集时间戳回退 → 越到后面越音画不同步。
+                    // 视轨 priming 是 B 帧 composition 延迟（ctts 已表达），不能裁样本，保持原样。
+                    val (srcCounts, srcDeltas) = if (tbl.primingTicks > 0L && tbl.sttsCounts.isNotEmpty()) {
+                        trimFirstSampleDelta(tbl.sttsCounts, tbl.sttsDeltas, tbl.primingTicks)
+                    } else {
+                        tbl.sttsCounts to tbl.sttsDeltas
+                    }
                     val scaledTicks = appendScaledStts(
-                        m, tbl.sttsCounts, tbl.sttsDeltas, trackSrcTs, trackDstTs,
+                        m, srcCounts, srcDeltas, trackSrcTs, trackDstTs,
                     )
 
                     // ctts
@@ -341,7 +350,6 @@ object Mp4Merge {
         val newMovieDuration = ticksToTimescale(primaryTrack.totalDurationTicks, primaryTrack.template.timescale, movieTimescale)
         val mvhd = moovNode.requireChild("mvhd")
         mvhd.writeDuration(16, 24, newMovieDuration)
-        val oldMovieDuration = template.movieDuration
         val trackNodes = moovNode.requireChildren("trak")
         if (trackNodes.size != trackCount) throw IOException("moov 轨道数量异常")
         for (t in 0 until trackCount) {
@@ -352,8 +360,15 @@ object Mp4Merge {
             trak.requireChild("tkhd").writeDuration(20, 28, movieDur)
             val mdhd = trak.requirePath("mdia", "mdhd")
             mdhd.writeDuration(16, 24, m.totalDurationTicks)
-            // 首集 edit list 的整段时长同步改成新总时长，否则部分播放器会按旧 segment_duration 截断。
-            trak.child("edts")?.let { updateEditListDuration(it, oldMovieDuration, newMovieDuration) }
+            // edit list：单段。音轨 priming 已在 stts 首样本层裁掉，媒体时间轴天然连续，
+            // media_time=0；视轨首帧仍有 B 帧 composition 延迟（ctts offset），保留首集
+            // 的 media_time 把它对齐到 presentation 0。绝不再用多段 elst 逐集跳 priming——
+            // 播放器对多段 elst 处理有兼容问题，会让后续集时间戳回退（音画逐集漂移）。
+            val edtsNode = trak.child("edts")
+            if (edtsNode != null) {
+                val elstMediaTime = if (tbl.handler == "soun") 0L else tbl.primingTicks
+                rebuildEditList(edtsNode, movieDur, elstMediaTime)
+            }
             val stbl = trak.requirePath("mdia", "minf", "stbl")
             rebuildStbl(stbl, m, cttsPlan[t], useCo64)
         }
@@ -395,6 +410,54 @@ object Mp4Merge {
         var totalSamples = 0L
         var chunkBase = 0L
         var totalDurationTicks = 0L
+    }
+
+    /**
+     * 从 stts 的第一个样本里扣掉 [trimTicks]（本轨 timescale），返回新的 counts/deltas。
+     *
+     * 音轨首样本是 AAC encoder delay（priming），单集靠 elst media_time 跳过它；合并后
+     * 不能再用多段 elst 逐个跳过（播放器兼容问题），因此直接在样本时长层面把它变成 0：
+     * 把首个 run 拆成 (1, delta-trim) + (count-1, delta)，样本数不变，stsz/stsc/stco 无需改。
+     * 若 trim 覆盖不止第一个样本（罕见），逐个扣减直到扣完。
+     */
+    private fun trimFirstSampleDelta(
+        counts: LongArray,
+        deltas: LongArray,
+        trimTicks: Long,
+    ): Pair<LongArray, LongArray> {
+        if (trimTicks <= 0L || counts.isEmpty()) return counts to deltas
+        var remaining = trimTicks
+        val outC = ArrayList<Long>(counts.size + 2)
+        val outD = ArrayList<Long>(deltas.size + 2)
+        var i = 0
+        // 每个样本 delta 至少保留 1 tick，否则 dts 非严格递增，ffmpeg/播放器会报
+        // "non monotonically increasing dts" 并可能丢帧。所以每个样本最多能裁 (d-1) ticks。
+        while (i < counts.size && remaining > 0L) {
+            val c = counts[i]
+            val d = deltas[i]
+            if (c <= 0L || d <= 1L) { outC.add(c); outD.add(d); i++; continue }
+            val perSample = d - 1L
+            val canTrim = remaining / perSample
+            if (canTrim >= c) {
+                // 整个 run 都裁到每样本 1 tick
+                outC.add(c); outD.add(1L)
+                remaining -= c * perSample
+            } else {
+                // 前 canTrim 个裁到 1 tick，第 canTrim+1 个裁掉 partial，其余原样。
+                if (canTrim > 0L) { outC.add(canTrim); outD.add(1L) }
+                val left = c - canTrim
+                val partial = remaining - canTrim * perSample // 0 until perSample
+                outC.add(1L); outD.add((d - partial).coerceAtLeast(1L))
+                if (left > 1L) { outC.add(left - 1L); outD.add(d) }
+                remaining = 0L
+            }
+            i++
+        }
+        // 剩余未处理的 run 原样保留
+        while (i < counts.size) {
+            outC.add(counts[i]); outD.add(deltas[i]); i++
+        }
+        return outC.toLongArray() to outD.toLongArray()
     }
 
     /**
@@ -552,35 +615,34 @@ object Mp4Merge {
         return out.toByteArray()
     }
 
-    /** 更新 edit list 中代表整段片长的 segment_duration（仅当它原本等于首集总时长）。 */
-    private fun updateEditListDuration(edts: MNode, oldDuration: Long, newDuration: Long) {
-        if (oldDuration <= 0L || oldDuration == newDuration) return
-        val elst = edts.child("elst") ?: return
-        val p = elst.payload ?: return
-        if (p.size < 8) return
-        val version = p[0].toInt() and 0xFF
-        val count = p.u32be(4)
-        var pos = 8
-        var i = 0L
-        while (i < count && pos < p.size) {
-            if (version == 1) {
-                if (pos + 16 > p.size) break
-                val dur = p.u64be(pos)
-                if (durMatchesOld(dur, oldDuration)) p.putU64(pos, newDuration)
-                pos += 8 + 8 + 4
-            } else {
-                if (pos + 8 > p.size) break
-                val dur = p.u32be(pos)
-                if (durMatchesOld(dur, oldDuration)) p.putU32(pos, newDuration)
-                pos += 4 + 4 + 4
-            }
-            i++
+    /**
+     * 重建 edit list 为单段，覆盖整条合并轨。
+     *
+     * 多段 elst（每集一段跳过 priming）在ffmpeg/ExoPlayer/部分系统解码器上有兼容问题：
+     * 它们按 media_time 在媒体时间轴定位后又叠加段偏移，导致后续集时间戳回退、重复解码
+     * （实测音频包 135→221、集边界 dts 从 44032 跳回 0），表现为「越到后面越音画不同步」。
+     * 因此改为：音轨在 stts 首样本层裁掉 priming（见 trimFirstSampleDelta），媒体时间轴
+     * 天然连续，elst 单段 media_time=0；视轨保留首帧 B 帧延迟，单段 media_time=首集 priming。
+     * 用 version 1（64 位）避免长剧总时长溢出 32 位。
+     */
+    private fun rebuildEditList(edts: MNode, segmentDuration: Long, mediaTime: Long) {
+        val out = ByteArrayOutputStream(8 + 20)
+        out.write(1) // version 1
+        out.write(0); out.write(0); out.write(0) // flags
+        out.writeU32(1L) // 单段
+        out.writeU64(segmentDuration) // segment_duration，movie timescale
+        out.writeU64(mediaTime)       // media_time，本轨 timescale，有符号
+        // media_rate 16.16 定点 1.0 = 0x00010000。
+        out.write(0); out.write(1); out.write(0); out.write(0)
+        val payload = out.toByteArray()
+        // 替换 edts 下的 elst 节点（改变长度，不能原地改 payload）。
+        val children = edts.children ?: return
+        val idx = children.indexOfFirst { it.type == "elst" }
+        if (idx >= 0) {
+            children[idx] = MNode("elst", payload, null)
+        } else {
+            children.add(MNode("elst", payload, null))
         }
-    }
-
-    private fun durMatchesOld(dur: Long, old: Long): Boolean {
-        val tolerance = maxOf(1L, old / 20)
-        return Math.abs(dur - old) <= tolerance
     }
 
     // ------------------------------------------------------------ 解析
@@ -694,12 +756,29 @@ object Mp4Merge {
         val stscSpc: IntArray,
         val stscDesc: IntArray,
         val syncSamples: IntArray?,
+        /**
+         * edit list（elst）的全部有效段。单集 MP4 通常用一段 edit 跳过开头 priming：
+         * 音轨跳过 AAC encoder delay（如 1024 samples），视轨跳过 B 帧重排延迟（如 512 ticks）。
+         * 合并后必须为每集/每个源各生成一段并把 media_time 平移到合并轨，否则只有首集的
+         * 延迟被跳过，后续逐集累积偏移 → 音画不同步。合并产物作为源时本身已有多段，需全部保留。
+         */
+        val edits: List<EditEntry> = emptyList(),
+        /**
+         * 音轨开头 priming（本轨 timescale，来自 elst 第一段 media_time）。合并时把它
+         * 从 stts 首样本的 delta 里扣掉，让样本时间轴天然连续；否则若靠多段 elst 跳过，
+         * 播放器（ExoPlayer/系统解码器）对多段 elst 处理有兼容问题，后续集时间戳会回退，
+         * 表现为「越到后面越音画不同步」。视轨 priming 是 B 帧 composition 延迟，不能裁样本。
+         */
+        val primingTicks: Long = 0L,
     ) {
         val durationTicks: Long =
             (0 until sttsCounts.size).sumOf { sttsCounts[it] * sttsDeltas[it] }
         val dataBytes: Long = sampleSizes.sumOf { it.toLong() }
         fun signature() = Mp4TrackSignature(handler, timescale, config)
     }
+
+    /** 一段 edit list：段时长（movie timescale）、media 起点（本轨 timescale）、播放速率（16.16）。 */
+    private data class EditEntry(val segmentDuration: Long, val mediaTime: Long, val rate: Long)
 
     /**
      * 显示尺寸的签名归一化：抹平同一画质下 1920 vs 1924 这类几像素的显示宽/高浮动。
@@ -747,18 +826,37 @@ object Mp4Merge {
      */
     internal fun canonicalVideoConfig(type: String, payload: ByteArray): ByteArray = when (type) {
         "hvcC" -> {
-            // 前 23 字节覆盖 profile/兼容/约束/色度/位深/帧率/数组数。
-            // byte12=general_level_idc：level 只是"解码能力上限"声明，不参与像素解码；
-            // 同分辨率下不同 level 的真实解码参数（参考帧数/熵编码/profile）实测完全一致，
-            // 屏蔽后可把同画质整剧压到 1 组。真正的规格差异（分辨率/色度/位深）仍保留。
+            // HEVCDecoderConfigurationRecord 固定头 23 字节。按字节含义规范化，
+            // 只保留「决定跨集能否共用同一套 SPS/PPS 解码」的字段，屏蔽逐集变化的元数据，
+            // 让同画质整剧尽量压到 1 组（用户诉求：别因零星波动把剧切成很多合并产物）。
+            //   byte0..11  : version/profile/兼容/约束标志        —— 保留（真正的编码规格）
+            //   byte12     : general_level_idc（解码能力上限）    —— 屏蔽（实测同画质真实解码参数一致）
+            //   byte13..18 : 色度/位深等                          —— 保留（规格差异不能误合并）
+            //   byte19..20 : avgFrameRate（随内容逐集变化）       —— 屏蔽
+            //   byte21     : 高6位=帧率模式/时间层/嵌套标志       —— 屏蔽
+            //                低2位=lengthSizeMinusOne（NAL 长度字段字节数）—— 保留，必须一致
+            //   byte22     : numOfArrays（VPS/SPS/PPS 数组个数，逐集不同）—— 屏蔽
             val head = payload.copyOf(minOf(23, payload.size))
             if (head.size > 12) head[12] = 0
+            if (head.size > 20) {
+                head[19] = 0
+                head[20] = 0
+            }
+            if (head.size > 21) head[21] = (head[21].toInt() and 0x03).toByte() // 仅留 lengthSizeMinusOne
+            if (head.size > 22) head[22] = 0
             head
         }
         "avcC" -> {
-            // avcC 前 7 字节：version/profile/compat/level/lengthSize/numSPS。byte3=AVCLevelIndication 同理屏蔽。
+            // AVCConfigurationRecord 前 7 字节：
+            //   byte0=version, byte1=profile, byte2=兼容标志, byte3=level,
+            //   byte4=lengthSizeMinusOne(低2位), byte5=SPS数量, byte6=PPS数量。
+            // byte3(level) 是能力上限，屏蔽；SPS/PPS 数量逐集可能增减，屏蔽；
+            // byte4 的 lengthSizeMinusOne 必须保留（NAL 长度字段字节数，跨集要一致）。
             val head = payload.copyOf(minOf(7, payload.size))
             if (head.size > 3) head[3] = 0
+            if (head.size > 4) head[4] = (head[4].toInt() and 0x03).toByte()
+            if (head.size > 5) head[5] = 0
+            if (head.size > 6) head[6] = 0
             head
         }
         else -> payload
@@ -932,6 +1030,13 @@ object Mp4Merge {
         val (_, timescale, _) = readTimescaleDuration(mdhd, 12, 16, 20, 24)
         if (timescale <= 0L) throw IOException("mdhd timescale 异常")
 
+        // ---- elst：读取全部有效 edit。elst 挂在 trak/edts 下（不是 mdia）；
+        // segment_duration 用 movie timescale，media_time 用本轨 timescale。
+        val edits = parseEdits(trak.child("edts")?.child("elst"))
+        // 音轨 priming = elst 第一段 media_time（AAC encoder delay，通常 1024 samples）。
+        // 合并时从样本层裁掉它（见 appendScaledStts 调用处），使时间轴连续、单段 elst 即可。
+        val primingTicks = edits.firstOrNull()?.mediaTime?.coerceAtLeast(0L) ?: 0L
+
         val stbl = mdia.requirePath("minf", "stbl")
         val stsdNode = stbl.requireChild("stsd")
         val stsd = stsdNode.payload ?: throw IOException("stsd 结构异常")
@@ -1103,7 +1208,41 @@ object Mp4Merge {
             stscSpc = stscSpc,
             stscDesc = stscDesc,
             syncSamples = syncSamples,
+            edits = edits,
+            primingTicks = if (handler == "soun") primingTicks else 0L,
         )
+    }
+
+    /**
+     * 读 elst 全部有效 edit 段。空编辑（media_time<0）跳过。
+     * 合并产物作为源时本身已有多段，必须全部保留，否则续合并会丢内容。
+     */
+    private fun parseEdits(elst: MNode?): List<EditEntry> {
+        val p = elst?.payload ?: return emptyList()
+        if (p.size < 8) return emptyList()
+        val version = p[0].toInt() and 0xFF
+        val count = p.u32be(4)
+        if (count <= 0L || count > 100_000L) return emptyList()
+        val out = ArrayList<EditEntry>(minOf(count, 1024L).toInt())
+        var pos = 8
+        for (i in 0 until count) {
+            if (version == 1) {
+                if (pos + 20 > p.size) break
+                val segDur = p.u64be(pos)
+                val mediaTime = p.u64be(pos + 8).toLong() // 有符号
+                val rate = p.u32be(pos + 16)
+                pos += 20
+                if (mediaTime >= 0 && segDur > 0) out += EditEntry(segDur, mediaTime, rate)
+            } else {
+                if (pos + 12 > p.size) break
+                val segDur = p.u32be(pos)
+                val mediaTime = p.u32be(pos + 4).toLong() // 有符号
+                val rate = p.u32be(pos + 8)
+                pos += 12
+                if (mediaTime >= 0 && segDur > 0) out += EditEntry(segDur, mediaTime, rate)
+            }
+        }
+        return out
     }
 
     // ------------------------------------------------------------ box 树

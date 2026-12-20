@@ -172,8 +172,17 @@ interface JsAccountGateway {
     /** 发表评论，返回新评论 id；需要登录态。 */
     fun officialCommentPublish(seriesId: String, vid: String, text: String): String
 
-    /** 回复某条评论，返回新回复 id；需要登录态。 */
-    fun officialCommentReply(seriesId: String, vid: String, commentId: String, text: String): String
+    /**
+     * 回复某条评论 / 回复，返回新回复 id；需要登录态。
+     * [replyId] 非空时表示回复的是某条回复（楼中楼中楼），会带 reply_to_reply_id。
+     */
+    fun officialCommentReply(
+        seriesId: String,
+        vid: String,
+        commentId: String,
+        text: String,
+        replyId: String = "",
+    ): String
 
     /** 点赞 / 取消点赞某条评论；需要登录态。 */
     fun officialCommentSetLiked(seriesId: String, commentId: String, liked: Boolean)

@@ -24,6 +24,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -64,6 +65,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -75,6 +77,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -82,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -133,6 +137,45 @@ fun MobileImage(
     }
 }
 
+/**
+ * 海报角标的自适应规格。
+ *
+ * 手机端此前把角标字号/内边距写死成绝对值，导致同一枚角标在不同列数、不同主题、
+ * 不同界面缩放下大小恒定：2 列大卡上显得小、3 列小卡上显得大，缩放设置对角标无效。
+ * 这里改为「按海报卡实测宽度等比缩放」——卡宽是唯一的真实输入，无论几列、哪套主题、
+ * 是否缩放，角标与海报的比例都恒定。
+ *
+ * @param scale 卡宽 / 基准宽（[BASE_POSTER_WIDTH]），已夹在合理区间。所有尺寸乘它。
+ */
+data class BadgeSpec(val scale: Float) {
+    /** 角标字号：基准 8.5sp（3 列小卡）。 */
+    val fontSize: TextUnit get() = (8.5f * scale).sp
+    /** 行盒：基准 10.5sp，保证 8.5sp 的字有呼吸感；配合上下内边距把宽高比收到约 2.7:1，不再显扁。 */
+    val lineHeight: TextUnit get() = (10.5f * scale).sp
+    /** 上下内边距：基准 2.2dp（原 1dp 太扁，三列基准卡宽下尤其明显）。 */
+    val vertical: Dp get() = (2.2f * scale).dp
+    /** 左右内边距：基准 4.5dp。 */
+    val horizontal: Dp get() = (4.5f * scale).dp
+    /** 圆角：基准 4.5dp。 */
+    val radius: Dp get() = (4.5f * scale).dp
+    /** 角标到海报边缘的距离：基准 4.5dp。 */
+    val inset: Dp get() = (4.5f * scale).dp
+}
+
+/** 基准海报卡宽：3 列网格（WARM 主题 / 我的 / 剧场 / 预约）下一张卡约 103dp。 */
+private const val BASE_POSTER_WIDTH = 103f
+
+/**
+ * 由海报卡实测宽度算角标缩放系数。夹在 0.62~1.9：
+ * 下限防极端窄卡（缩放 80% + 窄屏）角标糊成一团，上限防 2 列大卡角标喧宾夺主。
+ */
+@Composable
+@ReadOnlyComposable
+fun badgeSpecFor(cardWidth: Dp): BadgeSpec {
+    val scale = (cardWidth.value / BASE_POSTER_WIDTH).coerceIn(0.62f, 1.9f)
+    return BadgeSpec(scale)
+}
+
 /** 手机端竖版海报卡：封面 + 剧名两行 + 集数一行，可带底部观看进度条。 */
 @Composable
 fun MobilePosterCard(
@@ -155,19 +198,22 @@ fun MobilePosterCard(
             .clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.74f)
                 .clip(RoundedCornerShape(14.dp))
                 .background(MobileColors.CanvasDeep),
         ) {
+            // 角标按海报卡实测宽度自适应：3 列基准宽下 spec.scale≈1，外观与原先一致；
+            // 2 列大卡、界面缩放、窄屏都按同一比例缩放，不再依赖调用方的 compact 开关。
+            val spec = badgeSpecFor(maxWidth)
             MobileImage(series.cover, Modifier.fillMaxSize(), contentScale = contentScale, fallback = series.title)
-            // 右上角官方运营角标（爆剧/新剧/红果首发），与剧场海报卡同款：
-            // 只取接口下发的 badgeInfo，没有就不显示，不影响左下角的集数角标。
+            // 右上角官方运营角标（爆剧/新剧/红果首发）：内容与配色是官方下发的，保持原样不缩放；
+            // 这里只把它到边缘的距离按卡宽微调，避免大卡上贴得过紧。
             val official = series.badgeInfo.takeIf { it.isUsable }
             if (official != null) {
-                Box(Modifier.align(Alignment.TopEnd).padding(if (compact) 4.dp else 5.dp)) {
+                Box(Modifier.align(Alignment.TopEnd).padding(spec.inset)) {
                     OfficialBadge(official, compact = compact)
                 }
             }
@@ -186,21 +232,18 @@ fun MobilePosterCard(
                 Text(
                     label,
                     color = Color.White,
-                    fontSize = if (compact) 8.5.sp else 10.5.sp,
+                    // 自有角标全部按卡宽自适应：字号、行盒、内边距、圆角同比缩放，
+                    // 宽高比恒定，任何列数/主题/缩放下都贴合文字、不扁不厚。
+                    fontSize = spec.fontSize,
+                    lineHeight = spec.lineHeight,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(
-                            start = if (compact) 5.dp else 8.dp,
-                            bottom = if (compact) 5.dp else 8.dp,
-                        )
-                        .clip(RoundedCornerShape(if (compact) 4.5.dp else 6.dp))
+                        .padding(start = spec.inset, bottom = spec.inset)
+                        .clip(RoundedCornerShape(spec.radius))
                         .background(Color(0x99000000))
-                        .padding(
-                            horizontal = if (compact) 4.5.dp else 6.dp,
-                            vertical = if (compact) 1.5.dp else 2.5.dp,
-                        ),
+                        .padding(horizontal = spec.horizontal, vertical = spec.vertical),
                 )
             }
             if (progress != null && progress > 0f) {
@@ -287,17 +330,24 @@ fun MobilePosterCard(
  * 「我的」页预约分区与剧场「预约 → 我的预约」共用，避免两处口径不一致。
  */
 @Composable
-fun ReservationStateTag(online: Boolean, modifier: Modifier = Modifier) {
+fun ReservationStateTag(
+    online: Boolean,
+    modifier: Modifier = Modifier,
+    /** 角标自适应规格，由调用方按海报卡实测宽度算出；默认 3 列基准规格。 */
+    spec: BadgeSpec = BadgeSpec(1f),
+) {
     Box(
         modifier
-            .clip(RoundedCornerShape(4.5.dp))
+            .clip(RoundedCornerShape(spec.radius))
             .background(if (online) Color(0xFF3BB273) else MobileColors.SoftAccent)
-            .padding(horizontal = 4.5.dp, vertical = 1.5.dp),
+            // 与海报卡内自有角标同一套自适应规格：字号、行盒、内边距随卡宽等比缩放。
+            .padding(horizontal = spec.horizontal, vertical = spec.vertical),
     ) {
         Text(
             if (online) "已上线" else "已预约",
             color = if (online) Color.White else MobileColors.AccentText,
-            fontSize = 8.5.sp,
+            fontSize = spec.fontSize,
+            lineHeight = spec.lineHeight,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
@@ -333,33 +383,56 @@ fun MobileTheaterPosterCard(
             .clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.74f)
                 .clip(RoundedCornerShape(10.dp))
                 .background(MobileColors.CanvasDeep),
         ) {
+            // 角标按海报卡实测宽度自适应，口径与 MobilePosterCard 完全一致。
+            val spec = badgeSpecFor(maxWidth)
             MobileImage(series.cover, Modifier.fillMaxSize(), contentScale = contentScale, fallback = series.title)
-            // 右上角运营角标：官方 badgeInfo 优先（爆剧/新剧/红果首发），没有再退回调用方给的文案。
+            // 右上角运营角标：官方 badgeInfo 优先（爆剧/新剧/红果首发），内容保持官方原样；
+            // 没有再退回调用方给的文案，此时按卡宽自适应。
             val official = series.badgeInfo.takeIf { it.isUsable }
             if (official != null) {
-                Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) {
+                Box(Modifier.align(Alignment.TopEnd).padding(spec.inset)) {
                     OfficialBadge(official, compact = true)
                 }
             } else if (!cornerLabel.isNullOrBlank()) {
                 Text(
                     cornerLabel,
                     color = Color.White,
-                    fontSize = 8.5.sp,
+                    fontSize = spec.fontSize,
+                    lineHeight = spec.lineHeight,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .padding(spec.inset)
+                        .clip(RoundedCornerShape(spec.radius))
                         .background(MobileColors.Accent)
-                        .padding(horizontal = 4.dp, vertical = 1.5.dp),
+                        .padding(horizontal = spec.horizontal, vertical = spec.vertical),
+                )
+            }
+            // 左下角集数角标：与首页/历史/收藏的通用卡一致。剧场卡此前把集数只放在下方小字、
+            // 且优先级最低（有热度就被挤掉），海报内压根没画；这里补上，复用同一套自适应规格，
+            // 与右上角官方运营角标分处对角、互不遮挡。
+            if (episodes > 0) {
+                Text(
+                    "共 $episodes 集",
+                    color = Color.White,
+                    fontSize = spec.fontSize,
+                    lineHeight = spec.lineHeight,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = spec.inset, bottom = spec.inset)
+                        .clip(RoundedCornerShape(spec.radius))
+                        .background(Color(0x99000000))
+                        .padding(horizontal = spec.horizontal, vertical = spec.vertical),
                 )
             }
         }
@@ -422,7 +495,16 @@ fun MobileGhostButton(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     contentColor: Color = MobileColors.Ink,
+    /** true 时图标持续旋转，用于「立即同步」等进行中状态。 */
+    spinning: Boolean = false,
 ) {
+    val spin = rememberInfiniteTransition(label = "ghostSpin")
+    val angle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "ghostSpinAngle",
+    )
     Row(
         modifier
             .height(50.dp)
@@ -435,7 +517,10 @@ fun MobileGhostButton(
         horizontalArrangement = Arrangement.Center,
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = contentColor, modifier = Modifier.size(19.dp))
+            Icon(
+                icon, null, tint = contentColor,
+                modifier = Modifier.size(19.dp).graphicsLayer { rotationZ = if (spinning) angle else 0f },
+            )
             Spacer(Modifier.width(6.dp))
         }
         Text(text, color = contentColor, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)

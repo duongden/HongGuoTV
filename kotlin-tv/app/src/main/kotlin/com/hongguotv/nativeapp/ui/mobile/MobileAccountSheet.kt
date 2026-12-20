@@ -196,6 +196,7 @@ private fun SignedInContent(
                 modifier = Modifier.weight(1f).alpha(if (syncReady) 1f else 0.5f),
                 icon = Icons.Rounded.Refresh,
                 contentColor = if (syncReady) MobileColors.Ink else MobileColors.Muted,
+                spinning = account.syncBusy,
             )
             MobileGhostButton(
                 "退出登录",

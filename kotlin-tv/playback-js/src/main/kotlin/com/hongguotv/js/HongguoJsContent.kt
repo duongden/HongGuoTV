@@ -87,6 +87,23 @@ class HongguoJsContent(
         )
     }
 
+    override fun homeComprehensive(page: Int): CatalogPage {
+        val data = cache.get(HOME_COMPREHENSIVE_KEY + page)?.let { JSONObject(it) }
+            ?: call("catalogPage", page, "").also { fresh ->
+                val count = fresh.optJSONArray("items")?.length() ?: 0
+                if (count > 0) cache.put(HOME_COMPREHENSIVE_KEY + page, fresh.toString(), HOME_TTL_MS)
+            }
+        // 综合流是官方找剧首页流，剧种混排，不强制覆盖 typeOverride，让脚本自带的 contentType 决定。
+        return CatalogPage(
+            data.optJSONArray("items").mapDramas(),
+            data.optBoolean("hasMore"),
+        )
+    }
+
+    override fun clearComprehensiveCache() {
+        cache.removeByPrefix(HOME_COMPREHENSIVE_KEY)
+    }
+
     override fun search(keyword: String, page: Int, type: ContentType?): CatalogPage {
         val data = callCached("search", SEARCH_TTL_MS, page, keyword)
         val expected = expectedContentType(type)
@@ -360,6 +377,8 @@ class HongguoJsContent(
         private const val SUGGEST_TTL_MS = 5 * 60 * 1000L
         /** 分类首页剧单短缓存：合并「预热三剧种」与「首次切标签」的重复调用，避免抢 JS 闸门。 */
         private const val HOME_TTL_MS = 90 * 1000L
+        /** 剧场「综合」流缓存前缀；下拉刷新时按前缀清除。 */
+        internal const val HOME_COMPREHENSIVE_KEY = "home|comprehensive|"
         /** 详情里的分集与剧集信息短时间稳定；2 分钟足够覆盖「详情 → 返回 → 再进」。 */
         private const val DETAIL_TTL_MS = 2 * 60 * 1000L
         private const val SEASONS_TTL_MS = 10 * 60 * 1000L
@@ -804,5 +823,12 @@ private class TtlCache(private val maxEntries: Int) {
     @Synchronized
     fun put(key: String, payload: String, ttlMs: Long) {
         map[key] = Entry(payload, System.currentTimeMillis() + ttlMs)
+    }
+
+    /** 清除所有以 [prefix] 开头的条目（下拉刷新穿透缓存用）。 */
+    @Synchronized
+    fun removeByPrefix(prefix: String) {
+        val it = map.keys.iterator()
+        while (it.hasNext()) if (it.next().startsWith(prefix)) it.remove()
     }
 }
