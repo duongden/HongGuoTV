@@ -24,7 +24,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: hongguotv-official-release
+  group: hongguotv-release
   cancel-in-progress: false
 
 jobs:
@@ -491,27 +491,44 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import os, re
-          path = "README.md"
-          with open(path, encoding="utf-8") as f:
-              content = f.read()
+          from pathlib import Path
+
+          path = Path("README.md")
+          content = path.read_text(encoding="utf-8")
           version = os.environ["VERSION_NAME"]
           code = os.environ["VERSION_CODE"]
           tag = os.environ["RELEASE_TAG"]
           apk = "HongguoTV-" + version + ".apk"
-          block = "\n".join([
-              "<!-- OFFICIAL_RELEASE_INFO_START -->",
-              f"- **当前版本：{version}**（versionCode：{code}）",
-              "- 应用包名：\x60com.x.hongguotv\x60",
-              f"- [下载正式版 APK：{apk}](https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk})",
-              f"- [查看正式版 {version} 发布说明](https://github.com/xycvip/AppDownload/releases/tag/{tag})",
-              "<!-- OFFICIAL_RELEASE_INFO_END -->"
+
+          def replace_block(text, start, end, body):
+              pattern = re.escape(start) + r".*?" + re.escape(end)
+              replacement = start + "\\n" + body + "\\n" + end
+              updated, count = re.subn(pattern, lambda _: replacement, text, count=1, flags=re.S)
+              if count != 1:
+                  raise SystemExit(f"README 标记缺失或重复：{start}")
+              return updated
+
+          links = "\\n".join([
+              "<p>",
+              f'  <a href="https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk}">📥 下载正式版</a>',
+              "  ·",
+              f'  <a href="https://github.com/xycvip/AppDownload/releases/tag/{tag}">查看更新说明</a>',
+              "  ·",
+              '  <a href="https://github.com/xycvip/HongGuoTV/issues">反馈问题</a>',
+              "</p>"
           ])
-          pattern = r"<!-- OFFICIAL_RELEASE_INFO_START -->.*?<!-- OFFICIAL_RELEASE_INFO_END -->"
-          updated, count = re.subn(pattern, lambda _: block, content, count=1, flags=re.S)
-          if count != 1:
-              raise SystemExit("README 正式版信息标记缺失或重复，停止提交")
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(updated)
+          content = replace_block(content, "<!-- OFFICIAL_RELEASE_LINKS_START -->", "<!-- OFFICIAL_RELEASE_LINKS_END -->", links)
+
+          info = "\\n".join([
+              f"- **当前版本：{version}**（versionCode：{code}）",
+              "- **适用系统：Android 6.0 及以上**",
+              "- **安装包：约 7.3 MB**",
+              "- **包名：** \\x60com.x.hongguotv\\x60",
+              f"- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk})",
+              f"- [查看正式版 {version} 发布说明](https://github.com/xycvip/AppDownload/releases/tag/{tag})"
+          ])
+          content = replace_block(content, "<!-- OFFICIAL_RELEASE_INFO_START -->", "<!-- OFFICIAL_RELEASE_INFO_END -->", info)
+          path.write_text(content, encoding="utf-8")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
