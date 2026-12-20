@@ -68,6 +68,22 @@ import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 
 /**
+ * 缓存角标按「剧」去重计数：只把有实际缓存意义的状态算进来。
+ *
+ * FAILED / CANCELLED 不代表有效缓存（失败没有内容、取消已放弃），
+ * 若计入会把失败/取消的任务对应的剧误算成已缓存。合并产物本身就是有效缓存，全部计入。
+ */
+internal fun cachedSeriesIdSet(
+    downloadItems: List<Pair<String, DownloadState>>,
+    mergedSeriesIds: List<String>,
+): Set<String> {
+    val countable = downloadItems
+        .filter { (_, state) -> state != DownloadState.FAILED && state != DownloadState.CANCELLED }
+        .map { (seriesId, _) -> seriesId }
+    return (countable + mergedSeriesIds).toSet()
+}
+
+/**
  * 手机端「我的」：历史 / 收藏 / 预约 / 缓存 四个分区统一支持批量管理。
  *
  * - 每个分区头部都有筛选与「管理」入口；进入管理后条目点击改为勾选，
@@ -102,11 +118,15 @@ fun MobileMineScreen(
     // 账号预约（含云端缓存），避免把账号数据残留成本机数据，也避免误点取消改到账号预约。
     val rawReservations = if (account.syncEnabled) library.reservations else emptyList()
     val mirrorReservations = rawReservations
-    // 缓存 tab 的角标按「剧」计数：原分集与合并产物都按 seriesId 去重，一部剧只算一次。
+    // 缓存 tab 的角标按「剧」计数：原分集与合并产物都按 seriesId 去重，一部剧只算一次；
+    // 失败 / 取消的下载任务不算有效缓存，不能计入。
     val downloadItems by vm.downloadManager.items.collectAsStateWithLifecycle()
     val downloadMerges by vm.downloadManager.merges.collectAsStateWithLifecycle()
     val cachedSeriesCount = remember(downloadItems, downloadMerges) {
-        (downloadItems.map { it.seriesId } + downloadMerges.map { it.seriesId }).distinct().size
+        cachedSeriesIdSet(
+            downloadItems.map { it.seriesId to it.state },
+            downloadMerges.map { it.seriesId },
+        ).size
     }
     val historyFilter by vm.mineHistoryFilter.collectAsStateWithLifecycle()
     val reserveFilter by vm.mineReserveFilter.collectAsStateWithLifecycle()
