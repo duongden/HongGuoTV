@@ -8,13 +8,15 @@
 
 **一部短剧，随时开看；一块屏幕，各有各的体验。**
 
+<!-- OFFICIAL_RELEASE_LINKS_START -->
 <p>
-  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.0/HongguoTV-2.3.0.apk">📥 下载正式版</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.1/HongguoTV-2.3.1.apk">📥 下载正式版</a>
   ·
-  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.0">查看更新说明</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.1">查看更新说明</a>
   ·
   <a href="https://github.com/xycvip/HongGuoTV/issues">反馈问题</a>
 </p>
+<!-- OFFICIAL_RELEASE_LINKS_END -->
 
 ![Android](https://img.shields.io/badge/Android-6.0%2B-3DDC84?logo=android&logoColor=white)
 ![手机与电视](https://img.shields.io/badge/适用设备-手机%20%7C%20平板%20%7C%20电视-blue)
@@ -116,19 +118,23 @@
 
 ### 正式版
 
-- **版本：2.3.0**
+<!-- OFFICIAL_RELEASE_INFO_START -->
+- **当前版本：2.3.1**（versionCode：2026122001）
 - **适用系统：Android 6.0 及以上**
 - **安装包：约 7.3 MB**
 - **包名：** `com.x.hongguotv`
-- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.0/HongguoTV-2.3.0.apk)
-- [查看正式版更新说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.0)
+- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.1/HongguoTV-2.3.1.apk)
+- [查看正式版 2.3.1 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.1)
+<!-- OFFICIAL_RELEASE_INFO_END -->
 
 ### 测试版
 
-- **版本：0.0.159**
+<!-- TEST_RELEASE_INFO_START -->
+- **当前版本：0.0.160**（versionCode：160）
 - **包名：** `com.x.hongguotv.bate`
-- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.159/HongguoTV-0.0.159.apk)
-- [查看测试版更新说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.159)
+- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.160/HongGuoTV-0.0.160.apk)
+- [查看测试版 0.0.160 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.160)
+<!-- TEST_RELEASE_INFO_END -->
 
 测试版用于提前体验和问题排查，功能或稳定性可能与正式版不同，可能出现异常。日常使用建议安装正式版。
 
