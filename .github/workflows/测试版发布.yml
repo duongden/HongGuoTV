@@ -354,14 +354,14 @@ jobs:
           code = os.environ["VERSION_CODE"]
           tag = os.environ["RELEASE_TAG"]
           apk = "HongguoTV-" + version + ".apk"
-          body = "\\n".join([
+          body = "\n".join([
               f"- **当前版本：{version}**（versionCode：{code}）",
-              "- **包名：** \\x60com.x.hongguotv.bate\\x60",
+              "- **包名：** `com.x.hongguotv.bate`",
               f"- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/{tag}/{apk})",
               f"- [查看测试版 {version} 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/{tag})"
           ])
           pattern = r"<!-- TEST_RELEASE_INFO_START -->.*?<!-- TEST_RELEASE_INFO_END -->"
-          replacement = "<!-- TEST_RELEASE_INFO_START -->\\n" + body + "\\n<!-- TEST_RELEASE_INFO_END -->"
+          replacement = "<!-- TEST_RELEASE_INFO_START -->\n" + body + "\n<!-- TEST_RELEASE_INFO_END -->"
           updated, count = re.subn(pattern, lambda _: replacement, content, count=1, flags=re.S)
           if count != 1:
               raise SystemExit("README 测试版信息标记缺失或重复，跳过 README 更新")
