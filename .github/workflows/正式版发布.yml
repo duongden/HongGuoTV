@@ -502,13 +502,13 @@ jobs:
 
           def replace_block(text, start, end, body):
               pattern = re.escape(start) + r".*?" + re.escape(end)
-              replacement = start + "\\n" + body + "\\n" + end
+              replacement = start + "\n" + body + "\n" + end
               updated, count = re.subn(pattern, lambda _: replacement, text, count=1, flags=re.S)
               if count != 1:
                   raise SystemExit(f"README 标记缺失或重复：{start}")
               return updated
 
-          links = "\\n".join([
+          links = "\n".join([
               "<p>",
               f'  <a href="https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk}">📥 下载正式版</a>',
               "  ·",
@@ -519,11 +519,11 @@ jobs:
           ])
           content = replace_block(content, "<!-- OFFICIAL_RELEASE_LINKS_START -->", "<!-- OFFICIAL_RELEASE_LINKS_END -->", links)
 
-          info = "\\n".join([
+          info = "\n".join([
               f"- **当前版本：{version}**（versionCode：{code}）",
               "- **适用系统：Android 6.0 及以上**",
               "- **安装包：约 7.3 MB**",
-              "- **包名：** \\x60com.x.hongguotv\\x60",
+              "- **包名：** `com.x.hongguotv`",
               f"- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk})",
               f"- [查看正式版 {version} 发布说明](https://github.com/xycvip/AppDownload/releases/tag/{tag})"
           ])
