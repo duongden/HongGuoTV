@@ -3578,6 +3578,12 @@ class PlayerSession(
         duration = 0L
         nonAlignedDowngraded = false
         autoDowngraded = false
+        // 主动切到新剧就是要起播：清掉切频道/离页时 pauseAndSave 挂起的异步压制标志，
+        // 否则新剧异步起播完成后会被 onIsPlaying 的兜底（isPlaying && pauseAfterAsyncReady）
+        // 又按回暂停态，表现为「切剧类标签后新剧停住、必须手动点一下继续」。
+        // 与 next()/previous()/selectEpisode() 的切集语义一致；同剧守卫在上方已 return，
+        // 不影响「切回同一部剧保持暂停」的补丁（在首页切剧 effect 里处理）。
+        pauseAfterAsyncReady = false
         qualityOverride = null
         error = null
         series = next

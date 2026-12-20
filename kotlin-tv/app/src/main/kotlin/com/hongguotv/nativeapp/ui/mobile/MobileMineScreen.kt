@@ -102,7 +102,12 @@ fun MobileMineScreen(
     // 账号预约（含云端缓存），避免把账号数据残留成本机数据，也避免误点取消改到账号预约。
     val rawReservations = if (account.syncEnabled) library.reservations else emptyList()
     val mirrorReservations = rawReservations
-    val downloadSummary by vm.downloadManager.summary.collectAsStateWithLifecycle()
+    // 缓存 tab 的角标按「剧」计数：原分集与合并产物都按 seriesId 去重，一部剧只算一次。
+    val downloadItems by vm.downloadManager.items.collectAsStateWithLifecycle()
+    val downloadMerges by vm.downloadManager.merges.collectAsStateWithLifecycle()
+    val cachedSeriesCount = remember(downloadItems, downloadMerges) {
+        (downloadItems.map { it.seriesId } + downloadMerges.map { it.seriesId }).distinct().size
+    }
     val historyFilter by vm.mineHistoryFilter.collectAsStateWithLifecycle()
     val reserveFilter by vm.mineReserveFilter.collectAsStateWithLifecycle()
     val manageMode by vm.mineManageMode.collectAsStateWithLifecycle()
@@ -275,7 +280,7 @@ fun MobileMineScreen(
                 historyCount = mirrorHistory.size,
                 favoriteCount = mirrorFavorites.size,
                 reserveCount = mirrorReservations.distinctBy { it.series.id }.size,
-                cacheCount = downloadSummary.inProgressCount + downloadSummary.completedCount,
+                cacheCount = cachedSeriesCount,
                 onSelect = switchSection,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )

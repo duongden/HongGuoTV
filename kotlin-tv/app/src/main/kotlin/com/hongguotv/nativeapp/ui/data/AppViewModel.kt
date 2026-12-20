@@ -4383,6 +4383,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.isSuccess
     }
 
+    /**
+     * 点赞 / 取消点赞某条评论或回复；需要登录态。
+     * 服务端 do_action/v1 返回 code=0 即成功，脚本门面记为 {"ok":true}；异常或业务错误都视为失败，
+     * 由 UI 侧回滚乐观状态。返回是否提交成功。
+     */
+    suspend fun setOfficialCommentLiked(commentId: String, liked: Boolean): Boolean {
+        if (commentId.isBlank()) return false
+        return runCatching {
+            detailIoRequest { jsAccount.officialCommentSetLiked("", commentId, liked) }
+        }.isSuccess
+    }
+
     // ---- 收藏夹 / 消息中心：供「我的」页扩展入口调用（与 JS 门面同源） ----
 
     suspend fun favoriteFolders(): List<CloudFavoriteFolder> {

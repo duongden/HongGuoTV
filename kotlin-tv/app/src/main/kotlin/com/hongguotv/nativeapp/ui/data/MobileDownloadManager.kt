@@ -58,6 +58,20 @@ enum class DownloadState { QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCE
 /** 离线播放列表里未缓存集的占位 ID 前缀：保持列表下标与真实集号一致。 */
 const val OFFLINE_MISSING_PREFIX = "__offline_missing_"
 
+/** 一部剧合并时允许的最大画质分组数；超过则跳过合并，避免碎片化产物与外部播放器累积音画误差。 */
+internal const val MAX_MERGE_GROUPS = 5
+
+/**
+ * 分组数是否超过阈值、需要跳过合并。提取为纯函数便于单元测试。
+ * 边界：恰好等于 [MAX_MERGE_GROUPS] 时仍合并，只有严格大于才跳过。
+ */
+internal fun shouldSkipMergeForGroups(groupCount: Int): Boolean = groupCount > MAX_MERGE_GROUPS
+
+/** 分组过多时的提示文案。[groupCount] 为实际切出的组数。 */
+internal fun mergeGroupLimitMessage(groupCount: Int): String =
+    "这部剧画质切换太频繁，被分成 $groupCount 段（超过 $MAX_MERGE_GROUPS 段），" +
+        "分段过多已跳过合并，原分集已保留，可正常选集播放"
+
 /** 下载设置。所有项都持久化；涉及下载引擎的项即时生效，占位的目录仅记录选择。 */
 data class DownloadSettings(
     val wifiOnly: Boolean = true,
@@ -1104,6 +1118,12 @@ class MobileDownloadManager private constructor(private val app: Context) {
             }
 
             val groupsTotal = mergeGroups.size
+            // 画质切换太频繁时一部剧会被切成很多段：外部播放器从头到尾播放会在段边界累积
+            // 音画误差，且产物碎片化。超过阈值时整体跳过合并、保留原分集，并给出提示。
+            if (shouldSkipMergeForGroups(groupsTotal)) {
+                emitMergeEvent(MergeEvent(mergeGroupLimitMessage(groupsTotal), ok = false))
+                return
+            }
             val startedAt = System.currentTimeMillis()
             var reusedCount = 0
             for ((gi, group) in mergeGroups.withIndex()) {

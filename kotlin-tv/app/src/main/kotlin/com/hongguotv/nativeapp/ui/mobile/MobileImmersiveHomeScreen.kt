@@ -88,6 +88,7 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.StartupCategory
 import com.hongguotv.nativeapp.ui.player.PlayerSession
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -119,6 +120,34 @@ private fun immersiveChannelOf(category: StartupCategory): ImmersiveChannel = wh
     StartupCategory.COMIC -> ImmersiveChannel.COMIC
     StartupCategory.AI -> ImmersiveChannel.AI
 }
+
+/** 推荐频道首屏取数：guessFeed 个性化会话冷启动偶发未就绪，空结果最多再试这么多次（不含首次）。 */
+internal const val RECOMMEND_LOAD_MAX_ATTEMPTS = 3
+internal const val RECOMMEND_LOAD_RETRY_DELAY_MS = 900L
+
+/**
+ * 推荐频道首屏取数拿到空结果时是否再试一次。
+ *
+ * 只有推荐（guessFeed 个性化会话，冷启动 JS/网络时序敏感）需要重试；真人/漫剧/AI 走稳定的
+ * 分类页接口，取数即来，不重试。之前首拉空就直接锁死错误态，而 LaunchedEffect 的 key 只有
+ * channel，用户只能靠「切走再切回」间接重新取数才恢复——本函数让空结果自愈，无需手动干预。
+ *
+ * [attempt] 从 1 起，表示刚完成的是第几次取数；[loadedEmpty] 本次是否拿到空；
+ * [poolNonEmpty] 池是否已被后台补齐/其他路径填上（填上即视为成功，不必再拉）；
+ * [stillCurrent] 用户是否仍停留在该频道（切走了就别再为旧频道刷网络）。
+ */
+internal fun shouldRetryRecommendLoad(
+    category: StartupCategory,
+    attempt: Int,
+    loadedEmpty: Boolean,
+    poolNonEmpty: Boolean,
+    stillCurrent: Boolean,
+): Boolean =
+    category == StartupCategory.RECOMMEND &&
+        attempt < RECOMMEND_LOAD_MAX_ATTEMPTS &&
+        loadedEmpty &&
+        !poolNonEmpty &&
+        stillCurrent
 
 /**
  * 沉浸暗场主题首页：整屏竖滑刷剧。
@@ -182,22 +211,52 @@ fun MobileImmersiveHomeScreen(
         loadingCategory = target
         channelError = null
         scope.launch {
-            val loaded = try {
-                withContext(Dispatchers.IO) {
-                    if (target == StartupCategory.RECOMMEND) vm.recommendForIndicator()
-                    else vm.loadStartupCategory(target)
+            var attempt = 0
+            var loaded: List<Series> = emptyList()
+            while (true) {
+                attempt++
+                loaded = try {
+                    withContext(Dispatchers.IO) {
+                        if (target == StartupCategory.RECOMMEND) vm.recommendForIndicator()
+                        else vm.loadStartupCategory(target)
+                    }
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    if (loadingCategory == target) loadingCategory = null
+                    throw cancel
+                } catch (_: Throwable) {
+                    // 任何意外异常都不能让 loadingCategory 卡在 target 上（会永久停在加载态/空态）。
+                    emptyList()
                 }
-            } catch (cancel: kotlinx.coroutines.CancellationException) {
-                if (loadingCategory == target) loadingCategory = null
-                throw cancel
-            } catch (_: Throwable) {
-                // 任何意外异常都不能让 loadingCategory 卡在 target 上（会永久停在加载态/空态）。
-                emptyList()
+                if (target == StartupCategory.RECOMMEND) recommendRotated = true
+                // 池可能已被后台补齐/其他路径填上：读实时 StateFlow，不依赖本协程捕获的陈旧 items。
+                val poolNonEmpty = when (target) {
+                    StartupCategory.RECOMMEND -> vm.startupCandidates.value.isNotEmpty()
+                    StartupCategory.SHORT -> vm.shortPool.value.isNotEmpty()
+                    StartupCategory.COMIC -> vm.comicPool.value.isNotEmpty()
+                    StartupCategory.AI -> vm.aiPool.value.isNotEmpty()
+                }
+                val stillCurrent = vm.immersiveHomeChannel.value == target
+                // 拿到内容或池非空即成功收尾；空结果按策略决定是否再试一次。
+                if (loaded.isNotEmpty() || poolNonEmpty ||
+                    !shouldRetryRecommendLoad(target, attempt, loaded.isEmpty(), poolNonEmpty, stillCurrent)
+                ) {
+                    break
+                }
+                // 冷启动时序：JS 会话/网络尚未就绪，退避后重试。期间用户切走则不再为旧频道刷网络。
+                delay(RECOMMEND_LOAD_RETRY_DELAY_MS * attempt)
+                if (vm.immersiveHomeChannel.value != target) break
             }
-            if (target == StartupCategory.RECOMMEND) recommendRotated = true
             if (loadingCategory == target) loadingCategory = null
-            // 只在「仍是同一频道」时落错误态，避免旧频道的失败把新频道打成错误页。
-            if (channel.startupCategory == target && loaded.isEmpty() && items.isEmpty()) channelError = "内容加载失败"
+            // 只在「仍是同一频道」且实时池确实为空时落错误态，避免旧频道的失败把新频道打成错误页。
+            val poolEmptyNow = when (target) {
+                StartupCategory.RECOMMEND -> vm.startupCandidates.value.isEmpty()
+                StartupCategory.SHORT -> vm.shortPool.value.isEmpty()
+                StartupCategory.COMIC -> vm.comicPool.value.isEmpty()
+                StartupCategory.AI -> vm.aiPool.value.isEmpty()
+            }
+            if (vm.immersiveHomeChannel.value == target && loaded.isEmpty() && poolEmptyNow) {
+                channelError = "内容加载失败"
+            }
         }
     }
 

@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -217,6 +218,29 @@ internal fun CacheTabContent(
                 .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selectedDrama != null) {
+                Box(
+                    Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            editing = false
+                            selectedSeriesIds = emptyList()
+                            selectedTaskIds = emptyList()
+                            selectedMergedPaths = emptyList()
+                            selectedDramaId = null
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.ArrowBackIosNew,
+                        "返回缓存管理",
+                        tint = MobileColors.Ink,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
+            }
             Text(
                 if (selectedDrama == null) "缓存管理" else "缓存详情",
                 style = MaterialTheme.typography.titleMedium,
@@ -345,9 +369,19 @@ internal fun CacheTabContent(
             val firstMerged = mergedFiles.firstOrNull()
 
             LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
+                // 非编辑态下方没有 BatchFooter，列表需自己避让主框架悬浮底栏：
+                // navigationBarsPadding 避开系统导航栏，底部再叠加 LocalMobileBottomInset（随
+                // 「导航栏高度」设置联动），否则最后一项被悬浮底栏盖住、显示不全。
+                // 编辑态下方有 BatchFooter 已做同样避让，这里不再叠加以免双倍。
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .then(if (!editing) Modifier.navigationBarsPadding() else Modifier),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp),
+                contentPadding = PaddingValues(
+                    top = 4.dp,
+                    bottom = 20.dp + if (!editing) LocalMobileBottomInset.current else 0.dp,
+                ),
             ) {
                 item(key = "hero") {
                     SeriesHeroCard(
@@ -395,7 +429,7 @@ internal fun CacheTabContent(
                 if (completed.isNotEmpty()) {
                     item(key = "completed_header") {
                         Row(
-                            Modifier.fillMaxWidth().padding(top = 2.dp),
+                            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1133,7 +1167,7 @@ private fun QuickChip(label: String, icon: androidx.compose.ui.graphics.vector.I
 @Composable
 private fun SectionHeader(title: String, speed: String) {
     Row(
-        Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 2.dp),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))

@@ -181,7 +181,7 @@ object Mp4Merge {
                         throw IOException("第 ${episode.info.label} 集编码参数与首集不一致，无法合并")
                     }
                 }
-                plans += EpisodePlan(parsed.tracks)
+                plans += EpisodePlan(parsed.tracks, computeAudioTrims(parsed.tracks))
                 parsed.tracks.forEach { totalDataBytes += it.dataBytes }
             }
         }
@@ -264,12 +264,15 @@ object Mp4Merge {
                     // 但只是时间基不同，帧时长等价，可直接重采样进同一时间轴。
                     val trackDstTs = m.template.timescale.coerceAtLeast(1L)
                     val trackSrcTs = tbl.timescale.coerceAtLeast(1L)
-                    // 音轨：从 stts 首样本扣掉 priming（AAC encoder delay），让样本时间轴
-                    // 在无 edit list 的情况下也天然对齐。不这么做而依赖多段 elst 跳过 priming，
-                    // 播放器对多段 elst 处理有兼容问题：后续集时间戳回退 → 越到后面越音画不同步。
+                    // 音轨：从 stts 首样本扣掉应裁剪量，让本集音轨呈现时长与该集视轨对齐。
+                    // 不能只裁固定 priming（如 2048≈46ms）：源素材每集 AAC 帧取整 + elst 尾差不同，
+                    // 音轨普遍比视轨长几十~上百 ms，固定裁剪补不齐，差值逐集累加 → 长剧音画漂移。
+                    // computeAudioTrims 按每集视轨实际呈现时长动态计算裁剪量，每集边界重新对齐。
+                    // 不依赖多段 elst 跳过 priming（播放器兼容问题：后续集时间戳回退）。
                     // 视轨 priming 是 B 帧 composition 延迟（ctts 已表达），不能裁样本，保持原样。
-                    val (srcCounts, srcDeltas) = if (tbl.primingTicks > 0L && tbl.sttsCounts.isNotEmpty()) {
-                        trimFirstSampleDelta(tbl.sttsCounts, tbl.sttsDeltas, tbl.primingTicks)
+                    val trimTicks = plan.audioTrimTicks.getOrNull(t) ?: tbl.primingTicks
+                    val (srcCounts, srcDeltas) = if (trimTicks > 0L && tbl.sttsCounts.isNotEmpty()) {
+                        trimFirstSampleDelta(tbl.sttsCounts, tbl.sttsDeltas, trimTicks)
                     } else {
                         tbl.sttsCounts to tbl.sttsDeltas
                     }
@@ -388,7 +391,11 @@ object Mp4Merge {
 
     // ------------------------------------------------------------ 合并期数据结构
 
-    private class EpisodePlan(val tracks: List<TrackTables>)
+    private class EpisodePlan(
+        val tracks: List<TrackTables>,
+        /** 每集每条音轨应裁剪的 ticks（本轨 timescale），下标与 tracks 对齐；视轨为 0。 */
+        val audioTrimTicks: LongArray = LongArray(0),
+    )
 
     private class SyncEpisode(val sampleBase: Long, val sampleCount: Long, val sync: IntArray?)
 
@@ -410,6 +417,35 @@ object Mp4Merge {
         var totalSamples = 0L
         var chunkBase = 0L
         var totalDurationTicks = 0L
+    }
+
+    /**
+     * 计算每集音轨应从 stts 首样本裁剪的 ticks，使合并后音轨呈现时长与该集视轨对齐。
+     *
+     * 源素材每集音轨 stts 总时长普遍比视轨长几十~上百毫秒（AAC 帧取整 + 各集 elst 尾差不同），
+     * 若只裁固定 priming（如 2048 ticks≈46ms），补不齐这个差值，差值会逐集累加——
+     * 实测 14 集漂移 0.39s，3 小时长剧会漂移到数秒，表现为音画完全不同步。
+     * 改为按本集视轨实际呈现时长动态对齐：裁剪量 = 音轨时长 − 视轨呈现时长（换算到音轨时间基），
+     * 每集边界重新对齐，不产生累积误差。
+     *
+     * 视轨呈现时长取视轨 stts 总 ticks / 视轨 timescale；视轨 elst 的 composition 延迟已由
+     * ctts 表达，其 media_time 在合并后清零，故呈现时长即 stts 总时长，无需额外补偿。
+     * 音轨裁剪量需 ≥0；音轨本就短于视轨（罕见）时不裁，避免把音轨拉得更短。
+     */
+    private fun computeAudioTrims(tracks: List<TrackTables>): LongArray {
+        val trims = LongArray(tracks.size) { 0L }
+        val video = tracks.firstOrNull { it.handler == "vide" } ?: return trims
+        if (video.timescale <= 0L || video.durationTicks <= 0L) return trims
+        // 视轨呈现秒数（用 Double 保留亚 tick 精度，避免按整 tick 截断后再放大）。
+        val videoSeconds = video.durationTicks.toDouble() / video.timescale.toDouble()
+        for (i in tracks.indices) {
+            val t = tracks[i]
+            if (t.handler != "soun" || t.timescale <= 0L) continue
+            val targetTicks = Math.round(videoSeconds * t.timescale.toDouble())
+            val trim = t.durationTicks - targetTicks
+            trims[i] = trim.coerceAtLeast(0L)
+        }
+        return trims
     }
 
     /**
@@ -1214,6 +1250,16 @@ object Mp4Merge {
     }
 
     /**
+     * 把 elst media_time 的原始位模式还原为有符号值。
+     * version 0 的 media_time 是 32 位有符号整数，raw 来自 u32be（无符号 Long，范围
+     * 0..0xFFFFFFFF），必须按低 32 位还原符号；否则 -1（空编辑 0xFFFFFFFF）会被读成
+     * 4294967295 并被误判为有效段，污染合并后的时间轴。
+     * version 1 的 raw 来自 u64be，位模式本身已带符号，直接返回。
+     */
+    internal fun editMediaTime(raw: Long, version: Int): Long =
+        if (version == 1) raw else raw.toInt().toLong()
+
+    /**
      * 读 elst 全部有效 edit 段。空编辑（media_time<0）跳过。
      * 合并产物作为源时本身已有多段，必须全部保留，否则续合并会丢内容。
      */
@@ -1229,14 +1275,14 @@ object Mp4Merge {
             if (version == 1) {
                 if (pos + 20 > p.size) break
                 val segDur = p.u64be(pos)
-                val mediaTime = p.u64be(pos + 8).toLong() // 有符号
+                val mediaTime = editMediaTime(p.u64be(pos + 8), version)
                 val rate = p.u32be(pos + 16)
                 pos += 20
                 if (mediaTime >= 0 && segDur > 0) out += EditEntry(segDur, mediaTime, rate)
             } else {
                 if (pos + 12 > p.size) break
                 val segDur = p.u32be(pos)
-                val mediaTime = p.u32be(pos + 4).toLong() // 有符号
+                val mediaTime = editMediaTime(p.u32be(pos + 4), version)
                 val rate = p.u32be(pos + 8)
                 pos += 12
                 if (mediaTime >= 0 && segDur > 0) out += EditEntry(segDur, mediaTime, rate)

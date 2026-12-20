@@ -4,6 +4,9 @@ package com.hongguotv.nativeapp.ui.mobile
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +35,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ThumbUp
+import androidx.compose.material.icons.rounded.ThumbUpOffAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -49,6 +54,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
@@ -71,7 +77,7 @@ private const val MAX_COMMENT_LENGTH = 200
  * 回复树节点。官方 reply/list 把多层回复平铺在一个列表里，仅靠 replyToReplyId 表达层级；
  * 这里还原成树，逐层递归渲染，避免楼中楼中楼中楼全部挤在同一层显得乱。
  */
-private data class ReplyNode(
+internal data class ReplyNode(
     val comment: OfficialComment,
     val depth: Int,
     val children: List<ReplyNode> = emptyList(),
@@ -86,7 +92,7 @@ private const val MAX_REPLY_INDENT_DEPTH = 3
  * - 检测到环（A→B→A）时用 visited 打断，避免递归栈溢出；
  * - 同层保持接口返回顺序（时间序）。
  */
-private fun buildReplyTree(replies: List<OfficialComment>): List<ReplyNode> {
+internal fun buildReplyTree(replies: List<OfficialComment>): List<ReplyNode> {
     if (replies.isEmpty()) return emptyList()
     val byId = replies.associateBy { it.id }
     val childrenMap = HashMap<String, MutableList<OfficialComment>>()
@@ -100,6 +106,21 @@ private fun buildReplyTree(replies: List<OfficialComment>): List<ReplyNode> {
             childrenMap.getOrPut(parent.id) { ArrayList() } += r
         }
     }
+    // 纯环（A→B→A）没有任何 root，roots 会为空，导致整组回复全不显示。
+    // 用可达性找出未被任何 root 覆盖的节点（即困在环里的），各取一个作为代表提升为 root；
+    // 环的打断交给下面 build 的 visiting/filter，保证环链仍能完整显示且不会无限递归。
+    val reachable = HashSet<String>()
+    fun markReachable(node: OfficialComment) {
+        if (!reachable.add(node.id)) return
+        childrenMap[node.id].orEmpty().forEach { markReachable(it) }
+    }
+    roots.forEach { markReachable(it) }
+    for (r in replies) {
+        if (r.id !in reachable) {
+            roots += r
+            markReachable(r)
+        }
+    }
     fun build(node: OfficialComment, depth: Int, visiting: Set<String>): ReplyNode {
         if (node.id in visiting) return ReplyNode(node, depth) // 环：不再展开子节点
         val nextVisiting = visiting + node.id
@@ -109,6 +130,40 @@ private fun buildReplyTree(replies: List<OfficialComment>): List<ReplyNode> {
         return ReplyNode(node, depth, kids)
     }
     return roots.map { build(it, 0, emptySet()) }
+}
+
+/**
+ * 把「本地刚发出、已知父子关系」的回复合并进云端回读列表。
+ *
+ * 背景：官方 reply/list 回读新回复时可能暂时（甚至一直）不带 reply_to_reply_id，
+ * 且刚发的回复在审核/延迟期间可能不出现在列表里。若直接用云端列表覆盖本地状态，
+ * 会出现「回复了当场不显示」和「折叠重开后楼中楼掉成平级」两个现象。
+ *
+ * 合并规则：
+ * - 云端已有同 id 的回复：只在它 replyToReplyId 为空、而本地记录了非空目标时补全，
+ *   其余字段一律用云端权威值，不覆盖官方正文/点赞/时间。
+ * - 云端还没有的本地回复（审核延迟）：保留在本地列表里，避免当场消失。
+ * - 保持云端顺序：补全项就地更新，新增项插到最前（新回复时间最新）。
+ */
+internal fun mergeLocalReplies(
+    cloud: List<OfficialComment>,
+    local: Map<String, OfficialComment>,
+): List<OfficialComment> {
+    if (local.isEmpty()) return cloud
+    val result = cloud.toMutableList()
+    for (i in result.indices) {
+        val c = result[i]
+        val mine = local[c.id] ?: continue
+        if (c.replyToReplyId.isBlank() && mine.replyToReplyId.isNotBlank()) {
+            result[i] = c.copy(replyToReplyId = mine.replyToReplyId)
+        }
+    }
+    val cloudIds = result.mapTo(HashSet()) { it.id }
+    val missing = local.values.filter { it.id !in cloudIds }
+    if (missing.isNotEmpty()) {
+        result.addAll(0, missing)
+    }
+    return result
 }
 
 /** 暗场首页打开评论弹框所需的目标信息。 */
@@ -139,6 +194,15 @@ internal fun formatCompactCount(count: Int): String = when {
     }
     else -> count.toString()
 }
+
+/**
+ * 点赞状态翻转后的新条目（纯函数，便于单测）。
+ * 取消点赞时 likes 下限 0；liked 取反。云端回读未变时靠这个做乐观反馈。
+ */
+internal fun toggleCommentLike(comment: OfficialComment): OfficialComment = comment.copy(
+    liked = !comment.liked,
+    likes = (comment.likes + if (comment.liked) -1 else 1).coerceAtLeast(0),
+)
 
 /**
  * 本集评论底部弹框：列表分页、下拉刷新式重载、登录后发表。
@@ -176,6 +240,9 @@ internal fun MobileCommentsSheet(
     var loadingMore by remember(series.id, episodeId) { mutableStateOf(false) }
     var error by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
     var reloadToken by remember(series.id, episodeId) { mutableIntStateOf(0) }
+    // 手动刷新中：驱动图标旋转 + 顶部进度条，成功后给「已刷新」提示并回顶部。
+    // 与 loading 分开，因为列表已有内容时刷新不显示整屏转圈，否则用户会觉得按钮点了没反应。
+    var refreshing by remember(series.id, episodeId) { mutableStateOf(false) }
     var draft by rememberSaveable(series.id, episodeId) { mutableStateOf("") }
     var sending by remember(series.id, episodeId) { mutableStateOf(false) }
     var notice by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
@@ -191,6 +258,15 @@ internal fun MobileCommentsSheet(
     var repliesHasMore by remember(series.id, episodeId) { mutableStateOf(false) }
     var repliesLoading by remember(series.id, episodeId) { mutableStateOf(false) }
     var deletingReplyId by remember(series.id, episodeId) { mutableStateOf<String?>(null) }
+    // 本会话内刚发出的回复（主评论 id -> (回复 id -> 完整本地条目，含发送时已知的 replyToReplyId)）。
+    // 官方 reply/list 回读新回复可能丢 reply_to_reply_id，或审核延迟期间还没返回，
+    // 用它补全/兜底，防止楼中楼掉成平级、以及回复了当场不显示。按主评论隔离，避免展开别的评论时串台。
+    val localReplies = remember(series.id, episodeId) {
+        mutableMapOf<String, MutableMap<String, OfficialComment>>()
+    }
+    // 正在提交点赞的评论 id 集合：防止连点导致 likes 反复 ±1、状态错乱。
+    // 用 State 包裹，提交期间 enabled 会实时变为 false，视觉上也能防连点。
+    var likingIds by remember(series.id, episodeId) { mutableStateOf(setOf<String>()) }
 
     // 第二层：评论弹窗开着时切集（自动连播/手动），实时同步当前集并原地刷新。
     // 用 rememberUpdatedState 持有 lambda，避免 lambda 实例变化重启观察。
@@ -214,6 +290,9 @@ internal fun MobileCommentsSheet(
     }
 
     LaunchedEffect(series.id, epId, reloadToken) {
+        // 进入时 refreshing=true 说明这次是手动点刷新触发的（首次进入为 false），
+        // 用它区分「首次加载」与「手动刷新」，避免首次进入也弹「已刷新」。
+        val wasManualRefresh = refreshing
         loading = true
         error = null
         loadingMore = false
@@ -225,6 +304,7 @@ internal fun MobileCommentsSheet(
         vid = targetVid
         if (targetVid.isBlank()) {
             loading = false
+            refreshing = false
             error = "暂时无法读取本集评论"
             CrashReporter.log("COMMENT", "vid为空 series=${series.id} episodeId=$episodeId 无法加载评论")
             return@LaunchedEffect
@@ -237,13 +317,21 @@ internal fun MobileCommentsSheet(
             total = if (page.total > 0) page.total else page.items.size
             onTotalChanged(total)
             loading = false
+            // 手动刷新：即便数据没变也回顶部 + 明确提示，避免用户以为按钮没反应。
+            if (wasManualRefresh) {
+                runCatching { listState.scrollToItem(0) }
+                notice = "已刷新"
+            }
+            refreshing = false
             CrashReporter.log(
                 "COMMENT",
-                "首页加载成功 series=${series.id} vid=$targetVid count=${page.items.size} total=$total",
+                "首页加载成功 series=${series.id} vid=$targetVid count=${page.items.size} total=$total manual=$wasManualRefresh",
             )
         }.onFailure {
             error = "评论加载失败，请稍后重试"
             loading = false
+            refreshing = false
+            if (wasManualRefresh) notice = "刷新失败，请稍后重试"
             CrashReporter.log(
                 "COMMENT",
                 "首页加载失败 series=${series.id} vid=$targetVid err=${it.javaClass.simpleName}:${it.message}",
@@ -294,7 +382,9 @@ internal fun MobileCommentsSheet(
                 val seen = replies.mapTo(HashSet()) { it.id }
                 replies = replies + page.items.filter { seen.add(it.id) }
             } else {
-                replies = page.items
+                // 首屏（含折叠重开）：用本地记录补全云端回读，防止楼中楼掉成平级，
+                // 并保住审核延迟期间云端还没返回的本地新回复。
+                replies = mergeLocalReplies(page.items, localReplies[commentId].orEmpty())
             }
             repliesCursor = page.nextCursor
             repliesHasMore = page.hasMore && page.items.isNotEmpty()
@@ -325,6 +415,8 @@ internal fun MobileCommentsSheet(
             val ok = runCatching { vm.deleteOfficialComment(reply.id, "reply") }.getOrDefault(false)
             if (ok) {
                 replies = replies.filterNot { it.id == reply.id }
+                // 同步移除本地记录，防止下次重拉时被当作「审核延迟缺失项」重新加回。
+                localReplies[commentId]?.remove(reply.id)
                 items = items.map {
                     if (it.id == commentId) it.copy(replies = (it.replies - 1).coerceAtLeast(0)) else it
                 }
@@ -333,6 +425,37 @@ internal fun MobileCommentsSheet(
                 notice = "删除失败，请稍后重试"
             }
             deletingReplyId = null
+        }
+    }
+
+    /**
+     * 点赞 / 取消点赞。乐观翻转 items/replies/localReplies 三处的目标条目，
+     * 提交失败则整体回滚到原条目，未登录则拉起登录面板。
+     */
+    fun toggleLike(comment: OfficialComment) {
+        if (comment.id.isBlank() || comment.id in likingIds) return
+        if (!signedIn) {
+            onRequestLogin()
+            return
+        }
+        likingIds = likingIds + comment.id
+        val updated = toggleCommentLike(comment)
+        items = items.map { if (it.id == comment.id) updated else it }
+        replies = replies.map { if (it.id == comment.id) updated else it }
+        localReplies.forEach { (_, m) ->
+            if (m.containsKey(comment.id)) m[comment.id] = updated
+        }
+        scope.launch {
+            val ok = runCatching { vm.setOfficialCommentLiked(comment.id, updated.liked) }.getOrDefault(false)
+            if (!ok) {
+                items = items.map { if (it.id == comment.id) comment else it }
+                replies = replies.map { if (it.id == comment.id) comment else it }
+                localReplies.forEach { (_, m) ->
+                    if (m.containsKey(comment.id)) m[comment.id] = comment
+                }
+                notice = "点赞失败，请稍后重试"
+            }
+            likingIds = likingIds - comment.id
         }
     }
 
@@ -385,11 +508,14 @@ internal fun MobileCommentsSheet(
                         own = true,
                         replyToReplyId = sentReplyToId,
                     )
+                    // 登记到本地记录：折叠重开/重拉云端时用它补全父子关系、兜底审核延迟的新回复。
+                    localReplies.getOrPut(target.id) { mutableMapOf() }[local.id] = local
                     if (replies.none { it.id == local.id }) replies = listOf(local) + replies
                     notice = "回复已发布"
                     val page = runCatching { vm.officialRepliesPage(series.id, vid, target.id, "") }.getOrNull()
                     if (page != null && page.items.isNotEmpty()) {
-                        replies = page.items
+                        // 不再无条件覆盖：合并本地记录，防止新回复被抹掉或楼中楼掉成平级。
+                        replies = mergeLocalReplies(page.items, localReplies[target.id].orEmpty())
                         repliesCursor = page.nextCursor
                         repliesHasMore = page.hasMore && page.items.isNotEmpty()
                     }
@@ -525,19 +651,27 @@ internal fun MobileCommentsSheet(
                         )
                     }
                 }
+                val refreshRotation by animateFloatAsState(
+                    targetValue = if (refreshing) 360f else 0f,
+                    animationSpec = if (refreshing) infiniteRepeatable(tween(900)) else tween(0),
+                    label = "commentRefreshRotation",
+                )
                 Box(
                     Modifier
                         .size(36.dp)
                         .clip(CircleShape)
                         .background(MobileColors.Cream)
-                        .clickable(enabled = !loading) { reloadToken++ },
+                        .clickable(enabled = !loading) {
+                            refreshing = true
+                            reloadToken++
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Rounded.Refresh,
                         "刷新评论",
-                        tint = if (loading) MobileColors.Subtle else MobileColors.InkSoft,
-                        modifier = Modifier.size(17.dp),
+                        tint = if (refreshing) MobileColors.AccentText else MobileColors.InkSoft,
+                        modifier = Modifier.size(17.dp).rotate(refreshRotation),
                     )
                 }
                 Spacer(Modifier.width(8.dp))
@@ -591,7 +725,10 @@ internal fun MobileCommentsSheet(
                             Modifier
                                 .clip(CircleShape)
                                 .border(1.dp, MobileColors.Line, CircleShape)
-                                .clickable { reloadToken++ }
+                                .clickable {
+                                    refreshing = true
+                                    reloadToken++
+                                }
                                 .padding(horizontal = 18.dp, vertical = 8.dp),
                         ) {
                             Text("重新加载", color = MobileColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -655,6 +792,10 @@ internal fun MobileCommentsSheet(
                                 },
                                 replyAuthorOf = { rid -> replies.firstOrNull { it.id == rid }?.author.orEmpty() },
                                 activeReplyToId = replyToId,
+                                onLike = { toggleLike(comment) },
+                                liking = comment.id in likingIds,
+                                onLikeReply = { reply -> toggleLike(reply) },
+                                likingReplyIds = likingIds,
                             )
                         }
                         if (loadingMore) {
@@ -688,7 +829,7 @@ internal fun MobileCommentsSheet(
             ) {
                 if (notice != null) {
                     val succeeded = notice.orEmpty().let {
-                        it.contains("已发表") || it.contains("已发布") || it.contains("已删除")
+                        it.contains("已发表") || it.contains("已发布") || it.contains("已删除") || it.contains("已刷新")
                     }
                     Text(
                         notice.orEmpty(),
@@ -830,6 +971,41 @@ internal fun MobileCommentsSheet(
     }
 }
 
+/**
+ * 点赞图标按钮：未点赞空心、已点赞实心主题色，点击有 ripple 与明确点击区域。
+ * [onClick] 为空时仅作静态展示（兼容只读场景）；[compact] 用于楼中楼回复的更小尺寸。
+ */
+@Composable
+private fun LikeButton(
+    likes: Int,
+    liked: Boolean,
+    compact: Boolean,
+    enabled: Boolean = true,
+    onClick: (() -> Unit)?,
+) {
+    val color = if (liked) MobileColors.AccentText else MobileColors.Muted
+    val iconSize = if (compact) 13.dp else 15.dp
+    val fontSize = if (compact) 10.sp else 11.sp
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
+            .padding(horizontal = 3.dp, vertical = 3.dp),
+    ) {
+        Icon(
+            imageVector = if (liked) Icons.Rounded.ThumbUp else Icons.Rounded.ThumbUpOffAlt,
+            contentDescription = if (liked) "取消点赞" else "点赞",
+            tint = color,
+            modifier = Modifier.size(iconSize),
+        )
+        if (likes > 0) {
+            Text(formatCompactCount(likes), color = color, fontSize = fontSize, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
 @Composable
 private fun CommentRow(
     comment: OfficialComment,
@@ -849,6 +1025,12 @@ private fun CommentRow(
     replyAuthorOf: (String) -> String = { "" },
     /** 当前正在回复的回复 id，用于高亮目标行。 */
     activeReplyToId: String = "",
+    /** 主评论点赞；liking 表示正在提交，用于临时锁定防连点。 */
+    onLike: (() -> Unit)? = null,
+    liking: Boolean = false,
+    /** 楼中楼回复点赞；likingReplyIds 为正在提交的回复 id 集合。 */
+    onLikeReply: ((OfficialComment) -> Unit)? = null,
+    likingReplyIds: Set<String> = emptySet(),
 ) {
     Row(
         Modifier
@@ -898,29 +1080,29 @@ private fun CommentRow(
                 fontSize = 13.5.sp,
                 lineHeight = 20.sp,
             )
-            // 操作行：点赞数 + 回复 + 展开回复。
+            // 操作行：点赞（图标按钮）+ 回复 + 展开回复。三者都带明确点击区域与语义色。
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.padding(top = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.padding(top = 2.dp),
             ) {
-                if (comment.likes > 0) {
-                    Text(
-                        "${formatCompactCount(comment.likes)} 赞",
-                        color = MobileColors.Muted,
-                        fontSize = 11.sp,
-                    )
-                }
+                LikeButton(
+                    likes = comment.likes,
+                    liked = comment.liked,
+                    compact = false,
+                    enabled = !liking,
+                    onClick = onLike,
+                )
                 if (onReply != null) {
                     Text(
                         "回复",
-                        color = MobileColors.Muted,
+                        color = MobileColors.InkSoft,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(onClick = onReply)
-                            .padding(horizontal = 2.dp, vertical = 2.dp),
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
                     )
                 }
                 if (onToggleReplies != null && (comment.replies > 0 || expanded)) {
@@ -928,11 +1110,11 @@ private fun CommentRow(
                         if (expanded) "收起回复" else "${formatCompactCount(comment.replies)} 条回复",
                         color = MobileColors.AccentText,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(onClick = onToggleReplies)
-                            .padding(horizontal = 2.dp, vertical = 2.dp),
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
                     )
                 }
             }
@@ -963,6 +1145,8 @@ private fun CommentRow(
                             onDeleteReply = onDeleteReply,
                             onReplyToReply = onReplyToReply,
                             activeReplyToId = activeReplyToId,
+                            onLikeReply = onLikeReply,
+                            likingReplyIds = likingReplyIds,
                         )
                     }
                     if (repliesHasMore && !repliesLoading && onLoadMoreReplies != null) {
@@ -1010,6 +1194,8 @@ private fun ReplyNodeRow(
     onDeleteReply: ((OfficialComment) -> Unit)?,
     onReplyToReply: ((OfficialComment) -> Unit)?,
     activeReplyToId: String,
+    onLikeReply: ((OfficialComment) -> Unit)? = null,
+    likingReplyIds: Set<String> = emptySet(),
 ) {
     val indent = (node.depth.coerceAtMost(MAX_REPLY_INDENT_DEPTH) * 12).dp
     Row(Modifier.fillMaxWidth()) {
@@ -1043,6 +1229,10 @@ private fun ReplyNodeRow(
                 onReply = if (onReplyToReply != null) {
                     { onReplyToReply.invoke(node.comment) }
                 } else null,
+                onLike = if (onLikeReply != null) {
+                    { onLikeReply.invoke(node.comment) }
+                } else null,
+                liking = node.comment.id in likingReplyIds,
             )
             node.children.forEach { child ->
                 ReplyNodeRow(
@@ -1052,6 +1242,8 @@ private fun ReplyNodeRow(
                     onDeleteReply = onDeleteReply,
                     onReplyToReply = onReplyToReply,
                     activeReplyToId = activeReplyToId,
+                    onLikeReply = onLikeReply,
+                    likingReplyIds = likingReplyIds,
                 )
             }
         }
@@ -1066,6 +1258,8 @@ private fun ReplyRow(
     highlighted: Boolean = false,
     onDelete: (() -> Unit)? = null,
     onReply: (() -> Unit)? = null,
+    onLike: (() -> Unit)? = null,
+    liking: Boolean = false,
 ) {
     val bg = if (highlighted) MobileColors.SoftAccent else Color.Transparent
     Row(
@@ -1121,11 +1315,18 @@ private fun ReplyRow(
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,
             )
-            if (onReply != null || onDelete != null) {
+            if (onLike != null || onReply != null || onDelete != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    LikeButton(
+                        likes = reply.likes,
+                        liked = reply.liked,
+                        compact = true,
+                        enabled = !liking,
+                        onClick = onLike,
+                    )
                     if (onReply != null) {
                         Text(
                             "回复",
@@ -1135,7 +1336,7 @@ private fun ReplyRow(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable(onClick = onReply)
-                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                                .padding(horizontal = 3.dp, vertical = 2.dp),
                         )
                     }
                     if (onDelete != null) {
@@ -1146,7 +1347,7 @@ private fun ReplyRow(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable(enabled = !deleting, onClick = onDelete)
-                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                                .padding(horizontal = 3.dp, vertical = 2.dp),
                         )
                     }
                 }
