@@ -37,6 +37,7 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.CrashReporter
 import com.hongguotv.nativeapp.DeviceForm
 import com.hongguotv.nativeapp.DeviceFormDetector
+import com.hongguotv.nativeapp.DeviceFormPrefs
 import com.hongguotv.nativeapp.ui.data.IdleStage
 import com.hongguotv.nativeapp.ui.mobile.MobileApp
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
@@ -282,6 +283,12 @@ class ComposeActivity : ComponentActivity() {
         // 运行期 close/recreate QuickJS runtime 会触发 native 层 static 引用竞态（SIGABRT），
         // 因此只能靠进程重启来彻底清空内存态——这是唯一安全的"重建"方式。
         if (restartForNewApkVersion()) return
+        // 电视设备「仅试用一次手机界面」：真冷启动时消费标记，自动回归电视界面。
+        // 用 savedInstanceState == null 区分：recreate（切到手机界面那次）时非 null，不消费，
+        // 保证用户这一次确实停在手机界面；下次用户关机/杀进程后重开才是真正的回归。
+        if (savedInstanceState == null) {
+            DeviceFormPrefs.consumePhoneTrial(this)
+        }
         PlaybackDiagnostics.initialize(applicationContext)
         if (!isTvDevice) {
             setupPhoneWindow()

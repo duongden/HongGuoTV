@@ -181,6 +181,8 @@ fun ChoiceDialog(
     selected: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
+    /** 标题下的说明文字；仅需要在选项前解释后果的场景传入（如界面模式切换）。 */
+    description: String? = null,
     /** 播控旋转角度，含义同 [AppDialog.rotation]。 */
     rotation: Int = 0,
 ) {
@@ -208,6 +210,10 @@ fun ChoiceDialog(
                     .padding(d(26)),
             ) {
                 Text(title, style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+                if (description != null) {
+                    Spacer(Modifier.height(d(10)))
+                    Text(description, style = MaterialTheme.typography.bodyMedium, color = Paper.Secondary)
+                }
                 Spacer(Modifier.height(d(16)))
                 Column(
                     Modifier

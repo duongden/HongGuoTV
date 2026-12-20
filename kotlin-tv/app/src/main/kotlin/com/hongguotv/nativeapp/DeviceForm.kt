@@ -34,6 +34,8 @@ enum class DisplayMode(val key: String, val label: String) {
 object DeviceFormPrefs {
     const val PREFS_NAME = "mobile_ui_prefs"
     const val KEY_DISPLAY_MODE = "display_mode"
+    /** 电视设备「仅试用一次手机界面」标记：下次冷启动自动回归电视。 */
+    private const val KEY_PHONE_TRIAL = "phone_trial_once"
 
     fun readMode(context: Context): DisplayMode {
         val prefs = context.applicationContext
@@ -45,6 +47,34 @@ object DeviceFormPrefs {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_DISPLAY_MODE, mode.key).apply()
+    }
+
+    /**
+     * 写入「手机界面仅试用一次」标记。仅在真电视设备的确认弹窗里选「恢复电视界面」时置位：
+     * 本次仍进手机界面给用户试，下次冷启动由 [consumePhoneTrial] 自动回归电视。
+     */
+    fun markPhoneTrial(context: Context, trial: Boolean) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_PHONE_TRIAL, trial).apply()
+    }
+
+    /**
+     * 冷启动消费试用标记：若硬件是真电视、当前偏好被切到手机，则改回 AUTO（硬件判定回到电视），
+     * 并清除标记。只在真冷启动调用——recreate 时不能消费，否则「试用本次」会被立刻改回电视。
+     * @return 是否真的触发了回归（供日志/提示）。
+     */
+    fun consumePhoneTrial(context: Context): Boolean {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_PHONE_TRIAL, false)) return false
+        prefs.edit().putBoolean(KEY_PHONE_TRIAL, false).apply()
+        // 用户后来又手动切回电视/自动，就尊重最后一次选择，不强行改回。
+        if (readMode(app) == DisplayMode.PHONE && DeviceFormDetector.hardwareForm(app) == DeviceForm.TV) {
+            writeMode(app, DisplayMode.AUTO)
+            return true
+        }
+        return false
     }
 }
 

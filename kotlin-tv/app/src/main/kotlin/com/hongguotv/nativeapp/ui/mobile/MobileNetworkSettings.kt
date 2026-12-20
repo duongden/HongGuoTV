@@ -172,8 +172,8 @@ internal fun NetworkSettingsPage(
                 RowDivider()
                 NetworkSettingRow(
                     title = "保存目录",
-                    subtitle = "缓存视频保存到 下载/红果TV/剧名/，系统文件管理器可直接查看",
-                    value = if (downloadSettings.directoryExternal) "下载/红果TV" else "应用私有目录",
+                    subtitle = "缓存视频保存到 Download/红果TV/，系统文件管理器可直接查看",
+                    value = if (downloadSettings.directoryExternal) "Download/红果TV" else "应用私有目录",
                     onClick = { picker = "dl_dir" },
                 )
                 RowDivider()
@@ -264,11 +264,11 @@ internal fun NetworkSettingsPage(
         }
 
         MobileSheet(visible = picker == "dl_dir", onDismiss = { picker = null }) {
-            MobileSheetTitle("保存目录", "默认按剧名在 下载/红果TV/ 下新建文件夹")
+            MobileSheetTitle("保存目录", "默认在 Download/红果TV/ 下按剧名新建文件夹")
             Spacer(Modifier.height(6.dp))
             MobileOptionRow(
                 label = "下载目录（推荐）",
-                subtitle = "保存到 下载/红果TV/剧名/，系统文件管理器可见；卸载应用后文件仍保留",
+                subtitle = "保存到 Download/红果TV/，系统文件管理器可见；卸载应用后文件仍保留",
                 selected = downloadSettings.directoryExternal,
                 onClick = { picker = null; chooseDownloadDirectory() },
             )

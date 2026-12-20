@@ -64,7 +64,7 @@ data class DownloadSettings(
     val maxConcurrent: Int = 2,
     val defaultQuality: Int = PlaybackQuality.AUTO_HIGH,
     /**
-     * 保存目录。默认 true：API 29+ 经 MediaStore 写入公共「下载/红果TV/<剧名>/」，
+     * 保存目录。默认 true：API 29+ 经 MediaStore 写入公共「Download/红果TV/<剧名>/」，
      * 旧系统经 WRITE_EXTERNAL_STORAGE 写入同一路径；false 时写入应用私有目录。
      */
     val directoryName: String = DEFAULT_FOLDER,
@@ -730,7 +730,7 @@ class MobileDownloadManager private constructor(private val app: Context) {
             it.copy(state = DownloadState.DOWNLOADING, error = null, progress = 0f, stage = "解析片源", speedBytesPerSec = 0L)
         }
         // 取流产物始终是明文 MP4；格式设置是占位，落盘固定 .mp4 保证可解析/可播。
-        // 落盘目标由 openSink 决定：公共「下载/红果TV/剧名/」（MediaStore 或旧系统文件）或应用私有目录。
+        // 落盘目标由 openSink 决定：公共「Download/红果TV/剧名/」（MediaStore 或旧系统文件）或应用私有目录。
         var sink: DownloadSink? = null
         // 本任务所在 job 的上下文：pause/cancel 取消的正是这个 job。
         val jobContext = currentCoroutineContext()

@@ -360,10 +360,32 @@ fun SettingsScreen(
                         onSlider = { slider = it },
                         onRotation = { showRotationDialog = true },
                         onDisplayMode = { mode ->
-                            DeviceFormPrefs.writeMode(context, mode)
-                            // 选到手机界面时重建 Activity：TV 大屏界面切回触控界面。
-                            if (DeviceFormDetector.resolveForm(context, mode) == DeviceForm.PHONE) {
-                                (context as? androidx.activity.ComponentActivity)?.recreate()
+                            // 真电视设备上切到「手机」界面：先弹确认，让用户选「试用一次」
+                            // （下次冷启动自动回电视）还是「长期使用」（下次启动仍是手机）。
+                            // 手机/平板硬件本就两端都能用，不必弹——选「手机」直接切回即可。
+                            if (mode == DisplayMode.PHONE &&
+                                DeviceFormDetector.hardwareForm(context) == DeviceForm.TV
+                            ) {
+                                choice = ChoiceRequest(
+                                    title = "切换界面模式",
+                                    description = "手机界面更适合触屏操作，当前设备用遥控器可能无法操作设置。请确认下次启动应用的界面：",
+                                    choices = listOf(
+                                        Choice("trial", "试用一次", "下次自动恢复到电视界面"),
+                                        Choice("stay", "长期使用", "下次保持手机界面"),
+                                    ),
+                                    selected = "trial",
+                                ) { answer ->
+                                    DeviceFormPrefs.markPhoneTrial(context, answer == "trial")
+                                    DeviceFormPrefs.writeMode(context, DisplayMode.PHONE)
+                                    (context as? androidx.activity.ComponentActivity)?.recreate()
+                                }
+                            } else {
+                                DeviceFormPrefs.markPhoneTrial(context, false)
+                                DeviceFormPrefs.writeMode(context, mode)
+                                // 选到手机界面时重建 Activity：TV 大屏界面切回触控界面。
+                                if (DeviceFormDetector.resolveForm(context, mode) == DeviceForm.PHONE) {
+                                    (context as? androidx.activity.ComponentActivity)?.recreate()
+                                }
                             }
                         },
                     )
@@ -437,6 +459,7 @@ fun SettingsScreen(
     choice?.let { request ->
         ChoiceDialog(
             title = request.title,
+            description = request.description,
             choices = request.choices,
             selected = request.selected,
             onSelect = { key ->
@@ -2241,6 +2264,7 @@ private data class ChoiceRequest(
     val title: String,
     val choices: List<Choice>,
     val selected: String,
+    val description: String? = null,
     val onPick: (String) -> Unit,
 )
 
