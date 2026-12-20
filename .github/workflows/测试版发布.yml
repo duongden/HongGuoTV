@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: hongguotv-bate-test-release
+  group: hongguotv-release
   cancel-in-progress: false
 
 jobs:
@@ -311,34 +311,9 @@ jobs:
           TEST_VERSION_NAME=$NEXT_NAME
           TEST_VERSION_CODE=$NEXT_CODE
           EOF
-          # 将刚刚成功发布的测试版版本号和版本专属下载地址同步到仓库总说明。
-          python3 - <<'PY'
-          import os, re
-          path = "README.md"
-          with open(path, encoding="utf-8") as f:
-              content = f.read()
-          version = os.environ["VERSION_NAME"]
-          code = os.environ["VERSION_CODE"]
-          tag = "hongguotv-bate-v" + version
-          apk = "HongguoTV-" + version + ".apk"
-          block = (
-              "<!-- TEST_RELEASE_INFO_START -->\n"
-              f"- **当前版本：{version}**（versionCode：{code}）\n"
-              "- 应用包名：\x60com.x.hongguotv.bate\x60\n"
-              f"- [下载测试版 APK：{apk}](https://github.com/xycvip/HongGuoTV/releases/download/{tag}/{apk})\n"
-              f"- [查看测试版 {version} 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/{tag})\n"
-              "<!-- TEST_RELEASE_INFO_END -->"
-          )
-          pattern = r"<!-- TEST_RELEASE_INFO_START -->.*?<!-- TEST_RELEASE_INFO_END -->"
-          updated, count = re.subn(pattern, lambda _: block, content, count=1, flags=re.S)
-          if count != 1:
-              raise SystemExit("README 测试版信息标记缺失或重复，停止提交")
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(updated)
-          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md kotlin-tv/test-version.properties test-update/latest.json
+          git add kotlin-tv/test-version.properties test-update/latest.json
           git commit -m "更新测试版 $VERSION_NAME 下载信息并递增版本号至 $NEXT_NAME"
 
           # 发布期间 main 可能有文档或代码新提交。先同步远端再重放版本更新提交，
@@ -360,6 +335,62 @@ jobs:
           fi
           echo "下一次测试版版本号已更新为：$NEXT_NAME"
           echo "下一次 versionCode 已更新为：$NEXT_CODE"
+
+      - name: 更新README测试版下载信息
+        continue-on-error: true
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          path = Path("README.md")
+          content = path.read_text(encoding="utf-8")
+          version = os.environ["VERSION_NAME"]
+          code = os.environ["VERSION_CODE"]
+          tag = os.environ["RELEASE_TAG"]
+          apk = "HongguoTV-" + version + ".apk"
+          body = "\\n".join([
+              f"- **当前版本：{version}**（versionCode：{code}）",
+              "- **包名：** \\x60com.x.hongguotv.bate\\x60",
+              f"- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/{tag}/{apk})",
+              f"- [查看测试版 {version} 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/{tag})"
+          ])
+          pattern = r"<!-- TEST_RELEASE_INFO_START -->.*?<!-- TEST_RELEASE_INFO_END -->"
+          replacement = "<!-- TEST_RELEASE_INFO_START -->\\n" + body + "\\n<!-- TEST_RELEASE_INFO_END -->"
+          updated, count = re.subn(pattern, lambda _: replacement, content, count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("README 测试版信息标记缺失或重复，跳过 README 更新")
+          path.write_text(updated, encoding="utf-8")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README 测试版信息已经是最新，无需提交"
+            exit 0
+          fi
+          git commit -m "更新测试版 $VERSION_NAME 下载信息"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "::warning::测试版已发布，但 README 更新遇到冲突，跳过本次 README 更新"
+              exit 0
+            fi
+            if git push origin HEAD:main; then
+              echo "README 测试版下载信息已更新"
+              exit 0
+            fi
+            echo "::warning::README 推送发生并发冲突，第 $attempt/5 次重试"
+            sleep 2
+          done
+          echo "::warning::README 连续推送失败，测试版发布不受影响"
+          exit 0
 
       - name: 输出发布结果
         if: success()
