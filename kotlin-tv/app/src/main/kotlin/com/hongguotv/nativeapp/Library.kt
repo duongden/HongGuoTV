@@ -65,6 +65,10 @@ class Library(context: Context) {
 
     private val app = context.applicationContext
     private val persistence = persistenceFor(app)
+
+    /** 观看时长账本（按天+剧累加真实秒数），与观看历史解耦，供「观看统计」页使用。 */
+    val watchTime = WatchTimeStore(app)
+
     private val main = Handler(Looper.getMainLooper())
     private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
     private val prefs = persistence.prefs
@@ -166,6 +170,8 @@ class Library(context: Context) {
                 } ?: 0L
                 LoadedState(loaded, cached, stamps, feed, feedAt)
             }
+            // 观看账本懒加载 + 清理过期（90 天前），同样在 loader 线程完成，不阻塞首屏。
+            runCatching { watchTime.prune() }
             main.post {
                 loading = false
                 if (closed) { readyCallbacks.clear(); errorCallbacks.clear(); return@post }

@@ -742,6 +742,7 @@ private fun MobileAppContent(
                                 vm.resetIdentify()
                                 navigate(MobileRoute.Identify)
                             },
+                            onOpenWatchStats = { navigate(MobileRoute.WatchStats) },
                             onOpenSettings = { navigate(MobileRoute.Settings) },
                             onOpenAccount = {
                                 PlaybackDiagnostics.event("ACCOUNT_UI", "账号入口点击 tab=$tab route=$route")
@@ -875,6 +876,13 @@ private fun MobileAppContent(
                 vm = vm,
                 onBack = { goBack() },
                 onOpenTheme = { navigate(MobileRoute.Theme) },
+            )
+
+            MobileRoute.WatchStats -> MobileWatchStatsScreen(
+                store = vm.library.watchTime,
+                historyProvider = { vm.library.history() },
+                onBack = { goBack() },
+                onOpenSeries = { openDetail(it) },
             )
 
             MobileRoute.Theme -> MobileThemeScreen(

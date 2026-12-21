@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hongguotv.core.BackupProgress
+import com.hongguotv.core.ContentType
 import com.hongguotv.core.ResumePolicy
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.CrashReporter
@@ -572,9 +573,14 @@ private fun ImmersiveSeriesPage(
     val totalCount = remember(series.id) {
         series.badgeEpisodeCount().takeIf { it > 0 } ?: series.episodes.size
     }
-    // 底部「观看完整」固定写「短剧」：信息区不再显示「真人剧/漫剧/AI剧」剧种胶囊，
-    // 推荐页下方也统一叫短剧，不再随 contentType 猜成「真人剧」。
-    val categoryLabel = "短剧"
+    // 底部「观看完整」按当前剧的真实剧种实时显示：真人剧 / 漫剧 / AI剧。
+    // 推荐栏此前因脚本 feed 不下发剧种、contentType 恒 0 被兜底成真人剧，才一度写死「短剧」；
+    // 脚本已下钻补出 content_type/ai_usage_type 剧种后，这里直接跟随 series.contentType 即可。
+    val categoryLabel = when (series.contentType) {
+        ContentType.COMIC -> "漫剧"
+        ContentType.AI -> "AI剧"
+        else -> "真人剧"
+    }
     // 运营角标（爆剧/新剧）、热度提到函数级：既要在底部 1/N 那一行显示，
     // 又要在信息区判断题材行是否还有内容，两处共用同一份解析结果。
     val official = series.badgeInfo.takeIf { it.isUsable }
@@ -764,7 +770,7 @@ private fun ImmersiveSeriesPage(
                 // 第一层元信息行：只留题材 + 演员胶囊。
                 // 运营角标（爆剧/新剧）+ 热度移到下方 1/N 那一行；榜单「榜 No.N」移到剧名上方。
                 // 按需求去掉「真人剧/漫剧/AI剧」剧种胶囊与「全 N 集」胶囊；题材/演员胶囊统一成
-                // 运营标签（OfficialBadge）的胶囊尺寸。categoryLabel 只供底部「观看完整短剧」使用。
+                // 运营标签（OfficialBadge）的胶囊尺寸。categoryLabel 只供底部「观看完整XX剧」使用。
                 val tagChips = remember(series.id) {
                     series.tags.split(Regex("[\\s/·・‧•,，、|]+"))
                         .map { it.trim() }

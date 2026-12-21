@@ -73,6 +73,9 @@ import java.util.concurrent.atomic.AtomicReference
 // 保留其历史数值，避免引用 Android 15 已废弃的 SDK 常量。
 private const val TRIM_MEMORY_RUNNING_CRITICAL_LEVEL = 15
 
+/** 观看时长心跳周期：每 5 秒把真实观看秒数落一次账本。 */
+private const val WATCH_TICK_MS = 5_000L
+
 /**
  * 跨季连播到头时，下一季还没上线但可预约的提示载荷。
  * [seasonLabel] 是季名（如「第 2 季」），[reservationId] 是官方 subscribe_item.item_id。
@@ -644,6 +647,55 @@ class PlayerSession(
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // ── 观看时长心跳：只在 isPlaying 为真时按真实经过时间累加到账本 ─────────
+    // 用 elapsedRealtime 差值而非 position，倍速/拖动/seek 都不污染；缓冲/暂停时 isPlaying=false，
+    // ExoPlayer 会回调，期间不计时。每 WATCH_TICK_MS 落一次盘，切剧/退出结算残余。
+    private var watchJob: Job? = null
+    private var watchSeriesSnapshot: Series? = null
+    @Volatile private var watchLastRealtime = 0L
+    @Volatile private var watchTickToken = 0
+
+    /** 结算当前这一段真实观看秒数并停止心跳（切剧/暂停/退出都调用）。 */
+    private fun settleWatchTime() {
+        watchTickToken++
+        watchJob?.cancel()
+        watchJob = null
+        val snapshot = watchSeriesSnapshot
+        watchSeriesSnapshot = null
+        if (snapshot != null && watchLastRealtime > 0L) {
+            val elapsed = SystemClock.elapsedRealtime() - watchLastRealtime
+            if (elapsed > 0L) {
+                val seconds = elapsed / 1000L
+                if (seconds > 0L) runCatching { library.watchTime.addSeconds(snapshot, seconds) }
+            }
+        }
+        watchLastRealtime = 0L
+    }
+
+    /** 开始一段新的观看计时（isPlaying 变 true、且未计时中时调用）。 */
+    private fun startWatchTime() {
+        if (watchJob != null) return
+        val snapshot = series
+        watchSeriesSnapshot = snapshot
+        watchLastRealtime = SystemClock.elapsedRealtime()
+        val token = ++watchTickToken
+        watchJob = scope.launch(Dispatchers.IO) {
+            while (watchTickToken == token && !released) {
+                delay(WATCH_TICK_MS)
+                if (watchTickToken != token || released) break
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = now - watchLastRealtime
+                if (elapsed >= WATCH_TICK_MS) {
+                    val seconds = elapsed / 1000L
+                    // 心跳只累加内存，落盘交给 WatchTimeStore 内部 30s 节流；切剧/暂停/退出时结算强制落盘。
+                    if (seconds > 0L) runCatching { library.watchTime.addSeconds(snapshot, seconds, flush = false) }
+                    watchLastRealtime = now
+                }
+            }
+        }
+    }
+
     private var remote: RemoteVideo? = null
     /**
      * 待避让的失效地址：invalidateStreamAddress() 记录当前这一集的死地址，
@@ -908,6 +960,8 @@ class PlayerSession(
                 return
             }
             playing = isPlaying
+            // 观看时长账本：真正在播才开始计时，暂停/缓冲停下并结算这一段。
+            if (isPlaying) startWatchTime() else settleWatchTime()
             // 弹幕跟着播放状态走：暂停时停帧，继续时从当前媒体时间接着滚。
             // 之前没人通知弹幕层，暂停后再播弹幕会卡在暂停那一帧不动。
             danmakuView?.setPlaybackActive(isPlaying)
@@ -3426,6 +3480,7 @@ class PlayerSession(
             position = 0L
             duration = 0L
             nonAlignedDowngraded = false
+            settleWatchTime() // 旧季的观看时长先结算，新季起播后由 onIsPlaying 重新计时
             series = next.series
             episodes = next.episodes
             // 换季后选集抽屉要显示新一季看过的集：清掉旧季进度并从本地读回。
@@ -3493,6 +3548,7 @@ class PlayerSession(
             autoDowngraded = false
             qualityOverride = null
             error = null
+            settleWatchTime() // 旧季账本结算，新季起播后重新计时
             series = detail.series
             episodes = detail.episodes
             reloadEpisodeProgress()
@@ -3586,6 +3642,7 @@ class PlayerSession(
         pauseAfterAsyncReady = false
         qualityOverride = null
         error = null
+        settleWatchTime() // 旧剧账本结算，新剧起播后由 onIsPlaying 重新计时（归到新剧名下）
         series = next
         episodes = nextEpisodes
         // 换剧后选集抽屉显示新剧看过的集：清掉旧剧进度并从本地读回。
@@ -3870,6 +3927,7 @@ class PlayerSession(
             "dual" to useDualDecoder, "standbyExists" to (standbyPlayer != null),
         ))
         saveLeavingEpisode()
+        settleWatchTime() // 结算最后一段真实观看秒数，退出不丢账
         released = true
         // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
         abandonAudioFocus()

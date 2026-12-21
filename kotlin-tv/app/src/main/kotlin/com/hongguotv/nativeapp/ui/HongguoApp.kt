@@ -860,6 +860,9 @@ private fun PlayerRoute(
             initialIndex = route.episodeIndex,
             initialPositionMs = route.positionMs,
             startupMode = startupMode,
+            // 首页视频流记入历史策略：实时读 VM 状态，设置页「视频流记录历史」改完立即生效。
+            // 此前 TV 未注入 → 固定走 LEGACY（只记播完的集）；现与手机端第一层口径一致。
+            feedHistoryPolicyProvider = { vm.feedHistoryPolicy.value },
         )
     }
     // 无人观看三阶段：播放中（含缓冲）持续上报活跃，Activity 据此刷新空闲计时；

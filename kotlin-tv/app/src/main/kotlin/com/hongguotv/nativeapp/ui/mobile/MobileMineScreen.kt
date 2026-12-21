@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.InsertChart
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
@@ -100,6 +101,7 @@ fun MobileMineScreen(
     dark: Boolean,
     onToggleDark: () -> Unit,
     onOpenIdentify: () -> Unit,
+    onOpenWatchStats: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAccount: () -> Unit,
     onDetail: (Series) -> Unit,
@@ -206,6 +208,13 @@ fun MobileMineScreen(
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                // 观看统计：仿 iOS 屏幕使用时间，实心 InsertChart 图标，与后三枚同风格。
+                TopIconButton(
+                    icon = Icons.Rounded.InsertChart,
+                    description = "观看统计",
+                    onClick = onOpenWatchStats,
+                )
+                Spacer(Modifier.width(6.dp))
                 Box {
                     TopIconButton(
                         icon = Icons.Rounded.Notifications,

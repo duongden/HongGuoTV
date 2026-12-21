@@ -510,11 +510,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var startupWarmJob: Job? = null
     /**
-     * 每次切剧触发的「下一部预热」任务。同一时刻只保留最新一份：
-     * 连按上下键时旧任务的目标已经过时，继续跑只会白占闸门和流量。
-     */
-    private var neighborWarmJob: Job? = null
-    /**
      * 信标「开启推荐放映」的单飞任务：连点多次复用同一结果。
      * 旧实现每次点击都新起一个协程各拉一遍 feed，慢的时候会依次提交 route，
      * 表现为「点了没反应、过一会儿连开好几个」。
@@ -599,6 +594,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         var loading: Boolean = false,
         /** 连续「整页都是重复 ID」的次数。feed 分页常有重叠，不能因一页全重复就判到底。 */
         var emptyStreak: Int = 0,
+        /**
+         * 翻页在途时又收到池尾滑动请求（TV 边界键 / 手机 nearEnd）：记一笔，当前这轮拉完
+         * 自动补拉一次。否则那次请求被 loading 吞掉，用户滑到池尾按了没反应，得往回滑
+         * 一格才重新触发（实测 53/53 滑不动）。bool 即可——连按多次只需补拉一轮。
+         */
+        var pending: Boolean = false,
     )
     private val categoryPagers = ConcurrentHashMap<StartupCategory, FeedPager>()
     private val categoryLoadJobs = ConcurrentHashMap<StartupCategory, Job>()
@@ -3672,31 +3673,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  ③ 只保留最新一份预热任务：连按切剧时旧目标已过时。
      */
     fun preloadNeighborSeries(series: List<com.hongguotv.core.Series>) {
-        if (series.isEmpty()) return
-        startupWarmJob?.cancel()
-        neighborWarmJob?.cancel()
-        val modelVids = series.asSequence()
-            .mapNotNull { it.episodes.firstOrNull()?.takeIf { v -> v.isNotBlank() } }
-            .distinct()
-            .take(NEIGHBOR_MODEL_WARM)
-            .toList()
-        val fullTargets = com.hongguotv.core.SwitchWarmPolicy.fullWarm(series)
-        neighborWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(NEIGHBOR_WARM_DELAY_MS)
-            if (!isActive) return@launch
-            // 一批 model 覆盖 4~6 部：一次请求，比逐部 resolveMedia 便宜得多。
-            if (modelVids.isNotEmpty()) runCatching { batchPreloadVideos(modelVids) }
-            if (!isActive) return@launch
-            // 最近两部做完整地址预取（各自一次 resolveMedia + 签名），并行两路：
-            // 再多就会和前台取流抢闸门，收益也被 90 秒的地址有效期吃掉。
-            coroutineScope {
-                fullTargets.map { target ->
-                    async(Dispatchers.IO) {
-                        if (isActive) prefetchPlayback(target.id, target.episodes.firstOrNull())
-                    }
-                }.awaitAll()
-            }
-        }
+        // 与手机端共用同一份切剧预热实现：不再维护 TV 专属的「整池 model 预热 + 完整预取」两套逻辑。
+        // PlayerScreen 传进来的是已按「下一部→上一部→再往后」排好序的候选；currentPage=-1
+        // 让共用实现从 index 0 起取前几部，语义与手机传 pool+页码一致（单飞、延后、BACKGROUND）。
+        warmImmersiveNeighbors(series, -1)
     }
 
     /**
@@ -6701,13 +6681,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 只触发一次；失败路径（无 seed / 用户已按返回放行）什么都不做。
      */
     fun notifyStartupPlaybackReady() {
-        // 三个剧种首部预热独立触发：不依赖 feed 刷新结果，也不被它 cancel。
-        // 用户随时可能按左右键切标签，预热必须稳定落缓存，否则就是冷 detail + 视频现场解析。
-        val warmJob = warmStartupCategories()
-        val seed = startupBackfillSeed
-        if (seed.isEmpty()) return
+        // 对齐手机端：首帧出画后不再铺「三剧种首部 + feed 补齐 + 下一页预取 + 整池地址」那一坨
+        // 集中预热——它集中抢 JS 闸门，是 TV 起播后卡顿的根因。手机端没有这一层，切剧种/下一集/
+        // 深跳都按需现场解析。TV 的开机门控 consumeStartupRecommendations 不受影响（门控不算）。
+        // 保留函数签名避免改 HongguoApp.kt 的调用点，仅清掉本轮 seed。
         startupBackfillSeed = emptyList()
-        refreshStartupFeedInBackground(seed = seed, warmJob = warmJob)
     }
 
     /**
@@ -7224,10 +7202,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (category == StartupCategory.RECOMMEND) FeedPager(nextPage = feedCursor.load())
             else FeedPager()
         }
-        if (!pager.hasMore || pager.loading) return
-        // 同一剧种同时只允许一个翻页 job，避免连按滑到底重复拉同一页。
+        if (!pager.hasMore) return
+        // 翻页在途时又收到池尾滑动请求：不吞，记为 pending，本轮拉完自动补拉。
+        // 这样「滑到池尾按了没反应、得往回滑一格」的卡死消失（TV 边界键 / 手机 nearEnd 同理）。
         val prior = categoryLoadJobs[category]
-        if (prior?.isActive == true) return
+        if (pager.loading || prior?.isActive == true) {
+            pager.pending = true
+            return
+        }
         pager.loading = true
         val job = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -7337,6 +7319,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 pager.loading = false
                 // 同一剧种同时只允许一个翻页 job，按 key 移除即可，无需自引用 job 变量。
                 categoryLoadJobs.remove(category)
+                // 补拉：本轮在途期间用户又滑到池尾（pending=true），且官方还有下一页——
+                // 立即再拉一轮，避免那次请求被吞导致「53/53 滑不动、得往回滑」。
+                // 先清 pending 再调度，防用户连按叠加成无限补拉；新 job 由下一行赋值覆盖。
+                if (pager.pending && pager.hasMore) {
+                    pager.pending = false
+                    loadMoreStartupCategory(category)
+                }
             }
         }
         categoryLoadJobs[category] = job
@@ -7351,7 +7340,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         categoryPagers.clear()
         // 预热任务一起停：池都换了，预热旧池的目标没有意义，还会白占 JS 闸门。
         startupWarmJob?.cancel()
-        neighborWarmJob?.cancel()
         // 脚本热更新后分页会话也会失效，落盘游标必须一起清，否则会请求一个脚本里不存在的页码。
         feedCursor.clear()
         // 个性化 state 同样绑定旧脚本会话，一并重置（owner 保留，下次按当前账号重新起段）。
@@ -8544,10 +8532,6 @@ private const val CONSUME_FEED_MAX_PAGES = 2
 private const val STARTUP_FULL_PREFETCH = 4
 /** 启动整池预热的并发：与前台的 4 路许可错开，留足余量给真正要播的那一路。 */
 private const val STARTUP_WARM_PARALLEL = 2
-/** 切剧后批量 model 预热的部数：一次 preload/v1 请求即可覆盖，再多会挤掉模型缓存（上限 16）。 */
-private const val NEIGHBOR_MODEL_WARM = 6
-/** 切剧后延迟多久开始预热：先让这一次切剧的 resolveMedia 拿到 runtime 与连接。 */
-private const val NEIGHBOR_WARM_DELAY_MS = 350L
 private const val STARTUP_PREFETCH_NEIGHBORS = STARTUP_TARGET_CANDIDATES
 /**
  * 当前播放剧「前 N 集」的批量预热数量，解决「下一集也要加载好久」。

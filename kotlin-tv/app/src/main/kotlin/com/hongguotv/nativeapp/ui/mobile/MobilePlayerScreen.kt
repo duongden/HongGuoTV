@@ -1221,7 +1221,14 @@ fun MobilePlayerScreen(
                     .size(76.dp)
                     .clip(CircleShape)
                     .background(Color(0x66000000))
-                    .clickable { togglePlayWithFlash() },
+                    .clickable {
+                        // 中心常驻大按钮本身就是明确的点击目标：直接续播，不再叠 flash 图标。
+                        // 否则 74dp 的 flash 播放图标会盖在 76dp 的常驻按钮上、原地闪一下
+                        // （fadeIn→停留520ms→fadeOut 近 0.8s）才消失，显得不跟手。
+                        // flash 反馈只留给「双击画面」这种没有明确按钮的手势。
+                        session.play()
+                        poke()
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

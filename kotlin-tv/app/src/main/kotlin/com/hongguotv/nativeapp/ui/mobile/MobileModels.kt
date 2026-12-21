@@ -32,6 +32,8 @@ sealed interface MobileRoute {
         val positionMs: Long = 0L,
     ) : MobileRoute
     data object Settings : MobileRoute
+    /** 「我的」页顶栏「观看统计」入口：仿 iOS 屏幕使用时间，按天+剧展示真实观看时长。 */
+    data object WatchStats : MobileRoute
     data object Theme : MobileRoute
     data object Calendar : MobileRoute
     data object Rank : MobileRoute

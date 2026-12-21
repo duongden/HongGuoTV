@@ -127,6 +127,7 @@ import com.hongguotv.nativeapp.ui.data.ScriptUpdateState
 import com.hongguotv.nativeapp.ui.data.SettingsSnapshot
 import com.hongguotv.nativeapp.ui.data.videoInfoLabel
 import com.hongguotv.nativeapp.ui.nav.Tab
+import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
@@ -174,6 +175,7 @@ fun SettingsScreen(
     var showPlaybackDiagnostics by remember { mutableStateOf(false) }
     var diagnosticsText by remember { mutableStateOf("") }
     val apiStatus by vm.apiStatus.collectAsStateWithLifecycle()
+    val feedHistoryPolicy by vm.feedHistoryPolicy.collectAsStateWithLifecycle()
     val scriptUpdate by vm.scriptUpdate.collectAsStateWithLifecycle()
     val navLayout by vm.navLayout.collectAsStateWithLifecycle()
     val rotation by vm.rotation.collectAsStateWithLifecycle()
@@ -350,7 +352,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(d(16)))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(d(8))) {
                 when (section) {
-                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm, { choice = it }, { slider = it })
+                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm, feedHistoryPolicy, { choice = it }, { slider = it })
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { slider = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
                     SettingsSection.APPEARANCE -> appearancePanel(
                         snapshot = snapshot,
@@ -664,6 +666,7 @@ fun SettingsScreen(
 private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
+    feedHistoryPolicy: FeedHistoryPolicy,
     onChoice: (ChoiceRequest) -> Unit,
     onSlider: (SliderRequest) -> Unit,
 ) {
@@ -753,6 +756,27 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
                         onDismiss = { vm.commitSeekStep() },
                         stepLabel = "一档",
                     ),
+                )
+            },
+        )
+    }
+    item {
+        SettingRow(
+            title = "视频流记录历史",
+            description = "首页放映时哪些短剧写入观看历史 · 与手机端一致",
+            value = feedHistoryPolicy.label,
+            onClick = {
+                onChoice(
+                    ChoiceRequest(
+                        "视频流记录历史",
+                        FeedHistoryPolicy.userOptions.map { Choice(it.key, it.label, it.summary) },
+                        feedHistoryPolicy.key,
+                        description = "控制沉浸放映时哪些短剧写入观看历史，仅影响首页视频流",
+                    ) { key ->
+                        FeedHistoryPolicy.fromKey(key).let { policy ->
+                            if (policy != FeedHistoryPolicy.LEGACY) vm.setFeedHistoryPolicy(policy)
+                        }
+                    },
                 )
             },
         )

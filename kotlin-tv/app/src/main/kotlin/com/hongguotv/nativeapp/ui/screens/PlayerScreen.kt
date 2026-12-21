@@ -274,6 +274,24 @@ fun PlayerScreen(
             onSeriesSwiped(playingId)
         }
     }
+    // 「进入全屏观看」历史策略：TV 的第二层（确定键进的完整控制层，可切集）等价于
+    // 手机 handoff 到全屏播放页。进第二层翻 inVideoFlow=false 并按点播语义落一条
+    // （点开即算看过），回第一层先落第二层进度再恢复 inVideoFlow=true。
+    // 这样 save() 的策略判定与手机端同构：视频流里 FULLSCREEN 不记，进第二层才记。
+    // 手动点剧进来（startupMode=false）不碰，走原本的点播语义。
+    LaunchedEffect(introLayer, startupMode) {
+        if (!startupMode) return@LaunchedEffect
+        if (!introLayer) {
+            if (session.inVideoFlow) {
+                session.inVideoFlow = false
+                session.saveFullscreenView(report = false)
+            }
+        } else if (!session.inVideoFlow) {
+            // 回第一层：趁 inVideoFlow 仍为 false 按点播口径落盘，再恢复视频流态
+            session.saveFullscreenView()
+            session.inVideoFlow = true
+        }
+    }
     // 切标签代次：每次按键 ++，首部加载与整池补全都按代次作废旧结果。
     // 取代原先的 categorySwitching 锁——那把锁在首部加载期间直接 return 掉后续按键，
     // 连按时标签根本不跟手。现在每次按键都立即切标签，旧协程结果作废而非吞键。
@@ -1102,47 +1120,34 @@ fun PlayerScreen(
                 exit = fadeOut(),
             ) {
                 Box(Modifier.fillMaxSize()) {
-                    // 左侧横向渐变：只压暗文字区、把画面让给右侧，贴片感而非整屏黑罩。
+                    // 底部渐变：信息全部下移到底部后，压暗区重心随之移到下方——
+                    // 画面中上部完全露出（不再被左侧 68% 黑罩压暗），只在底部信息区留暗底保证可读。
                     Box(
                         Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(0.68f)
+                            .fillMaxSize()
                             .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        Color(0xE6000000),
-                                        Color(0xA6000000),
-                                        Color(0x3D000000),
-                                        Color.Transparent,
-                                    ),
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    0.52f to Color(0x2E000000),
+                                    1f to Color(0xD9000000),
                                 ),
                             ),
                     )
 
-                    // 主信息：垂直居中偏上，海报 hero 式排版。
+                    // 主信息：贴底、左对齐进度条。从上到下依次为
+                    // 剧目类别(推荐/真人剧/漫剧/AI剧) → 剧名 → 题材标签 → 简介(2行省略) →
+                    // 运营/热度/导览槽 → 播放进度条 → 按键说明。
+                    // 外层铺满全宽（左右 ui.gutter）让进度条与第二层同宽；文字（剧名/简介）单独收窄，
+                    // 右边露给视频，不被长简介占满。整体左缘同一条 ui.gutter 基线，保持左对齐。
+                    val currentItem = activeCandidates.getOrNull(safeStartupIndex) ?: session.series
                     Column(
                         Modifier
-                            .align(Alignment.CenterStart)
-                            .fillMaxWidth(0.62f)
-                            .padding(start = ui.gutter),
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = ui.gutter, end = ui.gutter, bottom = d(30)),
                     ) {
-                        // 品牌行：金线 + 精选推荐。
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier
-                                    .size(width = d(28), height = d(2))
-                                    .background(Gold.Core),
-                            )
-                            Spacer(Modifier.width(d(10)))
-                            Text(
-                                "精选推荐",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Gold.Bright,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        Spacer(Modifier.height(d(16)))
-                        // 剧种标签栏：左右键切换，选中的金色实心、其余描边。第一层专属。
+                        // 剧目类别标签栏：沿用之前那套——推荐/真人剧/漫剧/AI剧，
+                        // 左右键切换，选中的金色实心、其余描边；位置在剧名上方、第一层专属。
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             StartupCategory.entries.forEach { cat ->
                                 val selected = cat == startupCategory
@@ -1165,50 +1170,41 @@ fun PlayerScreen(
                             }
                         }
                         Spacer(Modifier.height(d(14)))
-                        // 剧名：全站最大的字阶，收字距，最多两行。
+                        // 剧名：去掉末尾的 › 箭头，最多两行。宽度收到 0.8，右边露给视频。
                         Text(
-                            session.series.title,
-                            style = MaterialTheme.typography.displaySmall,
+                            currentItem.title,
+                            style = MaterialTheme.typography.headlineSmall,
                             color = Paper.Pure,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(0.8f),
                         )
-                        Spacer(Modifier.height(d(12)))
-                        // 元信息：运营角标（爆剧/上新）+ 榜单 No.N + 热度值 + 全 N 集 + 题材标签。
-                        // 顺序按用户要求：标签在剧名下方、集数前方；缺项自动隐去，不留空档。
-                        // 角标数据来自 JS 下发的 tagInfo/rank/heat，颜色用官方渐变，缺色兜底主题色。
-                        val currentItem = activeCandidates.getOrNull(safeStartupIndex) ?: session.series
-                        val episodeCount = currentItem.episodes.size
-                        val badgesShown = currentItem.hasStartupBadges
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            StartupBadgeRow(currentItem)
-                            if (episodeCount > 0) {
-                                if (badgesShown) Spacer(Modifier.width(d(10)))
-                                Text(
-                                    "全 $episodeCount 集",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Paper.Pure,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(d(6)))
-                                        .background(Rouge.Core)
-                                        .padding(horizontal = d(10), vertical = d(4)),
-                                )
-                            }
-                            val tags = session.series.tags.trim()
-                            if (tags.isNotBlank()) {
-                                if (episodeCount > 0 || badgesShown) Spacer(Modifier.width(d(12)))
-                                Text(
-                                    tags,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Paper.Secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                        // 题材标签：照手机端 InfoChip 逻辑——只留题材词（都市/逆袭/甜宠），
+                        // 剔除剧种词与运营词，≤3 枚；Series 无独立演员字段，演员词一并剔除。
+                        val genreTags = remember(currentItem.id) {
+                            currentItem.tags
+                                .split(Regex("[\\s/·・‧•,，、|]+"))
+                                .map { it.trim() }
+                                .filter { tag ->
+                                    tag.isNotBlank() && tag.length in 2..6 &&
+                                        tag.none { it.isDigit() } &&
+                                        !tag.contains("演员") && !tag.contains("热度") &&
+                                        !tag.contains("万") && !tag.contains("更新") &&
+                                        STARTUP_NON_GENRE_WORDS.none { tag.contains(it, ignoreCase = true) }
+                                }
+                                .distinct()
+                                .take(3)
+                        }
+                        if (genreTags.isNotEmpty()) {
+                            Spacer(Modifier.height(d(12)))
+                            Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
+                                genreTags.forEach { StartupInfoChip(it) }
                             }
                         }
-                        // 简介：克制两行，给画面留呼吸。
-                        val synopsis = session.series.description.trim()
+                        // 简介：最多 2 行，超出省略号，不提供展开。字号随 typography 缩放。
+                        // 宽度收到 0.58 —— 之前铺满 0.72f 占掉右边太多画面，收窄后右边露给视频。
+                        val synopsis = currentItem.description.trim()
                         if (synopsis.isNotBlank()) {
                             Spacer(Modifier.height(d(12)))
                             Text(
@@ -1217,40 +1213,32 @@ fun PlayerScreen(
                                 color = Paper.Secondary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(0.58f),
                             )
                         }
-                        // 候选导览：金色进度轨道 + 序号。
-                        // 池为空 / 只有 1 部时也要画：切栏目的一两秒里如果整条消失，
-                        // 底部会空一片（「切过去下面什么都没有」），改用呼吸槽表达「正在加载」。
-                        Spacer(Modifier.height(d(26)))
-                        StartupProgressRail(activeCandidates.size, safeStartupIndex)
-                    }
-
-                    // 底部操作说明：玻璃质感按键条，确定键用金色强调。
-                    Row(
-                        Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = d(40), start = ui.gutter, end = ui.gutter)
-                            .clip(RoundedCornerShape(d(18)))
-                            .background(Color(0x9910141C))
-                            .border(d(1), Color(0x33E7BE7C), RoundedCornerShape(d(18)))
-                            .padding(horizontal = d(22), vertical = d(14)),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // 第一层四个键帽统一用「确定」的金色强调样式，不再只突出确定键。
-                        StartupKeyHint("◀ ▶", "切换剧种", accent = true)
-                        Spacer(Modifier.width(d(16)))
-                        Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
-                        Spacer(Modifier.width(d(16)))
-                        StartupKeyHint("▲ ▼", "切换剧目", accent = true)
-                        Spacer(Modifier.width(d(16)))
-                        Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
-                        Spacer(Modifier.width(d(16)))
-                        StartupKeyHint("确定", "进入播放", accent = true)
-                        Spacer(Modifier.width(d(16)))
-                        Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
-                        Spacer(Modifier.width(d(16)))
-                        StartupKeyHint("返回", "回到首页", accent = true)
+                        // 贴近进度条的一行：运营标签 + 热度 + 导览槽，左对齐、透明底。
+                        Spacer(Modifier.height(d(16)))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StartupBadgeRow(currentItem)
+                            Spacer(Modifier.width(d(14)))
+                            StartupProgressRail(activeCandidates.size, safeStartupIndex)
+                        }
+                        // 播放进度条：沿用第二层 SeekBar 的视觉（Rouge 渐变 + 白圆点 + 时间码），
+                        // 但纯展示、不抢焦点、不响应 seek——第一层是导览态，方向键留给切剧。
+                        Spacer(Modifier.height(d(16)))
+                        StartupSeekBar(
+                            position = session.position,
+                            duration = session.duration,
+                        )
+                        // 进度条正下方：按键操作说明文字（键帽胶囊已去除），淡色小字。
+                        Spacer(Modifier.height(d(12)))
+                        Text(
+                            "◀▶ 切换剧种　▲▼ 切换剧目　确定 进入播放　返回 首页",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Paper.Tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -3424,32 +3412,77 @@ private fun SeekBar(
     }
 }
 
-/** 第一层操作说明里的单个按键提示：键帽 + 说明文字；确定键用金色强调。 */
+/**
+ * 第一层题材标签的剧种/运营词过滤表：与手机端 MobileImmersiveHomeScreen 的 NON_GENRE_WORDS 同一口径。
+ * tags 里这些词是剧种（真人剧/漫剧/AI剧）或运营词（爆剧/上新），不是题材，按包含匹配剔除。
+ */
+private val STARTUP_NON_GENRE_WORDS = setOf(
+    "真人剧", "真人短剧", "真人", "真人版", "短剧", "微短剧", "电视剧", "网剧", "剧集",
+    "漫剧", "漫画剧", "漫画", "动漫", "动画", "二次元",
+    "AI剧", "AI短剧", "AI生成", "AI",
+    "推荐", "热播", "新剧", "爆剧", "热搜", "首播", "上新", "全集", "更新至", "热播剧",
+)
+
+/** 第一层题材胶囊：照手机端 InfoChip——半透明白底、白字、随屏幕缩放的小胶囊。 */
 @Composable
-private fun StartupKeyHint(key: String, label: String, accent: Boolean = false) {
-    val keyColor = if (accent) Gold.Bright else Paper.Pure
-    val capBg = if (accent) Color(0x33E7BE7C) else Ink.SurfaceTop
-    val capBorder = if (accent) Gold.Core else Ink.Line
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(d(8)))
-                .background(capBg)
-                .border(d(1), capBorder, RoundedCornerShape(d(8)))
-                .padding(horizontal = d(12), vertical = d(6)),
-        ) {
-            Text(
-                key,
-                style = MaterialTheme.typography.labelSmall,
-                color = keyColor,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-        Spacer(Modifier.width(d(8)))
+private fun StartupInfoChip(label: String) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(d(4)))
+            .background(Color(0x33FFFFFF))
+            .padding(horizontal = d(8), vertical = d(4)),
+    ) {
         Text(
             label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (accent) Paper.Primary else Paper.Secondary,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color(0xE6FFFFFF),
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 第一层播放进度条：视觉与第二层 SeekBar 完全一致（灰底槽 + Rouge 渐变已播 + 白圆点 + 时间码），
+ * 但纯展示、不抢焦点、不响应 seek —— 第一层是导览态，方向键留给切剧/切剧种，确定键进第二层。
+ */
+@Composable
+private fun StartupSeekBar(position: Long, duration: Long) {
+    val progress = rememberSmoothProgress(position, duration, playing = true)
+    val density = LocalDensity.current
+    val barHeight = with(density) { d(4).toPx() }
+    val thumbRadius = with(density) { d(4).toPx() }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f).height(d(26))) {
+            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                val centerY = size.height / 2f
+                drawRoundRect(
+                    color = Color(0x33FFFFFF),
+                    topLeft = androidx.compose.ui.geometry.Offset(0f, centerY - barHeight / 2f),
+                    size = androidx.compose.ui.geometry.Size(size.width, barHeight),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barHeight / 2f),
+                )
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(listOf(Rouge.Bright, Rouge.Core)),
+                    topLeft = androidx.compose.ui.geometry.Offset(0f, centerY - barHeight / 2f),
+                    size = androidx.compose.ui.geometry.Size(size.width * progress, barHeight),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barHeight / 2f),
+                )
+                if (progress > 0f) {
+                    drawCircle(
+                        color = Color.White,
+                        radius = thumbRadius,
+                        center = androidx.compose.ui.geometry.Offset(
+                            (size.width * progress).coerceIn(0f, size.width), centerY,
+                        ),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(d(12)))
+        Text(
+            "${formatSeconds(position)} / ${formatSeconds(duration)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Paper.Pure,
         )
     }
 }
