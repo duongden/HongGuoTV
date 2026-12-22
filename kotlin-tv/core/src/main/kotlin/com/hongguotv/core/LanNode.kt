@@ -42,7 +42,7 @@ class LanNode(
     private val trustedDeviceIds: Set<String> = emptySet(),
     private val port: Int = LanProtocol.DEFAULT_TCP_PORT,
     /** 手机端持久身份凭证，随 HELLO 以 clientToken 发送；电视端留空。 */
-    private val selfToken: String = "",
+    private var selfToken: String = "",
     /** 电视端已配对设备的 clientToken（deviceId → token），免码重连时严格校验。 */
     private val trustedTokens: Map<String, String> = emptyMap(),
     /** 电视端首次配对成功时回调（deviceId → clientToken），由上层持久化。 */
@@ -59,6 +59,14 @@ class LanNode(
     private val seq = AtomicLong(0L)
     private val acceptThread: Thread
     private val tickThread: Thread
+    /**
+     * 统一写线程：Android 禁止主线程做网络 IO（BlockGuard 抛 NetworkOnMainThreadException）。
+     * 状态回调/播控/同步都在主线程触发，直接写 socket 会抛异常并被 send 当作网络错误关掉会话，
+     * 表现为刚提示「已连接」就秒断。所有写帧投递到本线程串行执行，调用方不阻塞。
+     */
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hongguotv-lan-write").apply { isDaemon = true }
+    }
 
     val tcpPort: Int get() = listener.localPort
     val connectedPeers: List<LanProtocol.Device> get() = peers.values.mapNotNull { it.peer }
@@ -86,6 +94,11 @@ class LanNode(
         tickThread = Thread({ tickLoop() }, "hongguotv-lan-tick").apply { isDaemon = true; start() }
     }
 
+    /** 手机端按目标电视设置本次握手使用的 clientToken（每电视独立，删除信任后可单独失效）。 */
+    fun setSelfToken(token: String) {
+        if (role == LanProtocol.Role.PHONE && token.isNotBlank()) selfToken = token
+    }
+
     /** 配对成功后登记设备与 token，使本次会话内掉线重连免码；无 token 不登记。 */
     fun trustDevice(id: String, clientToken: String = "") {
         if (id.isNotBlank() && clientToken.isNotBlank()) runtimeTrustedTokens[id] = clientToken
@@ -104,6 +117,12 @@ class LanNode(
         currentPin = null
         pinExpiresAt = 0L
     }
+
+    /** 配对码是否已失效（无码或超过有效期）。电视端据此自动换新码，避免手机输到过期码。 */
+    fun pinExpired(): Boolean = currentPin == null || System.currentTimeMillis() >= pinExpiresAt
+
+    /** 配对码剩余有效毫秒数（电视端用于展示倒计时）。 */
+    fun pinRemainingMs(): Long = (pinExpiresAt - System.currentTimeMillis()).coerceAtLeast(0L)
 
     /** 手机主动连接电视；pin 仅首次配对需要，已配对设备用 token 即可。 */
     fun connectTo(device: LanProtocol.Device, pin: String? = null, token: String? = null): Boolean {
@@ -188,10 +207,19 @@ class LanNode(
 
     override fun close() {
         stopped.set(true)
+        runCatching { writer.shutdownNow() }
         runCatching { listener.close() }
         peers.values.forEach { it.close() }
         peers.clear()
     }
+
+    /** 把一次写帧投递到节点写线程；已关闭/队列拒绝返回 false，写失败交给 onFailure。 */
+    private fun enqueueWrite(onFailure: () -> Unit, block: () -> Unit): Boolean = runCatching {
+        writer.execute {
+            runCatching(block).onFailure { onFailure() }
+        }
+        true
+    }.getOrDefault(false)
 
     private fun acceptLoop() {
         try {
@@ -328,18 +356,28 @@ class LanNode(
 
         fun send(type: LanProtocol.Type, data: JSONObject): Boolean {
             if (closed.get()) return false
-            return runCatching {
-                LanProtocol.sendJson(output, type, data)
-                true
-            }.getOrElse { close(); false }
+            // 先编码再查上限：超限只丢弃这一条消息并返回 false，绝不关闭整条会话。
+            // 之前 writeFrame 抛「帧过大」被 runCatching 当成网络异常直接 close()，
+            // 连接成功后的首包同步一旦超 256KB，就会把刚建立的连接瞬间掐断。
+            val payload = runCatching {
+                LanProtocol.envelope(type, data).toString().toByteArray(Charsets.UTF_8)
+            }.getOrNull() ?: return false
+            if (payload.isEmpty() || payload.size > LanProtocol.MAX_JSON_BYTES) return false
+            // 异步写：绝不把 socket 写放在调用线程（主线程写会触发 NetworkOnMainThreadException 并误关会话）。
+            return enqueueWrite(onFailure = { close() }) {
+                LanProtocol.writeFrame(output, LanProtocol.FLAG_JSON, payload)
+            }
         }
 
         fun sendChunk(chunk: LanProtocol.FileChunk): Boolean {
             if (closed.get()) return false
-            return runCatching {
-                LanProtocol.writeFrame(output, LanProtocol.FLAG_FILE_CHUNK, LanProtocol.chunkPayload(chunk.transferId, chunk.seq, chunk.data))
-                true
-            }.getOrElse { close(); false }
+            val payload = runCatching {
+                LanProtocol.chunkPayload(chunk.transferId, chunk.seq, chunk.data)
+            }.getOrNull() ?: return false
+            if (payload.isEmpty() || payload.size > LanProtocol.MAX_CHUNK_BYTES) return false
+            return enqueueWrite(onFailure = { close() }) {
+                LanProtocol.writeFrame(output, LanProtocol.FLAG_FILE_CHUNK, payload)
+            }
         }
 
         fun readLoop() {

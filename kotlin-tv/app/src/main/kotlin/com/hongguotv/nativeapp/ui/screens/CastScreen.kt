@@ -15,6 +15,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -51,11 +52,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -87,8 +90,8 @@ import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
 
 /** 票根纸色：比纯白暖一档，印二维码不会反白刺眼，也和全局 Paper 色系对得上。 */
-private val TicketPaper = Color(0xFFF6F1E7)
-private val QrInk = Color(0xFF0B0D12)
+internal val TicketPaper = Color(0xFFF6F1E7)
+internal val QrInk = Color(0xFF0B0D12)
 
 /**
  * 投播页。
@@ -176,7 +179,15 @@ fun CastScreen(
 // ------------------------------------------------------------------ 左栏：文案与状态
 
 @Composable
-private fun CastCopy(state: CastState, modifier: Modifier = Modifier, onOpenLan: () -> Unit = {}) {
+internal fun CastCopy(
+    state: CastState,
+    modifier: Modifier = Modifier,
+    onOpenLan: () -> Unit = {},
+    /** 接入「互联」双页后，局域网入口由分段切换条承担，改显示通道重启按钮。 */
+    showLanEntry: Boolean = true,
+    onRestart: () -> Unit = {},
+    restartFocus: FocusRequester? = null,
+) {
     Column(modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -220,24 +231,45 @@ private fun CastCopy(state: CastState, modifier: Modifier = Modifier, onOpenLan:
         Spacer(Modifier.height(d(16)))
         AddressBar(state)
         Spacer(Modifier.height(d(18)))
-        // 局域网互动入口：与扫码投播并列，手机 App 直连（甩屏/一起看/同步），不经云端。
-        Row(
-            Modifier
-                .clip(RoundedCornerShape(d(14)))
-                .background(Gold.Core.copy(alpha = 0.14f))
-                .border(d(1f), Gold.Core.copy(alpha = 0.5f), RoundedCornerShape(d(14)))
-                .clickable { onOpenLan() }
-                .padding(horizontal = d(18), vertical = d(12)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Rounded.CastConnected, null, tint = Gold.Core, modifier = Modifier.size(d(20)))
-            Spacer(Modifier.width(d(10)))
-            Column {
-                Text("手机直连 · 局域网互动", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
-                Text("配对后甩屏、一起看、发弹幕、双向同步", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+        if (showLanEntry) {
+            // 局域网互动入口：与扫码投播并列，手机 App 直连（甩屏/一起看/同步），不经云端。
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(d(14)))
+                    .background(Gold.Core.copy(alpha = 0.14f))
+                    .border(d(1f), Gold.Core.copy(alpha = 0.5f), RoundedCornerShape(d(14)))
+                    .clickable { onOpenLan() }
+                    .padding(horizontal = d(18), vertical = d(12)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.CastConnected, null, tint = Gold.Core, modifier = Modifier.size(d(20)))
+                Spacer(Modifier.width(d(10)))
+                Column {
+                    Text("手机直连 · 局域网互动", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+                    Text("配对后甩屏、一起看、发弹幕、双向同步", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+                }
+                Spacer(Modifier.width(d(10)))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = Gold.Core, modifier = Modifier.size(d(18)))
             }
-            Spacer(Modifier.width(d(10)))
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = Gold.Core, modifier = Modifier.size(d(18)))
+        } else if (state.phase == CastPhase.FAILED || !state.running) {
+            // 互联双页里局域网入口由分段条承担；这里只在通道异常/停止时给一个焦点明确的重启键。
+            val interaction = remember { MutableInteractionSource() }
+            val focused by interaction.collectIsFocusedAsState()
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(d(14)))
+                    .background(if (focused) Color(0x24FFFFFF) else Color(0x0DFFFFFF))
+                    .border(d(1.2f), if (focused) Gold.Core else Ink.LineSoft, RoundedCornerShape(d(14)))
+                    .then(if (restartFocus != null) Modifier.focusRequester(restartFocus) else Modifier)
+                    .focusable(interactionSource = interaction)
+                    .clickable(interactionSource = interaction, indication = null, onClick = onRestart)
+                    .padding(horizontal = d(18), vertical = d(12)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Refresh, null, tint = if (focused) Gold.Core else Paper.Secondary, modifier = Modifier.size(d(19)))
+                Spacer(Modifier.width(d(10)))
+                Text("重新开启投播通道", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
@@ -345,7 +377,7 @@ private fun BreathingDot(color: Color, active: Boolean) {
 // ------------------------------------------------------------------ 右栏：二维码票根
 
 @Composable
-private fun TicketQr(state: CastState) {
+internal fun TicketQr(state: CastState, animate: Boolean = true) {
     val bitmap = rememberQrImage(state.url)
     val notch = Color(0xFF07080D)
     Box {
@@ -393,7 +425,7 @@ private fun TicketQr(state: CastState) {
                         // 720px 位图缩到票根里，用双线性而不是最近邻：最近邻会丢掉细模块，扫码失败。
                         filterQuality = FilterQuality.Medium,
                     )
-                    ScanSweep(active = state.phase == CastPhase.READY && state.received == 0)
+                    ScanSweep(active = animate && state.phase == CastPhase.READY && state.received == 0)
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
@@ -454,7 +486,7 @@ private fun TicketQr(state: CastState) {
 }
 
 @Composable
-private fun BoxScope.TicketNotch(color: Color, alignment: Alignment, modifier: Modifier) {
+internal fun BoxScope.TicketNotch(color: Color, alignment: Alignment, modifier: Modifier) {
     Box(
         modifier
             .align(alignment)
@@ -465,7 +497,7 @@ private fun BoxScope.TicketNotch(color: Color, alignment: Alignment, modifier: M
 }
 
 @Composable
-private fun DashedDivider(color: Color) {
+internal fun DashedDivider(color: Color) {
     Canvas(Modifier.fillMaxWidth().height(d(1))) {
         drawLine(
             color = color,
@@ -479,7 +511,7 @@ private fun DashedDivider(color: Color) {
 
 /** 等待扫码时的金色扫光：只在「通道就绪且还没人投」时出现，成功投播后自然停。 */
 @Composable
-private fun BoxScope.ScanSweep(active: Boolean) {
+internal fun BoxScope.ScanSweep(active: Boolean) {
     if (!active) return
     val transition = rememberInfiniteTransition(label = "cast-sweep")
     val progress by transition.animateFloat(
@@ -527,7 +559,7 @@ private fun activeStep(state: CastState): Int = when {
 }
 
 @Composable
-private fun StepStrip(state: CastState, modifier: Modifier = Modifier) {
+internal fun StepStrip(state: CastState, modifier: Modifier = Modifier) {
     val active = activeStep(state)
     Row(
         modifier

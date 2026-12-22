@@ -11,6 +11,10 @@ import org.json.JSONObject
  * 所有字符串字段经 [LanProtocol.safeText] 截断，JSON 解析容错，任何异常报文都不应影响播放。
  */
 object LanModels {
+    /** 弹幕落点区域归一化：0 全屏随机、1 上部、2 中部、3 下部（区域内随机选行）。 */
+    fun danmakuPosition(value: Int) = value.coerceIn(0, 3)
+    /** ×N 归一化：1..999。 */
+    fun danmakuRepeat(value: Int) = value.coerceIn(1, 999)
 
     /** 一端当前播放状态；供手机副屏、回家续播、双屏同看使用。 */
     data class Playback(
@@ -26,6 +30,8 @@ object LanModels {
         val playing: Boolean = false,
         val episodes: List<String> = emptyList(),
         val senderName: String = "",
+        /** 对端当前媒体音量百分比 0..100，-1 表示未上报。 */
+        val volume: Int = -1,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("seriesId", seriesId).put("title", title).put("cover", cover)
@@ -35,6 +41,7 @@ object LanModels {
             .put("playing", playing)
             .put("episodes", JSONArray().also { episodes.forEach(it::put) })
             .put("senderName", senderName)
+            .put("volume", volume)
 
         companion object {
             fun fromJson(json: JSONObject): Playback = Playback(
@@ -53,13 +60,36 @@ object LanModels {
                         .filter { it.isNotBlank() }.take(2000)
                 }.orEmpty(),
                 senderName = LanProtocol.safeText(json.optString("senderName"), 40),
+                volume = json.optInt("volume", -1).takeIf { it in 0..100 } ?: -1,
             )
         }
     }
 
-    /** 甩屏接力：与 [Playback] 同构，额外带「是否请求接管」语义。 */
-    fun handoffJson(playback: Playback, requestId: Long): JSONObject =
-        playback.toJson().put("requestId", requestId)
+    /** 甩屏接力：与 [Playback] 同构，额外带一次请求 id，便于回执匹配。 */
+    fun handoffJson(playback: Playback, requestId: Long, includeEpisodes: Boolean = true): JSONObject =
+        if (includeEpisodes) playback.toJson().put("requestId", requestId)
+        else playback.copy(episodes = emptyList()).toJson().put("requestId", requestId)
+
+    /** 甩屏接力回执：接收端确认已接住并开始播放，手机端据此提示，避免「假成功」。 */
+    data class HandoffAck(
+        val requestId: Long = 0L,
+        val ok: Boolean = false,
+        val title: String = "",
+        val reason: String = "",
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("requestId", requestId).put("ok", ok)
+            .put("title", title).put("reason", reason)
+
+        companion object {
+            fun fromJson(json: JSONObject): HandoffAck = HandoffAck(
+                requestId = json.optLong("requestId"),
+                ok = json.optBoolean("ok"),
+                title = LanProtocol.safeText(json.optString("title"), 120),
+                reason = LanProtocol.safeText(json.optString("reason"), 120),
+            )
+        }
+    }
 
     /** 播控指令。 */
     data class Command(
@@ -67,10 +97,14 @@ object LanModels {
         val positionMs: Long = 0L,
         val deltaMs: Long = 0L,
         val episodeIndex: Int = -1,
+        val volume: Int = -1,
+        /** 目标季剧 id；仅 [LanProtocol.Action.SERIES] 用于切季。 */
+        val seriesId: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("action", action.wire).put("positionMs", positionMs)
             .put("deltaMs", deltaMs).put("episodeIndex", episodeIndex)
+            .put("volume", volume).put("seriesId", seriesId)
 
         companion object {
             fun fromJson(json: JSONObject): Command? {
@@ -80,21 +114,32 @@ object LanModels {
                     positionMs = json.optLong("positionMs").coerceAtLeast(0L),
                     deltaMs = json.optLong("deltaMs"),
                     episodeIndex = json.optInt("episodeIndex", -1),
+                    volume = json.optInt("volume", -1),
+                    seriesId = LanProtocol.safeText(json.optString("seriesId"), 120),
                 )
             }
         }
     }
 
-    /** 一条跨端弹幕（手机发到电视/电视发到手机，实时上屏）。 */
+    /**
+     * 一条跨端弹幕（手机发到电视/电视发到手机，实时上屏）。
+     * [position] 落点区域：0=全屏随机、1=上部随机、2=中部随机、3=下部随机（均在所属区域内随机选行）；
+     * [repeat] 自定义 ×N（1..999），作为这条弹幕的热度值——是否升格为焦点弹幕由接收端
+     * 「全局焦点弹幕设置」（总开关 + 焦点阈值档，含彩蛋档）判定，不由发送端指定。
+     * 字号与颜色不随报文走，由接收端播放页当前设置决定。
+     */
     data class Danmaku(
         val text: String,
         val color: Int? = null,
         val sender: String = "",
         val atMs: Long = 0L,
+        val position: Int = 0,
+        val repeat: Int = 1,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("text", text).put("color", color ?: JSONObject.NULL)
             .put("sender", sender).put("at", atMs)
+            .put("pos", position).put("rep", repeat)
 
         companion object {
             fun fromJson(json: JSONObject): Danmaku? {
@@ -106,6 +151,8 @@ object LanModels {
                     color = color,
                     sender = LanProtocol.safeText(json.optString("sender"), 40),
                     atMs = json.optLong("at"),
+                    position = danmakuPosition(json.optInt("pos", 0)),
+                    repeat = danmakuRepeat(json.optInt("rep", 1)),
                 )
             }
         }
@@ -115,29 +162,48 @@ object LanModels {
     data class WatchParty(
         val enabled: Boolean = false,
         val seriesId: String = "",
+        val title: String = "",
         val episodeId: String = "",
         val episodeIndex: Int = 0,
+        val episodeLabel: String = "",
         val positionMs: Long = 0L,
         val playing: Boolean = false,
         val hostId: String = "",
         /** 进度校正是否由 host 主导（guest 只跟随，避免两端互相拉扯）。 */
         val isHost: Boolean = false,
+        /**
+         * 一起看握手阶段：
+         * [STAGE_INVITE] 手机邀请电视；[STAGE_ACCEPT] 电视同意（电视为唯一 host）；
+         * [STAGE_REJECT] 电视拒绝；[STAGE_LEAVE] 任一方退出；[STAGE_SYNC] 进度心跳（默认，兼容旧端）。
+         */
+        val stage: String = STAGE_SYNC,
     ) {
         fun toJson(): JSONObject = JSONObject()
-            .put("enabled", enabled).put("seriesId", seriesId).put("episodeId", episodeId)
-            .put("episodeIndex", episodeIndex).put("positionMs", positionMs)
+            .put("enabled", enabled).put("seriesId", seriesId).put("title", title)
+            .put("episodeId", episodeId).put("episodeIndex", episodeIndex)
+            .put("episodeLabel", episodeLabel).put("positionMs", positionMs)
             .put("playing", playing).put("hostId", hostId).put("isHost", isHost)
+            .put("stage", stage)
 
         companion object {
+            const val STAGE_INVITE = "invite"
+            const val STAGE_ACCEPT = "accept"
+            const val STAGE_REJECT = "reject"
+            const val STAGE_LEAVE = "leave"
+            const val STAGE_SYNC = "sync"
+
             fun fromJson(json: JSONObject): WatchParty = WatchParty(
                 enabled = json.optBoolean("enabled"),
                 seriesId = LanProtocol.safeText(json.optString("seriesId"), 120),
+                title = LanProtocol.safeText(json.optString("title"), 120),
                 episodeId = LanProtocol.safeText(json.optString("episodeId"), 120),
                 episodeIndex = json.optInt("episodeIndex"),
+                episodeLabel = LanProtocol.safeText(json.optString("episodeLabel"), 60),
                 positionMs = json.optLong("positionMs").coerceAtLeast(0L),
                 playing = json.optBoolean("playing"),
                 hostId = LanProtocol.safeText(json.optString("hostId"), 120),
                 isHost = json.optBoolean("isHost"),
+                stage = LanProtocol.safeText(json.optString("stage", STAGE_SYNC), 20).ifBlank { STAGE_SYNC },
             )
         }
     }

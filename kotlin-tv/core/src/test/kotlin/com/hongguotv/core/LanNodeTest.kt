@@ -165,4 +165,53 @@ class LanNodeTest {
             fake.close(); tv.close()
         }
     }
+
+    @Test fun rotatedClientTokenRequiresNewPin() {
+        // 模拟「删除信任设备」：手机为该电视轮换 clientToken 后，旧绑定失效，必须重新输配对码。
+        val tvDevice = LanProtocol.Device("tv-rot", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val phoneDevice = LanProtocol.Device("phone-rot", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        var boundToken: String? = null
+        val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
+            allowLoopback = true, onPairBound = { _, token -> boundToken = token }, port = 0)
+        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
+            allowLoopback = true, selfToken = "token-old", port = 0)
+        try {
+            val peer = LanProtocol.Device("tv-rot", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
+            assertTrue(phone.connectTo(peer, pin = tv.issuePin()))
+            assertEquals("token-old", boundToken)
+            phone.disconnect("tv-rot")
+            // 删除信任后轮换为新 token：无配对码的免码连接必须被拒。
+            phone.setSelfToken("token-rotated")
+            assertFalse(phone.connectTo(peer))
+            assertTrue(tv.connectedPeers.isEmpty())
+            // 重新输电视上的 6 位码后绑定新 token，恢复免码。
+            assertTrue(phone.connectTo(peer, pin = tv.issuePin()))
+            assertEquals("token-rotated", boundToken)
+            phone.disconnect("tv-rot")
+            assertTrue(phone.connectTo(peer))
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun oversizedMessageDoesNotKillSession() {
+        val tvDevice = LanProtocol.Device("tv-big", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val phoneDevice = LanProtocol.Device("phone-big", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val pin = tv.issuePin()
+            val peer = LanProtocol.Device("tv-big", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
+            assertTrue(phone.connectTo(peer, pin = pin))
+            // 超过 256KB 的单个 JSON 帧必须只发送失败，不能把已建立的会话关掉。
+            val huge = JSONObject().put("blob", "x".repeat(LanProtocol.MAX_JSON_BYTES + 1024))
+            assertFalse(phone.send("tv-big", LanProtocol.Type.SYNC_DATA, huge))
+            Thread.sleep(200)
+            assertTrue(phone.connectedPeers.isNotEmpty())
+            assertTrue(tv.connectedPeers.isNotEmpty())
+            assertTrue(phone.send("tv-big", LanProtocol.Type.NOTICE, JSONObject().put("text", "still-alive")))
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
 }

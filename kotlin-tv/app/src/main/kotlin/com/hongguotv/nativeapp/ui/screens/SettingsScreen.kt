@@ -1582,7 +1582,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
         add(Choice("SETTINGS", "设置", "冷启动进入设置页"))
         add(Choice(PlaybackExtras.STARTUP_RECOMMEND, "推荐放映", "打开即进选剧画面，返回键回首页"))
         add(Choice(PlaybackExtras.STARTUP_SEARCH, "搜索", "冷启动进入搜索页"))
-        add(Choice(PlaybackExtras.STARTUP_CAST, "投播", "冷启动进入投播页"))
+        add(Choice(PlaybackExtras.STARTUP_CAST, "互联", "冷启动进入互联页（扫码投播 / 局域网直连）"))
         navLayout.shortcuts.filter { it.enabled }.forEach { s ->
             add(Choice("${PlaybackExtras.STARTUP_SHORTCUT_PREFIX}${s.id}", s.label, "启动应用 · ${s.packageName}"))
         }

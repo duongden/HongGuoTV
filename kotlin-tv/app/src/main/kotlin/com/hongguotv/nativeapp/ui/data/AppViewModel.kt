@@ -449,6 +449,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val immersiveChannelPages = ConcurrentHashMap<StartupCategory, Int>()
 
+    /**
+     * 沉浸首页推荐池「本进程已按 swipedStore 旋转过一次」标志。
+     * 之前是 Composable 里的 rememberSaveable：进第二层全屏（切路由使首页整棵 dispose）再返回时
+     * 该状态丢失 → 返回瞬间又跑一次 recommendForIndicator → 池顺序被 rotate → 同一页码指向另一部剧，
+     * 切剧 effect 据此把共享会话切走，表现为「进全屏再返回，视频有概率变了」。
+     * 提到 VM 单例后整个进程生命周期只旋转一次；刷新/清池时重置。
+     */
+    var immersiveRecommendRotated: Boolean = false
+
     fun savedImmersiveChannelPage(category: StartupCategory): Int = immersiveChannelPages[category] ?: 0
 
     fun saveImmersiveChannelPage(category: StartupCategory, page: Int) {
@@ -2834,6 +2843,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     playing = s.playing,
                     episodes = s.episodes,
                     senderName = local.deviceName,
+                    volume = runCatching {
+                        val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                        val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+                        if (max > 0) am!!.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) * 100 / max else -1
+                    }.getOrDefault(-1),
                 )
             }
 
@@ -2849,9 +2863,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     com.hongguotv.core.LanProtocol.Action.EPISODE -> if (command.episodeIndex >= 0) s.selectEpisode(command.episodeIndex)
                     com.hongguotv.core.LanProtocol.Action.NEXT -> s.next()
                     com.hongguotv.core.LanProtocol.Action.PREV -> s.previous()
-                    com.hongguotv.core.LanProtocol.Action.STOP -> s.pauseAndSave()
-                    com.hongguotv.core.LanProtocol.Action.SERIES -> Unit
+                    com.hongguotv.core.LanProtocol.Action.STOP -> {
+                        s.pauseAndSave()
+                        // 一起看对端退出播放：本端也退出播放页，而不是只暂停留在播放页。
+                        if (lan.state.value.watchParty) {
+                            _state.update { st -> st.copy(lanExitPlaybackSeq = st.lanExitPlaybackSeq + 1) }
+                        }
+                    }
+                    com.hongguotv.core.LanProtocol.Action.SERIES -> {
+                        val targetId = command.seriesId
+                        if (targetId.isBlank() || targetId == s.series.id) return
+                        viewModelScope.launch {
+                            val seasons = withContext(Dispatchers.IO) {
+                                runCatching { repository.seasons(s.series.id) }.getOrDefault(emptyList())
+                            }
+                            val entry = seasons.firstOrNull { it.series.id == targetId && !it.upcoming }
+                            if (s.isReleased) return@launch
+                            if (entry != null) {
+                                s.selectSeason(entry, command.episodeIndex.coerceAtLeast(0))
+                            } else {
+                                // 季表尚未覆盖目标时按剧 id 直接拉详情切播。
+                                val detail = withContext(Dispatchers.IO) {
+                                    runCatching { repository.detail(targetId) }.getOrNull()
+                                }
+                                if (!s.isReleased && !detail?.episodes.isNullOrEmpty()) {
+                                    s.switchSeries(detail.series, detail.episodes)
+                                    s.selectEpisode(command.episodeIndex.coerceIn(0, detail.episodes.lastIndex))
+                                }
+                            }
+                        }
+                    }
+                    com.hongguotv.core.LanProtocol.Action.VOLUME -> {
+                        if (command.volume in 0..100) runCatching {
+                            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                            val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+                            if (am != null && max > 0) {
+                                val target = (command.volume * max / 100f).toInt().coerceIn(0, max)
+                                am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0)
+                            }
+                        }
+                    }
                 }
+            }
+
+            override fun pauseForPartyApproval() {
+                activePlayer?.takeIf { !it.isReleased }?.pauseAndSave()
             }
 
             override fun acceptHandoff(playback: com.hongguotv.core.LanModels.Playback) {
@@ -2916,7 +2972,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun showRemoteDanmaku(danmaku: com.hongguotv.core.LanModels.Danmaku) {
-                activePlayer?.takeIf { !it.isReleased }?.showRemoteDanmaku(danmaku.text, danmaku.color)
+                activePlayer?.takeIf { !it.isReleased }?.showRemoteDanmaku(
+                    text = danmaku.text,
+                    color = danmaku.color,
+                    position = danmaku.position,
+                    repeat = danmaku.repeat,
+                )
             }
 
             override fun buildSyncPayload(): JSONObject = JSONObject().apply {
@@ -6578,7 +6639,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun startupTargetLabel(target: String): String = when {
         target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND -> "推荐放映"
         target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SEARCH -> "搜索"
-        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_CAST -> "投播"
+        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_CAST -> "互联"
         target.startsWith(com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SHORTCUT_PREFIX) -> {
             val id = target.removePrefix(com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SHORTCUT_PREFIX)
             navLayout.value.shortcuts.firstOrNull { it.id == id }?.label ?: "已移除的应用"
@@ -7560,6 +7621,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 清空剧种候选池缓存：脚本热更新后剧 ID / 分集可能变，避免用到旧数据。 */
     fun clearStartupCategoryPools() {
+        immersiveRecommendRotated = false
         categoryPools.clear()
         categoryPoolsComplete.clear()
         categoryFirstJobs.values.forEach { it.cancel() }

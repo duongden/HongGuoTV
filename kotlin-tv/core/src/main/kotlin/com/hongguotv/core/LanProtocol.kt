@@ -50,7 +50,7 @@ object LanProtocol {
     const val DEFAULT_TCP_PORT = 9899
 
     /** 6 位配对码有效期。 */
-    const val PIN_TTL_MS = 180_000L
+    const val PIN_TTL_MS = 60_000L
 
     enum class Role(val wire: String) { TV("tv"), PHONE("phone");
         companion object { fun from(wire: String?): Role? = entries.firstOrNull { it.wire == wire } }
@@ -63,7 +63,7 @@ object LanProtocol {
         PING("ping"), PONG("pong"),
         PLAY_STATE("play_state"),
         COMMAND("command"),
-        HANDOFF("handoff"),
+        HANDOFF("handoff"), HANDOFF_ACK("handoff_ack"),
         DANMAKU("danmaku"),
         WATCH_PARTY("watch_party"),
         SYNC_DATA("sync_data"),
@@ -79,6 +79,8 @@ object LanProtocol {
         SEEK("seek"), SEEK_BY("seek_by"),
         EPISODE("episode"), NEXT("next"), PREV("prev"),
         SERIES("series"), STOP("stop"),
+        /** 设置对端媒体音量（volume 为 0..100 百分比）。 */
+        VOLUME("volume"),
         ;
         companion object { fun from(wire: String?): Action? = entries.firstOrNull { it.wire == wire } }
     }

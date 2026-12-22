@@ -2,15 +2,18 @@
 package com.hongguotv.nativeapp.ui.components
 
 import android.graphics.Bitmap
+import android.util.LruCache
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
 import java.io.ByteArrayOutputStream
-import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 二维码生成。模块色用墨色而不是纯黑：印在暖白票根上更柔和，
@@ -68,7 +71,28 @@ fun qrPngBytes(content: String, size: Int = 480): ByteArray? = runCatching {
     stream.toByteArray()
 }.getOrNull()
 
-/** 地址不变时复用同一张位图，避免每次重组都重新编码。 */
+/** 跨页面、跨 tab 复用的二维码位图缓存：切「投播/手机互动」回来不再重编码。 */
+private val qrBitmapCache = LruCache<String, ImageBitmap>(8)
+
+/**
+ * 地址不变时复用同一张位图，且首次编码放到 IO 线程。
+ * 之前是同步 `remember { qrImageBitmap(...) }`，480×480 的 ZXing 编码 + 逐像素填充
+ * 在 TV 主线程上要几百毫秒，切页回来或地址刷新时表现为明显卡顿。
+ */
 @Composable
-fun rememberQrImage(content: String, size: Int = 720): ImageBitmap? =
-    remember(content, size) { qrImageBitmap(content, size) }
+fun rememberQrImage(content: String, size: Int = 720): ImageBitmap? {
+    val key = "$content|$size"
+    return produceState(
+        initialValue = if (content.isBlank()) null else qrBitmapCache.get(key),
+        key,
+    ) {
+        if (content.isBlank()) {
+            value = null
+            return@produceState
+        }
+        qrBitmapCache.get(key)?.let { value = it; return@produceState }
+        value = withContext(Dispatchers.IO) {
+            qrImageBitmap(content, size)?.also { qrBitmapCache.put(key, it) }
+        }
+    }.value
+}

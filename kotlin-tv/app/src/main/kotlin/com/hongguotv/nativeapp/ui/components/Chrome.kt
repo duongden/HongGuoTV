@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -92,6 +93,7 @@ fun TopBar(
     onSelect: (Tab) -> Unit,
     onSearch: () -> Unit,
     onCast: () -> Unit = {},
+    /** 顶栏「互联」胶囊：进入电视端互联页（投播 / 手机互动 两页可切换）。 */
     /** 顶栏可见项（内置页 + 直达），按用户自定义次序排列；空时回退到内置项。 */
     navEntries: List<com.hongguotv.nativeapp.ui.nav.NavEntry> = emptyList(),
     onSelectEntry: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit = {},
@@ -263,7 +265,7 @@ fun TopBar(
                 )
                 Spacer(Modifier.width(d(16)))
             }
-            CastEntry(onCast)
+            CastEntryButton("互联", Icons.Rounded.Cast, onCast)
             Spacer(Modifier.width(d(10)))
             RoundIconButton(Icons.Rounded.Search, onSearch, size = d(44), iconSize = d(21), contentDescription = "搜索")
             Spacer(Modifier.width(d(14)))
@@ -362,7 +364,7 @@ private fun NavItem(
 }
 
 @Composable
-private fun CastEntry(onClick: () -> Unit) {
+private fun CastEntryButton(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale by animateFloatAsState(if (focused) 1.06f else 1f, tween(150), label = "cast-entry")
@@ -377,12 +379,11 @@ private fun CastEntry(onClick: () -> Unit) {
             .padding(start = d(13), end = d(15), top = d(8), bottom = d(8)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 金色只给这一处：投播是「把手机内容带进来」的入口，
-        // 和普通导航区分开，用户不用第二次找它在哪。
-        Icon(Icons.Rounded.Cast, null, tint = Gold.Core, modifier = Modifier.size(d(17)))
+        // 沿用原「投播」小胶囊样式：金色只给图标，不放大、不做实心底，遥控器聚焦才点亮描边。
+        Icon(icon, null, tint = Gold.Core, modifier = Modifier.size(d(17)))
         Spacer(Modifier.width(d(7)))
         Text(
-            "投播",
+            label,
             style = MaterialTheme.typography.labelSmall.let { base ->
                 base.copy(fontSize = base.fontSize * 1.35f, lineHeight = base.lineHeight * 1.35f)
             },

@@ -574,6 +574,8 @@ data class AppState(
     val cast: CastState = CastState(),
     /** 局域网甩屏接力的一次性开播请求；消费后清空。 */
     val lanOpen: LanOpen? = null,
+    /** 一起看对端退出播放时自增，驱动本端退出播放页；0 表示无。 */
+    val lanExitPlaybackSeq: Int = 0,
     val script: ScriptUpdateState = ScriptUpdateState(),
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */
     val scriptSetup: ScriptSetupState = ScriptSetupState(),

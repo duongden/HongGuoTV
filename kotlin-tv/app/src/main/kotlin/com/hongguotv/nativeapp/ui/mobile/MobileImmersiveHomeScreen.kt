@@ -203,11 +203,10 @@ fun MobileImmersiveHomeScreen(
     // 推荐频道即使池非空也要走一次：recommendForIndicator 内部 resumeOrdered 会把池 rotate 到
     // 第一个没 swiped 的剧。开机已填好池，若这里因 items 非空直接 return，就永远从池首开始——
     // 那正是「每次打开都是这几部」。该函数幂等（已 rotate 后再调不会再变），内部单飞不重复拉网络。
-    var recommendRotated by rememberSaveable { mutableStateOf(false) }
     fun loadChannel(force: Boolean = false) {
         val target = category
         val needsRecommendRotate =
-            target == StartupCategory.RECOMMEND && items.isNotEmpty() && !recommendRotated
+            target == StartupCategory.RECOMMEND && items.isNotEmpty() && !vm.immersiveRecommendRotated
         if (!force && !needsRecommendRotate && (items.isNotEmpty() || loadingCategory == target)) return
         loadingCategory = target
         channelError = null
@@ -228,7 +227,7 @@ fun MobileImmersiveHomeScreen(
                     // 任何意外异常都不能让 loadingCategory 卡在 target 上（会永久停在加载态/空态）。
                     emptyList()
                 }
-                if (target == StartupCategory.RECOMMEND) recommendRotated = true
+                if (target == StartupCategory.RECOMMEND) vm.immersiveRecommendRotated = true
                 // 池可能已被后台补齐/其他路径填上：读实时 StateFlow，不依赖本协程捕获的陈旧 items。
                 val poolNonEmpty = when (target) {
                     StartupCategory.RECOMMEND -> vm.startupCandidates.value.isNotEmpty()
@@ -363,7 +362,15 @@ fun MobileImmersiveHomeScreen(
     // pagerState 虽按 key(channel) 重建，但 settledPage 仍是同一个数字时本 effect 不重跑，
     // 旧剧就一直播着（「切过去还在播放之前的」）。channel 一变即触发，switchSeries 内部
     // discardQueue + prepare 会立刻停掉旧剧并起播新剧。
-    LaunchedEffect(settledPage, sharedSession, hasItems, channel) {
+    // 关键：pagerScrolling 必须进 key。之前漏了它——快速滑动时 settledPage 先变、当时
+    // 还在滚动中被 early-return 跳过，停稳后 key 不再变化，切剧 effect 永远不重跑：
+    // 首页显示新剧封面，共享会话却一直播着上一部（声音在播、画面定格封面）。
+    // 停稳那一刻必须重跑一次，把会话切到当前页并起播。
+    val settledSeriesKey = items.getOrNull(settledPage)?.id
+    // 记录上一次处理切剧时的停稳页（按频道隔离）：用来区分「用户真的翻页了」和
+    // 「池顺序被后台改了（recommend 旋转/分批补全/去重），页码没动但该页换成了另一部剧」。
+    var lastSwitchPage by remember(channel) { mutableStateOf(settledPage) }
+    LaunchedEffect(settledPage, settledSeriesKey, sharedSession, hasItems, channel, pagerScrolling) {
         val s = sharedSession ?: return@LaunchedEffect
         if (pagerScrolling) return@LaunchedEffect
         val active = items.getOrNull(settledPage) ?: return@LaunchedEffect
@@ -374,9 +381,20 @@ fun MobileImmersiveHomeScreen(
         // 暂停态时主动 play() 起播：play() 会清 pauseAfterAsyncReady 并恢复播放。
         // 注意只针对「本次 effect 由 channel 变化触发、且确实没在播」的情况，不影响用户主动暂停。
         if (s.series.id == active.id) {
+            lastSwitchPage = settledPage
             if (!s.playing) s.play()
             return@LaunchedEffect
         }
+        val pageChanged = settledPage != lastSwitchPage
+        val playingIdx = items.indexOfFirst { it.id == s.series.id }
+        // 不是翻页、且共享会话正在播的剧仍在当前池里：说明是池顺序变了（不是用户选剧）。
+        // 以会话为真相源，把 pager 拉回正在播的那一部；绝不能按旧的页码把会话切到别的剧——
+        // 这正是「进入全屏再返回，视频有概率变了」的根因（返回瞬间池被旋转，同页码指向另一部）。
+        if (!pageChanged && playingIdx >= 0) {
+            if (playingIdx != settledPage) pagerState.scrollToPage(playingIdx)
+            return@LaunchedEffect
+        }
+        lastSwitchPage = settledPage
         CrashReporter.log(
             "FEED",
             "切剧 page=$settledPage ${s.series.id}->${active.id} eps=${active.episodes.size} pool=${items.size}",
@@ -585,7 +603,7 @@ private fun ImmersiveSeriesPage(
     // 又要在信息区判断题材行是否还有内容，两处共用同一份解析结果。
     val official = series.badgeInfo.takeIf { it.isUsable }
     val heatText = remember(series.id) { series.heatLabel() }
-    val preview = rememberMobileFeedPreview(series, previewActive, vm, sharedSession)
+    val preview = rememberMobileFeedPreview(series, previewActive, vm, sharedSession, forceShared = true)
     val showPreviewTouch = preview.player != null && !preview.failed
     val favoriteCountText = remember(preview.favoriteText) {
         preview.favoriteText.trim()
@@ -607,8 +625,10 @@ private fun ImmersiveSeriesPage(
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        // 封面只用于首帧前的打底：首帧渲染后即移除，避免视频画面上下留白处残留海报。
-        if (!preview.firstFrame) {
+        // 封面只用于首帧前的打底：与 MobileFeedVideoLayer 的 alpha 判据保持完全一致，
+        // 直接读 session.firstFrameReady（含 surface 重绑/弱网下的兜底置位），
+        // 不再等 preview 的 90ms 镜像，避免「声音在播、视频层已显示但封面仍盖着」的错位。
+        if (!(sharedSession?.firstFrameReady == true || preview.firstFrame)) {
             MobileImage(
                 url = series.cover,
                 modifier = Modifier.fillMaxSize(),

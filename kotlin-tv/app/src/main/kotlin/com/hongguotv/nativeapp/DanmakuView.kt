@@ -21,6 +21,7 @@ import com.hongguotv.core.Danmaku
 import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.DanmakuLoader
 import com.hongguotv.core.DanmakuPrefs
+import com.hongguotv.core.LanModels
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -872,27 +873,139 @@ class DanmakuView(
     }
 
     // ---------------------------------------------------------------- 局域网实时弹幕
-    // 与官方弹幕完全隔离：墙钟驱动、固定 6 秒横穿、轮转轨道，从下往上排布，不和顶部滚动弹幕抢位。
+    // 与官方弹幕完全隔离：墙钟驱动、固定 6 秒横穿、区域内随机选行，不占用官方滚动轨道。
+    // 升格为焦点的跨端弹幕则并入焦点层（独立墙钟槽位），复用官方焦点胶囊、字号、配色与槽位调度，
+    // 并与官方焦点共享锚点避让，避免两套焦点互相叠在一起。
     private data class RemoteBullet(
         val bitmap: Bitmap,
         val startWall: Long,
-        val lane: Int,
+        val row: Int,
+        val y: Float,
+        /** 自定义 ×N：正文位图只含正文，×1→×N 在绘制时按行程爬坡。 */
+        val repeat: Int,
+        val color: Int,
     )
 
+    /** 跨端弹幕 ×N 爬坡：与官方滚动弹幕同一节奏（38%~90% 行程、每步 200ms）。 */
+    private fun remoteRepeatAt(b: RemoteBullet, wall: Long): Int {
+        if (b.repeat <= 1) return b.repeat
+        val delay = remoteTravelMs * REPEAT_START_PCT / 100
+        val window = remoteTravelMs * (REPEAT_END_PCT - REPEAT_START_PCT) / 100
+        val steps = b.repeat - 1
+        val growMs = (steps * REPEAT_STEP_MS).coerceAtMost(window)
+        val elapsed = (wall - b.startWall) - delay
+        if (elapsed <= 0L) return 1
+        if (elapsed >= growMs) return b.repeat
+        return 1 + (elapsed * steps / growMs).toInt().coerceIn(0, steps)
+    }
+
     private val remoteBullets = ArrayList<RemoteBullet>(8)
-    private var remoteLaneCursor = 0
+    /** 跨端焦点：墙钟驱动，与官方 [hotSlots] 共用锚点避让与外观档，但时间轴独立，不受媒体进度影响。 */
+    private val remoteHotSlots = ArrayList<HotSlot>(4)
+    /** 每条弹幕行的上次落点墙钟，用于区域内随机时避开刚用过的行，防止连发叠字。 */
+    private val remoteRowLastUsed = LongArray(16)
+    private val remoteRandom = Random(SystemClock.elapsedRealtime())
     private val remoteTravelMs = 6_000L
 
-    override fun showRemote(text: String, color: Int?) {
+    /**
+     * 跨端弹幕颜色跟随本端播放页当前颜色设置：
+     * 0=默认（保留对端颜色或白）、1=多彩、2..9=八种单色。
+     * 字号/描边/不透明度由 [fill]/[outline]/[opacityAlpha] 自带，同样跟随播放页设置。
+     */
+    private fun remoteColor(senderColor: Int?, text: String): Int = when {
+        colorMode == COLOR_MODE_COLORFUL ->
+            senderColor ?: COLORFUL_COLORS[Math.floorMod(text.hashCode(), COLORFUL_COLORS.size)]
+        colorMode >= COLOR_MODE_FIRST -> COLOR_VALUES[colorMode - COLOR_MODE_FIRST]
+        else -> senderColor ?: Color.WHITE
+    }
+
+    /** 跨端弹幕可用行区域：避开顶部状态栏与底部控制条，行高跟随当前字号档。 */
+    private fun remoteRowGeometry(): Triple<Float, Float, Int> {
+        val rowH = lineHeightPx.coerceAtLeast(baseTextSize * 1.4f)
+        val topPad = (height * 0.06f).coerceAtLeast(0f)
+        val bottomPad = (height * 0.10f).coerceAtLeast(0f)
+        val rows = ((height - topPad - bottomPad) / rowH).toInt().coerceIn(3, remoteRowLastUsed.size)
+        return Triple(topPad, rowH, rows)
+    }
+
+    /** 在所选区域内随机挑一行，并优先避开 [REMOTE_ROW_COOLDOWN_MS] 内刚用过的行。 */
+    private fun pickRemoteRow(position: Int, rows: Int, wall: Long): Int {
+        val pos = LanModels.danmakuPosition(position)
+        val first = when (pos) {
+            1 -> 0
+            2 -> rows / 3
+            3 -> (rows * 2) / 3
+            else -> 0
+        }
+        val lastExclusive = when (pos) {
+            1 -> (rows / 3).coerceAtLeast(first + 1)
+            2 -> ((rows * 2) / 3).coerceAtLeast(first + 1)
+            3 -> rows
+            else -> rows
+        }
+        val candidates = (first until lastExclusive.coerceAtMost(rows)).toList().ifEmpty { listOf(0) }
+        val cool = candidates.filter { wall - remoteRowLastUsed[it] >= REMOTE_ROW_COOLDOWN_MS }
+        val pool = cool.ifEmpty { candidates }
+        val picked = pool[remoteRandom.nextInt(pool.size)]
+        remoteRowLastUsed[picked] = wall
+        return picked
+    }
+
+    /** 升格焦点：直接占一个焦点槽位，共用槽位上限、锚点避让与配色规则，×N 由 [repeat] 指定。 */
+    private fun pushRemoteHot(text: String, tint: Int, repeat: Int, wall: Long) {
+        val maxSlots = DanmakuPrefs.focusSlotsCount(focusSlots).coerceAtMost(HOT_SLOTS_HARD_CAP).coerceAtLeast(1)
+        remoteHotSlots.removeAll { wall >= it.startMs + it.hot.holdMs }
+        val occupied = remoteHotSlots.map { it.slot }.toSet()
+        val free = (0 until maxSlots).firstOrNull { it !in occupied }
+        if (free == null) {
+            // 焦点槽已满：顶掉最旧的一条，保证用户刚发的焦点弹幕立即上屏。
+            val oldest = remoteHotSlots.minByOrNull { it.startMs } ?: return
+            remoteHotSlots.remove(oldest)
+            val all = ArrayList<HotSlot>(hotSlots.size + remoteHotSlots.size).apply {
+                addAll(hotSlots); addAll(remoteHotSlots)
+            }
+            val anchor = anchorForSlot(oldest.slot, all)
+            val palette = paletteForSlot(oldest.slot, text)
+            val hot = Hot(text, tint, repeat, wall, holdMsPref, TextKey(text, tint))
+            remoteHotSlots.add(HotSlot(hot, wall, oldest.slot, anchor.first, anchor.second, palette))
+        } else {
+            val all = ArrayList<HotSlot>(hotSlots.size + remoteHotSlots.size).apply {
+                addAll(hotSlots); addAll(remoteHotSlots)
+            }
+            val anchor = anchorForSlot(free, all)
+            val palette = paletteForSlot(free, text)
+            val hot = Hot(text, tint, repeat, wall, holdMsPref, TextKey(text, tint))
+            remoteHotSlots.add(HotSlot(hot, wall + free * HOT_STAGGER_MS, free, anchor.first, anchor.second, palette))
+        }
+    }
+
+    override fun showRemote(
+        text: String,
+        color: Int?,
+        position: Int,
+        repeat: Int,
+    ) {
         if (width <= 0 || text.isBlank()) return
         val clean = text.take(80)
-        val tint = color ?: Color.WHITE
+        val n = LanModels.danmakuRepeat(repeat)
+        val tint = remoteColor(color, clean)
+        val wall = SystemClock.uptimeMillis()
+        // 焦点升格完全跟随全局焦点弹幕设置：总开关关闭→不升格；彩蛋档→任意弹幕升格为焦点。
+        // 其余档位由官方弹幕按窗口峰值统计升格；单条跨端弹幕不参与统计，×N 只决定自身爬坡。
+        val threshold = DanmakuPrefs.focusThreshold(focusThreshold)
+        if (focusEnabled && threshold == DanmakuPrefs.FOCUS_THRESHOLD_EGG) {
+            pushRemoteHot(clean, tint, n, wall)
+            invalidate()
+            return
+        }
+        // 普通跨端弹幕：正文位图只烤正文，×N 后缀随行程从 ×1 爬到 ×N（与官方滚动弹幕同款）。
         val bodyWidth = fill.measureText(clean)
         val bitmap = bakeText(clean, tint, bodyWidth)
-        val lanes = 4
-        val lane = remoteLaneCursor++ % lanes
+        val (topPad, rowH, rows) = remoteRowGeometry()
+        val row = pickRemoteRow(position, rows, wall)
+        val y = (topPad + row.toFloat() * rowH).coerceIn(0f, (height - bitmap.height).coerceAtLeast(0).toFloat())
         synchronized(remoteBullets) {
-            remoteBullets += RemoteBullet(bitmap, SystemClock.uptimeMillis(), lane)
+            remoteBullets += RemoteBullet(bitmap, wall, row, y, n, tint)
             while (remoteBullets.size > 16) remoteBullets.removeAt(0)
         }
         invalidate()
@@ -902,15 +1015,22 @@ class DanmakuView(
         val wall = SystemClock.uptimeMillis()
         synchronized(remoteBullets) {
             remoteBullets.removeAll { wall - it.startWall > remoteTravelMs + 200L }
-            if (remoteBullets.isEmpty()) return
-            val rowH = lineHeightPx.coerceAtLeast(baseTextSize * 1.4f)
-            val bottom = height.toFloat()
+        }
+        if (remoteHotSlots.isNotEmpty()) {
+            remoteHotSlots.removeAll { wall >= it.startMs + it.hot.holdMs }
+            for (slot in remoteHotSlots) drawHot(canvas, slot, wall)
+        }
+        bitmapPaint.alpha = opacityAlpha
+        synchronized(remoteBullets) {
             for (b in remoteBullets) {
                 val progress = (wall - b.startWall).toFloat() / remoteTravelMs.toFloat()
                 if (progress < 0f || progress > 1f) continue
                 val x = width.toFloat() - (width.toFloat() + b.bitmap.width) * progress
-                val y = (bottom - rowH * (b.lane + 1)).coerceAtLeast(0f)
-                canvas.drawBitmap(b.bitmap, x, y, bitmapPaint)
+                canvas.drawBitmap(b.bitmap, x, b.y, bitmapPaint)
+                if (b.repeat > 1) {
+                    val n = remoteRepeatAt(b, wall)
+                    canvas.drawBitmap(suffixBitmap(suffixLabel(n), b.color), x + b.bitmap.width, b.y, bitmapPaint)
+                }
             }
         }
     }
@@ -1179,6 +1299,7 @@ class DanmakuView(
         hotPlayedThroughMs = Long.MIN_VALUE
         hotCursor = 0
         hotSlots.clear()
+        remoteHotSlots.clear()
         // 注意：评论池不在这里清。resetHot 同时被「设置变更」与「切集重绑」调用，
         // 若在此清池，播放中改定格时长/外观会误清本集评论、导致剩余部分不再补评论焦点。
         // 评论池只在真正切集（bind）时清，由 clearCommentFocusPool() 负责。
@@ -1345,6 +1466,7 @@ class DanmakuView(
         positionProvider = { 0L }
         contentRows = 0
         resetHot()
+        synchronized(remoteBullets) { remoteBullets.clear() }
         clearCommentFocusPool()
         clearTextCache()
         // 不设 GONE：仅清空数据、running=false，tick 照常跑，重新 bind 后下一帧即恢复。
@@ -1392,6 +1514,8 @@ class DanmakuView(
         private const val HOT_SUFFIX_SAMPLE_TAIL = 10
         private const val HOT_SUFFIX_SAMPLE_MID = 20
         /** 同批激活的错峰间隔：按槽位号递增，避免多条完全同步弹出显呆板。 */
+        /** 跨端弹幕同一行最短复用间隔：区域内随机但不是纯赌运气，连发自动错行。 */
+        private const val REMOTE_ROW_COOLDOWN_MS = 900L
         private const val HOT_STAGGER_MS = 90L
         /** 出场缩放动画时长与起始缩放比。 */
         private const val HOT_POP_MS = 260L

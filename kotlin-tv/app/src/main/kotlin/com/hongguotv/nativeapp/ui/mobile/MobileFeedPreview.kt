@@ -68,9 +68,15 @@ internal class MobileFeedPreview(
      * 为 null 时保持旧的轻量试看行为。
      */
     private val session: PlayerSession? = null,
-) {
+    /**
+     * 暗场 feed 专用：强制单播放器模式，绝不退化到自建 ExoPlayer。
+     * 之前共享会话一旦短暂为 null / 已释放，首页就自建试看 ExoPlayer 出声；
+     * 此时进全屏又会另建 PlayerSession，同一部剧两路声音叠播、画面定格在封面。
+     */
+    private val forceShared: Boolean = false,
+) : com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.Owner {
     val sharedSession: PlayerSession? get() = session
-    private val usingSession: Boolean get() = session != null
+    private val usingSession: Boolean get() = forceShared || session != null
     private var mirrorJob: Job? = null
     var player by mutableStateOf<ExoPlayer?>(null)
         private set
@@ -123,6 +129,13 @@ internal class MobileFeedPreview(
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (!ended) paused = !playWhenReady
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && !ended) {
+                paused = false
+                com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.claim(this@MobileFeedPreview)
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -180,7 +193,7 @@ internal class MobileFeedPreview(
     // 不自建 ExoPlayer、不 pause session（多页 preview 会争抢），播放/暂停由上层统一驱动。
 
     private fun setActiveShared(scope: CoroutineScope, active: Boolean) {
-        val s = session ?: return
+        val s = session?.takeIf { !it.isReleased } ?: return
         if (!active) {
             mirrorJob?.cancel()
             mirrorJob = null
@@ -209,6 +222,8 @@ internal class MobileFeedPreview(
                     // ExoPlayer 的实时位置/时长到 session.position/duration。否则共享模式下
                     // position 永远停在起播点：进度条不动、进播放页也接不上第一层进度。
                     s.refreshPosition()
+                    // 心跳兜底：首帧事件丢失 / surface 换绑漏发时，主动把画面层从封面切到视频。
+                    s.ensureFeedFirstFrameVisible()
                     // 仅在引用真正变化时赋值，避免每 90ms 触发 MobileFeedVideoLayer 重组。
                     if (player !== s.player) player = s.player
                     firstFrame = s.firstFrameReady
@@ -279,6 +294,8 @@ internal class MobileFeedPreview(
     }
 
     private fun open(scope: CoroutineScope) {
+        // 暗场 feed 只允许共享会话：没有会话就安静等会话就绪，绝不另起 ExoPlayer 出声。
+        if (forceShared) return
         if (released || job?.isActive == true) return
         val gen = ++generation
         job = scope.launch(Dispatchers.Main.immediate) {
@@ -334,6 +351,8 @@ internal class MobileFeedPreview(
             favoriteText = item.favoriteText
             try {
                 val exo = ExoPlayer.Builder(context).build()
+                // 自建试看也是独立音频源：登记进全局互斥，任何一方起播都会先停掉另一方。
+                com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.register(this@MobileFeedPreview)
                 exo.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
@@ -341,6 +360,7 @@ internal class MobileFeedPreview(
                         .build(),
                     false,
                 )
+                com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.claim(this@MobileFeedPreview)
                 exo.playWhenReady = true
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(series.id)
@@ -392,6 +412,12 @@ internal class MobileFeedPreview(
                 val dur = runCatching { exo.duration }.getOrDefault(0L)
                 if (pos > 0L) positionMs = pos
                 if (dur > 0L) durationMs = dur
+                // 首帧回调丢失兜底：已解码出视频格式且 READY/在播时撤掉封面。
+                if (!firstFrame && (exo.videoFormat != null || exo.videoSize.width > 0) &&
+                    (exo.playbackState == Player.STATE_READY || exo.isPlaying)
+                ) {
+                    firstFrame = true
+                }
                 if (exo.playbackState == Player.STATE_ENDED) {
                     if (dur > 0L) positionMs = dur
                     break
@@ -466,6 +492,7 @@ internal class MobileFeedPreview(
     }
 
     private fun releasePlayer() {
+        com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.unregister(this)
         progressJob?.cancel()
         progressJob = null
         commentsJob?.cancel()
@@ -481,6 +508,13 @@ internal class MobileFeedPreview(
         val video = remote
         remote = null
         if (video != null) runCatching { video.close() }
+    }
+
+    /** 被另一个播放源抢占：立刻暂停自建试看，避免与全屏/其它会话叠音。 */
+    override fun pauseBecauseOtherStarted() {
+        if (released) return
+        runCatching { player?.pause() }
+        paused = true
     }
 
     fun release() {
@@ -517,13 +551,19 @@ internal fun rememberMobileFeedPreview(
     active: Boolean,
     vm: AppViewModel,
     sharedSession: PlayerSession? = null,
+    forceShared: Boolean = false,
 ): MobileFeedPreview {
     val context = LocalContext.current
-    // key 带上 session 是否就绪：首屏池未加载时可能先以 null 建成自建模式，
-    // 共享 session 就绪后必须重建 preview 才能切到单播放器，避免两套播放器并存。
+    // key 带上会话实例与是否就绪：共享会话就绪（或换了新实例）后必须重建 preview，
+    // 否则会拿着 null/已释放的旧会话空转或退化成自建 ExoPlayer，形成第二路声音。
     val sessionReady = sharedSession != null && !sharedSession.isReleased
-    val preview = remember(series.id, sessionReady) {
-        MobileFeedPreview(context.applicationContext, vm, series, sharedSession)
+    val sessionKey = if (sessionReady) sharedSession else null
+    val preview = remember(series.id, sessionReady, sessionKey, forceShared) {
+        MobileFeedPreview(
+            context.applicationContext, vm, series,
+            session = sessionKey,
+            forceShared = forceShared,
+        )
     }
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current

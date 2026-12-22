@@ -41,8 +41,18 @@ interface DanmakuRenderer {
     /** 页面级驱动开关：仅进出播放页调用，与集级 bind/unbind 解耦。 */
     fun activate(active: Boolean) {}
 
-    /** 局域网实时弹幕：以墙钟时间独立叠加播放，不进入官方弹幕调度与缓冲。 */
-    fun showRemote(text: String, color: Int? = null) {}
+    /**
+     * 局域网实时弹幕：以墙钟时间独立叠加播放，不进入官方弹幕调度与缓冲。
+     * [position] 落点区域 0=随机/1=上部/2=中部/3=下部（区域内随机选行）；
+     * [repeat] 自定义 ×N（热度值），是否升格为焦点弹幕由本端全局焦点设置判定。
+     * 字号与颜色由本端播放页当前设置决定，不由报文指定。
+     */
+    fun showRemote(
+        text: String,
+        color: Int? = null,
+        position: Int = 0,
+        repeat: Int = 1,
+    ) {}
 
     /** 诊断快照，供心跳日志确认弹幕状态。 */
     fun diagnostics(): String = "n/a"

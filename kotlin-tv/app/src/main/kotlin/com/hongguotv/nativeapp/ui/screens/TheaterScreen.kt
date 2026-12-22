@@ -82,14 +82,15 @@ import com.hongguotv.nativeapp.ui.theme.ui
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 
-/** 剧场的三个主类型。剧场语境里「短剧」就是真人剧，用更明确的说法。 */
-private val theaterTypes = listOf(ContentType.SHORT, ContentType.COMIC, ContentType.AI)
+/** 剧场主类型：综合（官方 bookmall 找剧首页流，用 null 表示）+ 真人剧/漫剧/AI剧。与手机端一致。 */
+private val theaterTypes: List<ContentType?> = listOf(null, ContentType.SHORT, ContentType.COMIC, ContentType.AI)
 
 /** 距离末尾还有这么多项时就开始取下一页，避免用户真的滑到底才等网络。 */
 private const val PREFETCH_DISTANCE = 12
 
-private val ContentType.theaterLabel: String
+private val ContentType?.theaterLabel: String
     get() = when (this) {
+        null -> "综合"
         ContentType.SHORT -> "真人剧"
         else -> label
     }
@@ -114,11 +115,30 @@ fun TheaterScreen(
     val gridState = rememberLazyGridState()
     // 筛选默认收起：主页面只留一条控制带，海报第一时间就能看到。
     var filtersOpen by rememberSaveable { mutableStateOf(false) }
+    // 当前生效主类型：综合用 null 表示（state.comprehensive），与手机端 DiscoverGenres 同口径。
+    val activeTab: ContentType? = if (state.comprehensive) null else state.type
+    // 点「综合」自动收起筛选；点「筛选」若当前在综合，则先跳到真人剧再展开筛选面板。
+    LaunchedEffect(state.comprehensive) {
+        if (state.comprehensive) filtersOpen = false
+    }
+    // 从综合态点筛选会顺带把 activeTab 从 null 切到真人剧；此时焦点应留在「筛选」入口
+    // （按「下」即进入筛选面板），不能被下面的 activeTab 焦点重置抢回类型栏。
+    val filterEntryFocus = remember { FocusRequester() }
+    var pendingFilterFocus by remember { mutableStateOf(false) }
+    fun toggleFilters() {
+        if (state.comprehensive) {
+            onType(ContentType.SHORT)
+            filtersOpen = true
+            pendingFilterFocus = true
+        } else {
+            filtersOpen = !filtersOpen
+        }
+    }
     // 无限滚动：直接订阅布局信息，滚到末行就补一页。
     // 不用 distinctUntilChanged：加载完一页后如果用户还在底部，状态仍是 nearEnd，
     // 去重会把它当成「没变化」而不再触发，表现就是滚到底要手动再动一下才继续。
     // 重复调用由 ViewModel 的 loading/loadingMore/hasMore 守卫拦掉。
-    LaunchedEffect(gridState, state.hasMore, state.items.size, state.page, state.type) {
+    LaunchedEffect(gridState, state.hasMore, state.items.size, state.page, activeTab) {
         if (!state.hasMore) return@LaunchedEffect
         snapshotFlow {
             val info = gridState.layoutInfo
@@ -128,7 +148,7 @@ fun TheaterScreen(
     }
 
     // 换类型/换筛选后回到顶部，否则旧列表的滚动位置会留在半截，看起来像「跳到了别的页」。
-    LaunchedEffect(state.type, state.selection) {
+    LaunchedEffect(activeTab, state.selection) {
         gridState.scrollToItem(0)
     }
     // 焦点回到顶栏时回顶：与本页换筛选回顶同源，只在确实偏离顶部时滚，避免无谓触发。
@@ -159,9 +179,20 @@ fun TheaterScreen(
             if (type == theaterTypes.first() && entryFocus != null) entryFocus else FocusRequester()
         }
     }
-    LaunchedEffect(state.type) {
+    LaunchedEffect(activeTab, pendingFilterFocus) {
+        if (pendingFilterFocus) {
+            repeat(8) {
+                if (filterEntryFocus.tryRequestFocus()) {
+                    pendingFilterFocus = false
+                    return@LaunchedEffect
+                }
+                withFrameNanos { }
+            }
+            pendingFilterFocus = false
+            return@LaunchedEffect
+        }
         repeat(6) {
-            val target = typeFoci[state.type]
+            val target = typeFoci[activeTab]
             if (target != null && target.tryRequestFocus()) return@LaunchedEffect
             withFrameNanos { }
         }
@@ -206,21 +237,22 @@ fun TheaterScreen(
                         }
                         Spacer(Modifier.height(d(18)))
                         TheaterControlBar(
-                            activeType = state.type,
+                            activeType = activeTab,
                             onType = onType,
                             filtersOpen = filtersOpen,
                             selectedCount = selectedCount,
-                            onToggleFilters = { filtersOpen = !filtersOpen },
+                            onToggleFilters = { toggleFilters() },
                             entryFocus = entryFocus,
                             upFocus = upFocus,
                             typeFoci = typeFoci,
+                            filterEntryFocus = filterEntryFocus,
                         )
                         if (state.loading && state.items.isNotEmpty()) {
                             Spacer(Modifier.height(d(10)))
                             LoadingSweep(label = "theater-sweep")
                         }
                         AnimatedVisibility(
-                            visible = filtersOpen,
+                            visible = filtersOpen && !state.comprehensive,
                             enter = expandVertically() + fadeIn(),
                             exit = shrinkVertically() + fadeOut(),
                         ) {
@@ -292,14 +324,15 @@ fun TheaterScreen(
  */
 @Composable
 private fun TheaterControlBar(
-    activeType: ContentType,
+    activeType: ContentType?,
     onType: (ContentType?) -> Unit,
     filtersOpen: Boolean,
     selectedCount: Int,
     onToggleFilters: () -> Unit,
     entryFocus: FocusRequester? = null,
     upFocus: FocusRequester? = null,
-    typeFoci: Map<ContentType, FocusRequester> = emptyMap(),
+    typeFoci: Map<ContentType?, FocusRequester> = emptyMap(),
+    filterEntryFocus: FocusRequester? = null,
 ) {
     Row(
         Modifier
@@ -336,6 +369,7 @@ private fun TheaterControlBar(
             count = selectedCount,
             onClick = onToggleFilters,
             upFocus = upFocus,
+            focusRequester = filterEntryFocus,
         )
     }
 }
@@ -384,12 +418,19 @@ private fun TypeTab(
 }
 
 @Composable
-private fun FilterEntry(expanded: Boolean, count: Int, onClick: () -> Unit, upFocus: FocusRequester? = null) {
+private fun FilterEntry(
+    expanded: Boolean,
+    count: Int,
+    onClick: () -> Unit,
+    upFocus: FocusRequester? = null,
+    focusRequester: FocusRequester? = null,
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore
     Row(
         Modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier)
             .clip(RoundedCornerShape(d(999)))
             .background(if (focused) Color(0x1FFFFFFF) else Color.Transparent)

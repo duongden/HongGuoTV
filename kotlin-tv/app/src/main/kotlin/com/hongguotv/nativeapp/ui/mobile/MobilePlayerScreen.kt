@@ -60,7 +60,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -220,6 +223,9 @@ fun MobilePlayerScreen(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val appState by vm.state.collectAsStateWithLifecycle()
+    val lanState by vm.lan.state.collectAsStateWithLifecycle()
+    // 仅当已连上电视才显示「接力到电视」入口，未连接时完全隐藏。
+    val tvConnected = lanState.connected != null
     val settingsSnapshot: SettingsSnapshot = remember(appState.settingsRevision) { vm.settingsSnapshot() }
     val sleepState by vm.sleepState.collectAsStateWithLifecycle()
     // 播放设置随设置页即时生效；设置落盘时 settingsRevision 自增触发重新读取。
@@ -252,6 +258,8 @@ fun MobilePlayerScreen(
     DisposableEffect(session) {
         vm.setActivePlayer(session)
         onDispose {
+            // 一起看时本机退出播放页，立刻通知对端一起退出。
+            vm.lan.notifyPlaybackClosed()
             vm.setActivePlayer(null)
             vm.setPlaybackActive(false)
             // 外部共享会话由上层统一释放，播放页退出不能 release（否则 feed 回去就黑屏）。
@@ -262,14 +270,32 @@ fun MobilePlayerScreen(
     LaunchedEffect(session) {
         snapshotFlow { session.playing || session.buffering }.collect { vm.setPlaybackActive(it) }
     }
+    // 「自动甩屏接力」：手机真正起播时把当前进度静默推给已连电视（LanHub 内部按键去重、仅手机端生效）。
+    LaunchedEffect(session) {
+        snapshotFlow { session.playing }.collect { playing -> if (playing) vm.lan.autoHandoffIfEnabled() }
+    }
     // 兜底起播：进入播放页即保证 playWhenReady 为真（从暗场试看交接、后台恢复等时序也自动起播）。
     LaunchedEffect(session) {
-        session.play()
+        if (!vm.lan.state.value.partyPendingApproval) session.play()
+    }
+    // 手机发出一起看邀请后强制暂停，等待电视同意期间禁止播放。
+    LaunchedEffect(lanState.partyPendingApproval) {
+        if (lanState.partyPendingApproval) session.pauseAndSave()
+    }
+    // 一起看由电视端唯一控制剧/集：手机会话锁掉自动连播/跨季，完全跟随电视心跳。
+    LaunchedEffect(lanState.watchParty) {
+        session.setFollowHostOnly(lanState.watchParty)
     }
     // 点剧名进详情覆盖层：静默暂停并落盘（session 留在后台、不销毁），关闭后原样续播。
     // 不用 session.pause() 的界面态：覆盖层全屏遮住播放页，这里只管播放器本身。
     LaunchedEffect(detailOverlayOpen) {
-        if (detailOverlayOpen) session.pauseAndSave() else session.play()
+        if (detailOverlayOpen) {
+            session.pauseAndSave()
+            vm.lan.notifyPlaybackToggle(false)
+        } else if (!vm.lan.state.value.partyPendingApproval) {
+            session.play()
+            vm.lan.notifyPlaybackToggle(true)
+        }
     }
     LaunchedEffect(Unit) {
         while (true) {
@@ -293,6 +319,7 @@ fun MobilePlayerScreen(
         vm.sleepFire.collect { action ->
             if (action == SleepAction.PAUSE) {
                 session.pauseAndSave()
+                vm.lan.notifyPlaybackToggle(false)
                 vm.toast("定时到点，已暂停播放")
             }
         }
@@ -334,6 +361,13 @@ fun MobilePlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var sheet by remember { mutableStateOf(PlayerSheet.NONE) }
+    // 进入一起看的瞬间关闭已打开的选集面板，避免留着可点的假入口。
+    LaunchedEffect(lanState.watchParty) {
+        if (lanState.watchParty) {
+            sheet = PlayerSheet.NONE
+            session.clearPanelPreview()
+        }
+    }
     // 本集评论面板：第二层自己持有开关，点评论按钮同帧置 true、直接在本页挂载 Sheet，
     // 不再经过「跨层回调 → 根层 commentsSeq/key 强制重组」那条不稳定链路。
     var commentsOpen by remember { mutableStateOf(false) }
@@ -362,6 +396,12 @@ fun MobilePlayerScreen(
     // 竖屏沉浸：默认跟随设置，也支持双指张开/捏合临时切换。
     var portraitImmersive by remember { mutableStateOf(portraitHideDefault) }
     LaunchedEffect(portraitHideDefault) { portraitImmersive = portraitHideDefault }
+    // 一起看中退出播放页的确认弹窗（防误触把双方一起看都结束）。
+    var exitPartyConfirm by remember { mutableStateOf(false) }
+    // 一起看中「发弹幕到电视」输入浮层。
+    var lanDanmakuOpen by remember { mutableStateOf(false) }
+    var lanDanmakuText by remember { mutableStateOf("") }
+    var lanDanmakuRepeat by remember { mutableStateOf("1") }
 
     // 返回桌面自动进入画中画：后台播放开启时不抢小窗，保持息屏听剧。
     val pip = rememberPlayerPictureInPicture(
@@ -369,7 +409,11 @@ fun MobilePlayerScreen(
         playing = session.playing,
         videoWidth = session.videoWidth,
         videoHeight = session.videoHeight,
-        onTogglePlay = { session.togglePlay() },
+        onTogglePlay = {
+            val next = !session.playing
+            session.togglePlay()
+            vm.lan.notifyPlaybackToggle(next)
+        },
     )
     val inPip = pip.active
     if (!inPip) {
@@ -388,11 +432,16 @@ fun MobilePlayerScreen(
     DisposableEffect(session, backgroundPlayback) {
         if (backgroundPlayback) {
             BackgroundPlaybackBridge.attach(object : BackgroundPlaybackBridge.Listener {
-                override fun onTogglePlay() = session.togglePlay()
+                override fun onTogglePlay() {
+                    val next = !session.playing
+                    session.togglePlay()
+                    vm.lan.notifyPlaybackToggle(next)
+                }
                 override fun onNextEpisode() = session.next()
                 override fun onPreviousEpisode() = session.previous()
                 override fun onStopBackground() {
                     session.pauseAndSave()
+                    vm.lan.notifyPlaybackToggle(false)
                     BackgroundPlaybackService.userStop()
                 }
             })
@@ -465,6 +514,15 @@ fun MobilePlayerScreen(
         interactionTick++
         controlsVisible = true
     }
+    /** 一起看中主动退出播放页先弹确认，避免误触同时结束双方一起看。 */
+    fun requestExit() {
+        if (lanState.watchParty) {
+            lanDanmakuOpen = false
+            exitPartyConfirm = true
+        } else {
+            onBack()
+        }
+    }
     fun showHint(text: String, durationMs: Long = 1200L) {
         hint = text
         hintToken++
@@ -483,6 +541,12 @@ fun MobilePlayerScreen(
         }
     }
     fun togglePlayWithFlash() {
+        // 邀请等待电视同意期间，手机暂停且无法播放。
+        if (lanState.partyPendingApproval) {
+            vm.toast("等待电视同意一起看…")
+            return
+        }
+        val nextPlaying = !session.playing
         if (session.playing) {
             session.pauseAndSave()
             // 暂停态由中央常驻大播放按钮表达即可，不再叠一个会淡出的 flash 暂停图标，
@@ -491,6 +555,8 @@ fun MobilePlayerScreen(
             session.play()
             flashPauseIcon(true)
         }
+        // 一起看中任一端主动暂停/继续，立即同步给对端。
+        vm.lan.notifyPlaybackToggle(nextPlaying)
         interactionTick++
         controlsVisible = true
     }
@@ -545,6 +611,11 @@ fun MobilePlayerScreen(
         vm.setSpeed(value)
     }
     fun switchEpisode(delta: Int) {
+        // 一起看由电视端控制：手机侧上下滑/上下集按钮不切集，只给明确提示。
+        if (lanState.watchParty) {
+            showHint("一起看由电视控制选集", 1400L)
+            return
+        }
         val target = (session.index + delta).coerceIn(0, session.episodes.lastIndex)
         if (target == session.index) {
             showHint(if (delta > 0) "已经是最后一集" else "已经是第一集")
@@ -574,6 +645,9 @@ fun MobilePlayerScreen(
 
     BackHandler {
         when {
+            // 确认弹窗/弹幕浮层打开时返回键先关浮层，不退出播放页。
+            exitPartyConfirm -> exitPartyConfirm = false
+            lanDanmakuOpen -> lanDanmakuOpen = false
             // 评论面板打开时把返回键让给它自己内部的 BackHandler（这里不消费，避免退出播放页）。
             commentsOpen -> Unit
             sheet != PlayerSheet.NONE -> sheet = PlayerSheet.NONE
@@ -582,7 +656,7 @@ fun MobilePlayerScreen(
                 portraitImmersive = false
                 showHint("已退出竖屏沉浸")
             }
-            else -> onBack()
+            else -> requestExit()
         }
     }
 
@@ -1059,7 +1133,7 @@ fun MobilePlayerScreen(
                             session.prepare(session.index, session.position)
                         }
                     }
-                    PlayerPillButton("返回", primary = false) { onBack() }
+                    PlayerPillButton("返回", primary = false) { requestExit() }
                 }
                 if (canRetryDecode) {
                     Spacer(Modifier.height(10.dp))
@@ -1110,6 +1184,21 @@ fun MobilePlayerScreen(
             if (landscape) {
                 LandscapePlayerControls(
                     session = session,
+                    tvConnected = tvConnected,
+                    onHandoffToTv = {
+                        vm.lan.handoff()
+                        poke()
+                    },
+                    watchParty = lanState.watchParty,
+                    partyPendingApproval = lanState.partyPendingApproval,
+                    onToggleWatchParty = {
+                        vm.lan.toggleWatchParty()
+                        poke()
+                    },
+                    onOpenLanDanmaku = {
+                        lanDanmakuOpen = true
+                        poke()
+                    },
                     isFavorite = isFavorite,
                     scrubFraction = progressDragFraction,
                     onScrubFraction = { progressDragFraction = it },
@@ -1117,8 +1206,12 @@ fun MobilePlayerScreen(
                     onPrevious = { switchEpisode(-1) },
                     onNext = { switchEpisode(1) },
                     onOpenEpisodes = {
-                        controlsVisible = false
-                        sheet = PlayerSheet.EPISODES
+                        if (lanState.watchParty) {
+                            showHint("一起看由电视控制选集", 1400L)
+                        } else {
+                            controlsVisible = false
+                            sheet = PlayerSheet.EPISODES
+                        }
                     },
                     onOpenSpeed = {
                         controlsVisible = false
@@ -1146,12 +1239,27 @@ fun MobilePlayerScreen(
                     },
                     onOpenMore = openMore,
                     onExitFullscreen = { exitLandscape() },
-                    onBack = onBack,
+                    onBack = ::requestExit,
                     onPoke = { interactionTick++ },
                 )
             } else {
                 PortraitPlayerControls(
                     session = session,
+                    tvConnected = tvConnected,
+                    onHandoffToTv = {
+                        vm.lan.handoff()
+                        poke()
+                    },
+                    watchParty = lanState.watchParty,
+                    partyPendingApproval = lanState.partyPendingApproval,
+                    onToggleWatchParty = {
+                        vm.lan.toggleWatchParty()
+                        poke()
+                    },
+                    onOpenLanDanmaku = {
+                        lanDanmakuOpen = true
+                        poke()
+                    },
                     isFavorite = isFavorite,
                     favoriteCountText = favoriteCountText,
                     commentCountText = commentCountText,
@@ -1161,8 +1269,12 @@ fun MobilePlayerScreen(
                     onScrubFraction = { progressDragFraction = it },
                     onTogglePlay = { togglePlayWithFlash() },
                     onOpenEpisodes = {
-                        controlsVisible = false
-                        sheet = PlayerSheet.EPISODES
+                        if (lanState.watchParty) {
+                            showHint("一起看由电视控制选集", 1400L)
+                        } else {
+                            controlsVisible = false
+                            sheet = PlayerSheet.EPISODES
+                        }
                     },
                     onOpenSpeed = {
                         controlsVisible = false
@@ -1191,14 +1303,53 @@ fun MobilePlayerScreen(
                     onOpenMore = openMore,
                     onSleepBadge = openTimer,
                     onEnterFullscreen = { enterLandscape() },
-                    onBack = onBack,
+                    onBack = ::requestExit,
                     onPoke = { interactionTick++ },
                 )
             }
         }
 
+        // ── 一起看邀请等待态：手机暂停且无法播放，等电视点同意 ──────────────
+        if (lanState.partyPendingApproval) {
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xEE141821))
+                    .border(1.dp, MobileColors.Accent.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                    .clickable { }
+                    .padding(horizontal = 26.dp, vertical = 22.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        Icons.Rounded.CastConnected,
+                        contentDescription = null,
+                        tint = MobileColors.Accent,
+                        modifier = Modifier.size(34.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("等待电视同意一起看…", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text("同意后将以电视为主端同步播放", color = MobileColors.Muted, fontSize = 12.sp)
+                    Spacer(Modifier.height(16.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(MobileColors.CanvasDeep)
+                            .border(1.dp, MobileColors.Line, RoundedCornerShape(50))
+                            .clickable { vm.lan.cancelWatchPartyInvite() }
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                    ) {
+                        Text("取消邀请", color = MobileColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
         // ── 暂停常驻大播放按钮（轻点画面可重新显示控件，点此直接续播）──────
-        if (!inPip && !detailOverlayOpen && session.error == null && sheet == PlayerSheet.NONE && !landscape &&
+        if (!lanState.partyPendingApproval && !inPip && !detailOverlayOpen && session.error == null &&
+            sheet == PlayerSheet.NONE && !landscape &&
             !session.playing && !session.buffering && !tempSpeedActive && controlsVisible
         ) {
             Box(
@@ -1213,6 +1364,7 @@ fun MobilePlayerScreen(
                         // （fadeIn→停留520ms→fadeOut 近 0.8s）才消失，显得不跟手。
                         // flash 反馈只留给「双击画面」这种没有明确按钮的手势。
                         session.play()
+                        vm.lan.notifyPlaybackToggle(true)
                         poke()
                     },
                 contentAlignment = Alignment.Center,
@@ -1379,6 +1531,198 @@ fun MobilePlayerScreen(
                 },
             )
         }
+
+        // ── 一起看中退出播放页的确认弹窗 ──────────────────────────────────
+        if (exitPartyConfirm) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    .clickable { exitPartyConfirm = false }
+                    .padding(horizontal = 36.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MobileColors.Card)
+                        .border(1.dp, MobileColors.Accent.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                        .clickable { }
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(Icons.Rounded.Group, null, tint = MobileColors.Accent, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("正在与电视一起看", color = MobileColors.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "退出播放会同时结束双方一起看，电视端也会同步退出。确定退出吗？",
+                        color = MobileColors.Muted,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(50))
+                                .background(MobileColors.CanvasDeep)
+                                .border(1.dp, MobileColors.Line, RoundedCornerShape(50))
+                                .clickable { exitPartyConfirm = false }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("继续一起看", color = MobileColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(50))
+                                .background(MobileColors.Accent)
+                                .clickable {
+                                    exitPartyConfirm = false
+                                    onBack()
+                                }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("退出并结束", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 一起看中「发弹幕到电视」输入浮层 ───────────────────────────────
+        if (lanDanmakuOpen) {
+            LanDanmakuComposer(
+                text = lanDanmakuText,
+                onTextChange = { lanDanmakuText = it.take(80) },
+                repeatText = lanDanmakuRepeat,
+                onRepeatChange = { lanDanmakuRepeat = it.filter { c -> c.isDigit() }.take(3).ifEmpty { "1" } },
+                onSend = {
+                    val repeat = lanDanmakuRepeat.toIntOrNull()
+                        ?.let { com.hongguotv.core.LanModels.danmakuRepeat(it) } ?: 1
+                    vm.lan.sendDanmaku(
+                        text = lanDanmakuText,
+                        position = com.hongguotv.nativeapp.LanPrefs.danmakuPosition,
+                        repeat = repeat,
+                    )
+                    lanDanmakuText = ""
+                    lanDanmakuOpen = false
+                    showHint("已发弹幕到电视")
+                    poke()
+                },
+                onDismiss = { lanDanmakuOpen = false; poke() },
+            )
+        }
+    }
+}
+
+/** 一起看中发弹幕到电视的一行式输入浮层：[弹幕内容] × [1–999] [发送]。 */
+@Composable
+private fun LanDanmakuComposer(
+    text: String,
+    onTextChange: (String) -> Unit,
+    repeatText: String,
+    onRepeatChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .clickable(onClick = onDismiss)
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 24.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(MobileColors.Card)
+                .border(1.dp, MobileColors.Accent.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                .clickable { }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.AutoMirrored.Rounded.Send, null, tint = MobileColors.Gold, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("发弹幕到电视", color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "字号/颜色/位置随电视端设置",
+                    color = MobileColors.Subtle,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MobileColors.CanvasDeep)
+                        .border(1.dp, MobileColors.Line, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    if (text.isEmpty()) {
+                        Text("发条弹幕到电视", color = MobileColors.Subtle, fontSize = 12.sp)
+                    }
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        singleLine = true,
+                        textStyle = TextStyle(color = MobileColors.Ink, fontSize = 13.sp),
+                        cursorBrush = SolidColor(MobileColors.Accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("×", color = MobileColors.Accent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    Modifier
+                        .width(56.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MobileColors.CanvasDeep)
+                        .border(1.dp, MobileColors.Line, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicTextField(
+                        value = repeatText,
+                        onValueChange = onRepeatChange,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = TextStyle(color = MobileColors.Ink, fontSize = 13.sp, textAlign = TextAlign.Center),
+                        cursorBrush = SolidColor(MobileColors.Accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (text.isNotBlank()) MobileColors.Accent else MobileColors.CanvasDeep)
+                        .clickable(enabled = text.isNotBlank(), onClick = onSend),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "发送弹幕",
+                        tint = if (text.isNotBlank()) Color.White else MobileColors.Subtle,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1451,6 +1795,12 @@ private fun startBrightnessOrVolumeDelta(
 @Composable
 private fun PortraitPlayerControls(
     session: PlayerSession,
+    tvConnected: Boolean,
+    onHandoffToTv: () -> Unit,
+    watchParty: Boolean,
+    partyPendingApproval: Boolean,
+    onToggleWatchParty: () -> Unit,
+    onOpenLanDanmaku: () -> Unit,
     isFavorite: Boolean,
     favoriteCountText: String?,
     commentCountText: String?,
@@ -1519,6 +1869,16 @@ private fun PortraitPlayerControls(
                 }
             }
             Spacer(Modifier.weight(1f))
+            if (tvConnected) {
+                PlayerTvHandoffButton(onHandoffToTv)
+                Spacer(Modifier.width(6.dp))
+                PlayerWatchPartyButton(watchParty, partyPendingApproval, onToggleWatchParty)
+                Spacer(Modifier.width(6.dp))
+                if (watchParty) {
+                    PlayerLanDanmakuButton(onOpenLanDanmaku)
+                    Spacer(Modifier.width(6.dp))
+                }
+            }
             if (backgroundPlayback) {
                 Box(
                     Modifier
@@ -1730,6 +2090,12 @@ private fun PortraitPlayerControls(
 @Composable
 private fun LandscapePlayerControls(
     session: PlayerSession,
+    tvConnected: Boolean,
+    onHandoffToTv: () -> Unit,
+    watchParty: Boolean,
+    partyPendingApproval: Boolean,
+    onToggleWatchParty: () -> Unit,
+    onOpenLanDanmaku: () -> Unit,
     isFavorite: Boolean,
     scrubFraction: Float,
     onScrubFraction: (Float) -> Unit,
@@ -1801,6 +2167,16 @@ private fun LandscapePlayerControls(
                     maxLines = 1,
                     softWrap = false,
                 )
+            }
+            if (tvConnected) {
+                PlayerTvHandoffButton(onHandoffToTv)
+                Spacer(Modifier.width(6.dp))
+                PlayerWatchPartyButton(watchParty, partyPendingApproval, onToggleWatchParty)
+                Spacer(Modifier.width(6.dp))
+                if (watchParty) {
+                    PlayerLanDanmakuButton(onOpenLanDanmaku)
+                    Spacer(Modifier.width(6.dp))
+                }
             }
             PlayerTopIconButton(
                 icon = Icons.Rounded.ChatBubbleOutline,
@@ -1942,6 +2318,112 @@ private fun LandscapePlayerControls(
                 }
             }
         }
+    }
+}
+
+/** 已连接电视时出现在竖屏/横屏顶栏的「接力到电视」入口；未连接时完全不显示。 */
+@Composable
+private fun PlayerTvHandoffButton(onClick: () -> Unit) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MobileColors.Accent.copy(alpha = 0.22f))
+            .border(1.dp, MobileColors.Accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            Icons.Rounded.CastConnected,
+            contentDescription = "接力到电视",
+            tint = MobileColors.Accent,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            "接力",
+            color = MobileColors.Accent,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 已连接电视时与「接力」并列的「一起看」入口；三态：邀请 / 取消邀请 / 退出一起看。 */
+@Composable
+private fun PlayerWatchPartyButton(
+    watchParty: Boolean,
+    partyPendingApproval: Boolean,
+    onClick: () -> Unit,
+) {
+    val active = watchParty || partyPendingApproval
+    val label = when {
+        partyPendingApproval -> "取消邀请"
+        watchParty -> "退出一起看"
+        else -> "一起看"
+    }
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (watchParty) MobileColors.Accent
+                else if (partyPendingApproval) MobileColors.Accent.copy(alpha = 0.22f)
+                else Color(0x73000000),
+            )
+            .border(
+                1.dp,
+                if (active) MobileColors.Accent.copy(alpha = 0.65f)
+                else MobileColors.Gold.copy(alpha = 0.42f),
+                RoundedCornerShape(50),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            Icons.Rounded.Group,
+            contentDescription = label,
+            tint = if (watchParty) Color.White else if (active) MobileColors.Accent else MobileColors.Gold,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            label,
+            color = if (watchParty) Color.White else if (active) MobileColors.Accent else Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 一起看进行中出现在顶栏的「发弹幕到电视」入口。 */
+@Composable
+private fun PlayerLanDanmakuButton(onClick: () -> Unit) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0x73000000))
+            .border(1.dp, MobileColors.Gold.copy(alpha = 0.42f), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            Icons.AutoMirrored.Rounded.Send,
+            contentDescription = "发弹幕到电视",
+            tint = MobileColors.Gold,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            "弹幕",
+            color = Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -3190,6 +3672,8 @@ private fun ColumnScope.EpisodePickerSheet(
                             .clip(RoundedCornerShape(11.dp))
                             .background(if (playing) PlayerSheetAccent else Color(0x14FFFFFF))
                             .clickable {
+                                // 双保险：一起看期间选集面板不会打开，即便残留也拒绝本地切集/切季。
+                                if (vm.lan.state.value.watchParty) return@clickable
                                 if (previewEntry != null) {
                                     session.selectSeason(previewEntry, index)
                                 } else {

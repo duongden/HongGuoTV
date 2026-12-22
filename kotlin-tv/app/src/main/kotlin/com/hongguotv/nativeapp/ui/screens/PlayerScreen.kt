@@ -75,11 +75,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -177,6 +177,8 @@ fun PlayerScreen(
     session: PlayerSession,
     settings: SettingsSnapshot,
     onBack: () -> Unit,
+    /** 用户主动暂停/继续时回调（一起看同步给对端）。 */
+    onPlaybackToggled: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     clock: String = "",
     /** 启动自动播放的候选剧；非空表示处于「选剧第一层」。手动点剧进来为空，行为与原来一致。 */
@@ -188,6 +190,8 @@ fun PlayerScreen(
     onPreloadNeighbors: (List<com.hongguotv.core.Series>) -> Unit = {},
     /** 第一层划到某剧：记入去重，3 天内不再出现在推荐 feed 池。 */
     onSeriesSwiped: (String) -> Unit = {},
+    /** 第一层异步查主演行（空格分隔，取前 2 名），与手机端首页「演员·…」胶囊同源。 */
+    onActors: suspend (String) -> String = { "" },
     /** 第一层左右键切剧种：按类型加载带分集的候选池；返回空表示该类暂无内容。 */
     onLoadCategory: suspend (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
     /**
@@ -305,6 +309,9 @@ fun PlayerScreen(
     var enterCapsuleShown by remember { mutableStateOf(false) }
     var enterCapsuleVisible by remember { mutableStateOf(false) }
     var episodesOpen by remember { mutableStateOf(false) }
+    // 第一层演员行：与手机端同源（detail.actors 前 2 名），按剧 id 缓存，切回来不重复请求。
+    val actorCache = remember { mutableMapOf<String, String>() }
+    var actorLine by remember { mutableStateOf("") }
     var seekHint by remember { mutableStateOf<String?>(null) }
     var hintToken by remember { mutableIntStateOf(0) }
     var hintDuration by remember { mutableLongStateOf(900L) }
@@ -492,7 +499,11 @@ fun PlayerScreen(
         when (action) {
             PlaybackExtras.REMOTE_PREVIOUS -> session.previous()
             PlaybackExtras.REMOTE_NEXT -> session.next()
-            PlaybackExtras.REMOTE_PLAY_PAUSE -> session.togglePlay()
+            PlaybackExtras.REMOTE_PLAY_PAUSE -> {
+                val next = !session.playing
+                session.togglePlay()
+                onPlaybackToggled(next)
+            }
             PlaybackExtras.REMOTE_EPISODES -> {
                 episodesOpen = true
                 // 与弹幕/定时面板一致：面板弹出即收起播放状态栏，焦点由面板自己接管，
@@ -885,6 +896,7 @@ fun PlayerScreen(
                         },
                         onDoubleTap = {
                             if (introLayer && !controlsVisible && !episodesOpen && session.error == null) return@detectTapGestures
+                            val nextPlaying = !session.playing
                             if (session.playing) {
                                 session.pause()
                                 seekHint = "暂停"
@@ -892,6 +904,7 @@ fun PlayerScreen(
                                 session.play()
                                 seekHint = "播放"
                             }
+                            onPlaybackToggled(nextPlaying)
                             hintToken++
                         },
                     )
@@ -1126,6 +1139,17 @@ fun PlayerScreen(
                     // 外层铺满全宽（左右 ui.gutter）让进度条与第二层同宽；文字（剧名/简介）单独收窄，
                     // 右边露给视频，不被长简介占满。整体左缘同一条 ui.gutter 基线，保持左对齐。
                     val currentItem = activeCandidates.getOrNull(safeStartupIndex) ?: session.series
+                    LaunchedEffect(currentItem.id, introLayer) {
+                        val id = currentItem.id
+                        actorLine = actorCache[id].orEmpty()
+                        if (introLayer && id.isNotBlank() && actorLine.isEmpty()) {
+                            val line = onActors(id)
+                            if (line.isNotBlank()) {
+                                actorCache[id] = line
+                                if (currentItem.id == id) actorLine = line
+                            }
+                        }
+                    }
                     Column(
                         Modifier
                             .align(Alignment.BottomStart)
@@ -1167,7 +1191,7 @@ fun PlayerScreen(
                             modifier = Modifier.fillMaxWidth(0.8f),
                         )
                         // 题材标签：照手机端 InfoChip 逻辑——只留题材词（都市/逆袭/甜宠），
-                        // 剔除剧种词与运营词，≤3 枚；Series 无独立演员字段，演员词一并剔除。
+                        // 剔除剧种词与运营词，≤3 枚；演员另走 detail.actors 的「演员·」胶囊。
                         val genreTags = remember(currentItem.id) {
                             currentItem.tags
                                 .split(Regex("[\\s/·・‧•,，、|]+"))
@@ -1182,24 +1206,24 @@ fun PlayerScreen(
                                 .distinct()
                                 .take(3)
                         }
-                        if (genreTags.isNotEmpty()) {
+                        if (genreTags.isNotEmpty() || actorLine.isNotBlank()) {
                             Spacer(Modifier.height(d(12)))
                             Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
                                 genreTags.forEach { StartupInfoChip(it) }
+                                if (actorLine.isNotBlank()) StartupInfoChip("演员·$actorLine")
                             }
                         }
-                        // 简介：最多 2 行，超出省略号，不提供展开。字号随 typography 缩放。
-                        // 宽度收到 0.58 —— 之前铺满 0.72f 占掉右边太多画面，收窄后右边露给视频。
+                        // 简介：收紧到 1 行、0.46 宽，避免长简介占掉大半个屏幕；超出省略号，不提供展开。
                         val synopsis = currentItem.description.trim()
                         if (synopsis.isNotBlank()) {
-                            Spacer(Modifier.height(d(12)))
+                            Spacer(Modifier.height(d(10)))
                             Text(
                                 synopsis,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = Paper.Secondary,
-                                maxLines = 2,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth(0.58f),
+                                modifier = Modifier.fillMaxWidth(0.46f),
                             )
                         }
                         // 贴近进度条的一行：运营标签 + 热度 + 导览槽，左对齐、透明底。
@@ -1215,6 +1239,8 @@ fun PlayerScreen(
                         StartupSeekBar(
                             position = session.position,
                             duration = session.duration,
+                            playing = session.playing,
+                            buffering = session.buffering,
                         )
                         // 进度条正下方：按键操作说明文字（键帽胶囊已去除），淡色小字。
                         Spacer(Modifier.height(d(12)))
@@ -1312,7 +1338,9 @@ fun PlayerScreen(
                                 playing = session.playing,
                                 focusRequester = playFocus,
                                 onClick = {
+                                    val next = !session.playing
                                     session.togglePlay()
+                                    onPlaybackToggled(next)
                                     poke()
                                 },
                             )
@@ -1322,6 +1350,7 @@ fun PlayerScreen(
                                     position = session.position,
                                     duration = session.duration,
                                     playing = session.playing,
+                                    buffering = session.buffering,
                                     showRemaining = showRemaining,
                                     onToggleRemaining = { showRemaining = !showRemaining },
                                     onSeek = { session.seekTo(it) },
@@ -1604,6 +1633,7 @@ fun PlayerScreen(
                     position = session.position,
                     duration = session.duration,
                     playing = session.playing,
+                    buffering = session.buffering,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -3245,28 +3275,56 @@ private fun danmakuColorName(mode: Int): String = when (mode) {
 }
 
 /**
- * 平滑进度：父级 position 每 400ms 才刷新一次，直接用会一跳一跳（每秒 2.5 帧）。
- * 这里以每次 position 刷新为锚点，在两次刷新之间用真实经过时间逐帧外推（60fps），
- * 锚点变化时校正回真实值。只重组调用方进度条自身，不触发整页重组。
+ * 线性、不回撤的平滑进度（60fps 帧循环，只重组进度条自身，不触发整页重组）。
+ *
+ * 旧实现把「position 锚点 + 墙上时钟外推」在每次 400ms 刷新时硬校正回真实 position：
+ * 缓冲期间真实 position 停住、外推却照常往前跑，于是进度条先空跑前冲，下一拍 position
+ * 回来又猛地回撤——这就是「第一层进度条缓冲时往前走又回撤」的根因，第二层同理。
+ *
+ * 现在改为单调显示时钟：
+ *  - 只在「播放中且不缓冲」时按真实帧间隔 dt 线性推进，缓冲/暂停立即冻结；
+ *  - 显示进度最多领先真实 position 800ms，即便 buffering 标志迟到也不会无限前冲；
+ *  - 只有 seek/切集/跨端同步这类大跳变（>2s）或时长变化才重新锚定，
+ *    400ms 刷新带来的小幅抖动一律吸收，绝不回跳。
  */
 @Composable
-private fun rememberSmoothProgress(position: Long, duration: Long, playing: Boolean): Float {
-    if (duration <= 0L) return 0f
-    return produceState(
-        initialValue = (position.toFloat() / duration).coerceIn(0f, 1f),
-        position, duration, playing,
-    ) {
-        var anchorMs = position
-        var anchorAtNanos = System.nanoTime()
+private fun rememberSmoothProgress(
+    position: Long,
+    duration: Long,
+    playing: Boolean,
+    buffering: Boolean = false,
+): Float {
+    val latest = rememberUpdatedState(Triple(position, duration, playing && !buffering))
+    val shown = remember { mutableFloatStateOf(if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f) }
+    LaunchedEffect(Unit) {
+        var displayMs = -1L
+        var lastDur = 0L
+        var lastFrameNanos = System.nanoTime()
         while (true) {
             val now = System.nanoTime()
-            // 播放中：从锚点按真实经过时间外推；暂停时定格在锚点。
-            val elapsedMs = if (playing) (now - anchorAtNanos) / 1_000_000L else 0L
-            val shown = (anchorMs + elapsedMs).coerceAtMost(duration)
-            value = (shown.toFloat() / duration).coerceIn(0f, 1f)
+            val dt = ((now - lastFrameNanos) / 1_000_000L).coerceIn(0L, 100L)
+            lastFrameNanos = now
+            val (pos, dur, advance) = latest.value
+            if (dur <= 0L) {
+                displayMs = -1L
+                lastDur = 0L
+                shown.value = 0f
+            } else {
+                // 首次、时长变化或大幅跳变（seek/切集/跨端同步）才重新锚定真实位置
+                if (lastDur != dur || displayMs < 0L || kotlin.math.abs(pos - displayMs) > 2_000L) {
+                    displayMs = pos
+                    lastDur = dur
+                }
+                // 最多领先真实 position 800ms：缓冲/暂停时冻结，不空跑
+                val ceiling = (pos + 800L).coerceAtMost(dur)
+                displayMs = if (advance) (displayMs + dt).coerceAtMost(ceiling)
+                else displayMs.coerceAtMost(ceiling)
+                shown.value = (displayMs.toFloat() / dur).coerceIn(0f, 1f)
+            }
             withFrameNanos { }
         }
-    }.value
+    }
+    return shown.value
 }
 
 @Composable
@@ -3274,9 +3332,10 @@ private fun PersistentProgress(
     position: Long,
     duration: Long,
     playing: Boolean,
+    buffering: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val progress = rememberSmoothProgress(position, duration, playing)
+    val progress = rememberSmoothProgress(position, duration, playing, buffering)
     Box(
         modifier
             .fillMaxWidth()
@@ -3297,6 +3356,7 @@ private fun SeekBar(
     position: Long,
     duration: Long,
     playing: Boolean,
+    buffering: Boolean,
     showRemaining: Boolean,
     onToggleRemaining: () -> Unit,
     onSeek: (Long) -> Unit,
@@ -3305,7 +3365,7 @@ private fun SeekBar(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val progress = rememberSmoothProgress(position, duration, playing)
+    val progress = rememberSmoothProgress(position, duration, playing, buffering)
     val density = LocalDensity.current
     val barHeightFocused = with(density) { d(6).toPx() }
     val barHeightIdle = with(density) { d(4).toPx() }
@@ -3378,14 +3438,16 @@ private fun SeekBar(
         }
         Spacer(Modifier.width(d(12)))
         // 时间码：在「已播 / -剩余」间切换。剩余 = 总长 - 已播，向下取整不为负。
+        // 用平滑进度换算时间码，与游标同一时钟；否则游标 60fps 线性走、数字却 400ms 一跳。
         // 触摸/鼠标点这里即可切；遥控器则走进度条的确定键（见上方 onKeyEvent），
         // 因为左右键被快进占用、焦点走不到这里。时间码本身不占焦点链，避免干扰方向键快进。
+        val smoothMs = (progress * duration).toLong().coerceIn(0L, duration.coerceAtLeast(0L))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.clickable(interactionSource = null, indication = null, onClick = onToggleRemaining),
         ) {
             Text(
-                if (showRemaining) "-${formatSeconds((duration - position).coerceAtLeast(0L))}" else formatSeconds(position),
+                if (showRemaining) "-${formatSeconds((duration - smoothMs).coerceAtLeast(0L))}" else formatSeconds(smoothMs),
                 style = MaterialTheme.typography.labelSmall,
                 color = Paper.Pure,
             )
@@ -3432,8 +3494,13 @@ private fun StartupInfoChip(label: String) {
  * 但纯展示、不抢焦点、不响应 seek —— 第一层是导览态，方向键留给切剧/切剧种，确定键进第二层。
  */
 @Composable
-private fun StartupSeekBar(position: Long, duration: Long) {
-    val progress = rememberSmoothProgress(position, duration, playing = true)
+private fun StartupSeekBar(
+    position: Long,
+    duration: Long,
+    playing: Boolean,
+    buffering: Boolean,
+) {
+    val progress = rememberSmoothProgress(position, duration, playing, buffering)
     val density = LocalDensity.current
     val barHeight = with(density) { d(4).toPx() }
     val thumbRadius = with(density) { d(4).toPx() }
@@ -3465,8 +3532,10 @@ private fun StartupSeekBar(position: Long, duration: Long) {
             }
         }
         Spacer(Modifier.width(d(12)))
+        // 时间码与游标共用平滑时钟，避免数字 400ms 一跳与线性进度错位。
+        val smoothMs = (progress * duration).toLong().coerceIn(0L, duration.coerceAtLeast(0L))
         Text(
-            "${formatSeconds(position)} / ${formatSeconds(duration)}",
+            "${formatSeconds(smoothMs)} / ${formatSeconds(duration)}",
             style = MaterialTheme.typography.labelSmall,
             color = Paper.Pure,
         )
@@ -3540,7 +3609,7 @@ private fun StartupProgressRail(count: Int, current: Int) {
                 )
             }
         }
-        Spacer(Modifier.width(d(18)))
+        Spacer(Modifier.width(d(8)))
         Row(verticalAlignment = Alignment.CenterVertically) {
             // 空池时窗口无意义，整条参与扫光。
             val start = if (count <= 0) {

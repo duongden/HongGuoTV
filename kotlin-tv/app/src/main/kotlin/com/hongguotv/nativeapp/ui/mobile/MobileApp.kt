@@ -111,6 +111,7 @@ import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.ScriptSetupState
 import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
+import com.hongguotv.nativeapp.ui.player.FeedPlaybackHolder
 import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
@@ -206,6 +207,8 @@ fun MobileApp(vm: AppViewModel) {
                 val target = DeviceFormDetector.resolveForm(context, next)
                 if (target != DeviceForm.PHONE) {
                     // 选择「电视」或在电视设备上选择「自动」：重建 Activity，进入大屏遥控器界面。
+                    // 切换界面形态时主动释放手机端首页共享会话，避免它的解码器/声音残留到 TV 界面。
+                    FeedPlaybackHolder.release()
                     activity?.recreate()
                 } else {
                     vm.toast(
@@ -301,13 +304,20 @@ private fun MobileAppContent(
     // ── 暗场 feed 共享播放器（TV 端单播放器同构）────────────────────────────
     // 唯一实例由本层跨 route 持有：feed 停住页用它放映，进播放页时同一个实例交接过去，
     // 全程只有一个 ExoPlayer，零重新缓冲。仅 IMMERSIVE 主题启用，其它主题保持原轻量试看。
-    var sharedPlayer by remember { mutableStateOf<PlayerSession?>(null) }
+    // 共享会话由进程级 FeedPlaybackHolder 持有：组合重建/路由切换都不释放，
+    // 避免「返回首页后会话刚建好就被 release，首页退化成自建试看、进全屏又另起一个」。
+    val sharedPlayer = FeedPlaybackHolder.session
+    val hostActivity = remember(context) { context.findActivity() }
     DisposableEffect(Unit) {
         onDispose {
-            sharedPlayer?.release()
-            sharedPlayer = null
+            // 仅在 Activity 真正结束时释放；配置重建/组合重组保留同一个会话。
+            if (hostActivity?.isFinishing == true) FeedPlaybackHolder.release()
             vm.setActivePlayer(null)
         }
+    }
+    // 离开沉浸主题（切到暖色/卡片）才释放共享会话，避免后台残留解码器与声音。
+    LaunchedEffect(themeStyle) {
+        if (themeStyle != MobileThemeStyle.IMMERSIVE) FeedPlaybackHolder.release()
     }
     // 局域网：非播放页（首页沉浸 feed）时把共享播放器登记为活跃会话，任意场景都能甩屏/同步进度。
     // 第二层播放页由 MobilePlayerScreen 自己登记，这里不插手，避免两层互相覆盖。
@@ -363,6 +373,19 @@ private fun MobileAppContent(
     // 那个有 `sharedPlayer ?: return`，从详情/搜索另起的播放器会被漏掉。
     LaunchedEffect(route) {
         vm.setPlayerVisible(route is MobileRoute.Player)
+    }
+
+    // 进入全屏时若没有把共享会话交接出去（例如点击的是另一部剧/详情覆盖层另起了会话），
+    // 必须先无条件停掉首页共享会话：否则它在后台继续出声，与全屏新会话叠成两路声音。
+    LaunchedEffect(route) {
+        val current = route
+        if (current !is MobileRoute.Player) return@LaunchedEffect
+        val s = sharedPlayer ?: return@LaunchedEffect
+        if (s.isReleased) return@LaunchedEffect
+        val targetEp = current.episodes.getOrNull(current.episodeIndex)
+        val handedOff = s.series.id == current.series.id &&
+            (targetEp.isNullOrBlank() || s.currentEpisodeId == targetEp)
+        if (!handedOff) s.pauseAndSave()
     }
 
     // 首页视频流历史策略中的「进入全屏观看」：sharedPlayer 被交接给第二层全屏播放页时，
@@ -442,6 +465,10 @@ private fun MobileAppContent(
         vm.consumeLanOpen()
         navigate(MobileRoute.Player(open.series, open.episodes, open.episodeIndex, open.positionMs))
     }
+    // 一起看对端退出播放：本端也从播放页退回。
+    LaunchedEffect(state.lanExitPlaybackSeq) {
+        if (state.lanExitPlaybackSeq > 0 && route is MobileRoute.Player) goBack()
+    }
 
     fun selectTab(next: MobileTab) {
         tab = next
@@ -479,15 +506,29 @@ private fun MobileAppContent(
         if (resumingId != null) return
         // 暗场 feed 短路：共享 session 已在后台播着这部剧（series 自带 episodes），
         // 直接交接同一个实例进播放页——不重新拉详情、不重建播放器、不重新缓冲。
-        val feedSession = sharedPlayer
-        if (feedSession != null && !feedSession.isReleased &&
-            feedSession.series.id == series.id && feedSession.episodes.isNotEmpty()
-        ) {
-            val s = feedSession
-            s.seekTo(previewPositionMs.coerceAtLeast(0L))
-            s.play()
-            navigate(MobileRoute.Player(s.series, s.episodes, s.index, previewPositionMs))
-            return
+        val feedSession = FeedPlaybackHolder.session ?: sharedPlayer
+        if (feedSession != null && !feedSession.isReleased) {
+            // 日志实证：首页显示的剧与共享会话不一致（返回首页时切剧未生效/会话被重建）时，
+            // 旧逻辑会另起一个全屏 PlayerSession，而首页共享会话还在响 → 两路声音 + 正在解析。
+            // 同一会话内直接 switchSeries 到目标剧再交接，全程只有一路播放器、零重新解析。
+            if (feedSession.series.id != series.id && series.episodes.isNotEmpty()) {
+                feedSession.switchSeries(series, series.episodes)
+            }
+            if (feedSession.series.id == series.id && feedSession.episodes.isNotEmpty()) {
+                val s = feedSession
+                val current = runCatching { s.player?.currentPosition ?: s.position }.getOrDefault(s.position)
+                val targetPos = if (s.index == 0) previewPositionMs else 0L
+                // 位置一致就不要再 seek：无意义的 seek 会把播放器打进 BUFFERING，
+                // 进全屏瞬间闪过「正在解析第 N 集」，其实同一会话本来已有画面。
+                if (targetPos > 0L && kotlin.math.abs(targetPos - current) > 800L) {
+                    s.seekTo(targetPos)
+                }
+                s.play()
+                navigate(MobileRoute.Player(s.series, s.episodes, s.index, targetPos))
+                return
+            }
+            // 没拿到集数（极少见）：先停掉共享会话再走详情兜底，避免两路声音。
+            feedSession.pauseAndSave()
         }
         resumingId = series.id
         scope.launch {
@@ -721,31 +762,36 @@ private fun MobileAppContent(
                             )
                             MobileThemeStyle.IMMERSIVE -> {
                                 // 懒创建共享播放器：首部有 episodes 的剧作为初始源（startupMode 放映 + 单 view）。
-                                if (sharedPlayer == null || sharedPlayer?.isReleased == true) {
+                                // 会话存进程级 holder，getOrCreate 幂等，不会因组合重建反复建/释放。
+                                val liveShared = FeedPlaybackHolder.session
+                                if (liveShared == null || liveShared.isReleased) {
                                     val seed = startupCandidates.firstOrNull { it.episodes.isNotEmpty() }
                                         ?: shortPool.firstOrNull { it.episodes.isNotEmpty() }
                                         ?: comicPool.firstOrNull { it.episodes.isNotEmpty() }
                                         ?: aiPool.firstOrNull { it.episodes.isNotEmpty() }
                                     if (seed != null) {
-                                        sharedPlayer = PlayerSession(
-                                            context = context.applicationContext,
-                                            repository = vm.repository,
-                                            library = vm.library,
-                                            extras = vm.extras,
-                                            onProgressReport = vm::reportPlaybackProgress,
-                                            loadCommentFocus = { sid, vid -> vm.loadCommentFocusItems(sid, vid) },
-                                            initialSeries = seed,
-                                            initialEpisodes = seed.episodes,
-                                            initialIndex = 0,
-                                            initialPositionMs = 0L,
-                                            startupMode = true,
-                                            singleViewMode = true,
-                                            // 首页视频流历史策略：实时读 VM 状态，用户改设置立即生效；
-                                            // TV 端自建 session 不传此参数 → LEGACY 原行为不变。
-                                            feedHistoryPolicyProvider = { vm.feedHistoryPolicy.value },
-                                        ).also { it.play() }
+                                        FeedPlaybackHolder.getOrCreate {
+                                            PlayerSession(
+                                                context = context.applicationContext,
+                                                repository = vm.repository,
+                                                library = vm.library,
+                                                extras = vm.extras,
+                                                onProgressReport = vm::reportPlaybackProgress,
+                                                loadCommentFocus = { sid, vid -> vm.loadCommentFocusItems(sid, vid) },
+                                                initialSeries = seed,
+                                                initialEpisodes = seed.episodes,
+                                                initialIndex = 0,
+                                                initialPositionMs = 0L,
+                                                startupMode = true,
+                                                singleViewMode = true,
+                                                // 首页视频流历史策略：实时读 VM 状态，用户改设置立即生效；
+                                                // TV 端自建 session 不传此参数 → LEGACY 原行为不变。
+                                                feedHistoryPolicyProvider = { vm.feedHistoryPolicy.value },
+                                            ).also { it.play() }
+                                        }
                                     }
                                 }
+                                val feedSessionForUi = FeedPlaybackHolder.session
                                 // 暗场 feed 是铺满全屏（含状态栏后）的黑色视频，UI 固定走深色板，
                                 // 与外观模式解耦，避免出现「上黑下白」割裂。只包裹首页子树，
                                 // 剧场/我的等其它页面仍严格跟随外观模式，不受影响。
@@ -769,7 +815,7 @@ private fun MobileAppContent(
                                         // 置位写入 VM 单例，与根层收集同源，切剧/切 tab 重建也不脱节。
                                         vm.openCommentSheet(t)
                                     },
-                                    sharedSession = sharedPlayer,
+                                    sharedSession = feedSessionForUi,
                                     onActivateSession = { s, series -> activateFeedSeries(s, series) },
                                 )
                                 }
@@ -917,12 +963,13 @@ private fun MobileAppContent(
                 // 形成「两个播放器」。粘住后 route 不变→externalSession 稳定→不重建；
                 // 详情/搜索/缓存入口选集会 navigate 新 route（episodeIndex 变）→key 变化→重新判定，
                 // 仍按目标集自建会话，选集照常生效。
-                val handoff = remember(current) {
+                val handoff = remember(current, sharedPlayer) {
+                    val targetEp = current.episodes.getOrNull(current.episodeIndex)
                     sharedPlayer?.takeIf {
                         !it.isReleased && it.series.id == current.series.id &&
                             it.episodes.isNotEmpty() &&
-                            // 同一部剧 + 同一集表 + 同一集才零重建复用（暗场 feed 进全屏续播）。
-                            it.episodes == current.episodes && it.index == current.episodeIndex
+                            // 同剧且同一集（按分集 id 判定，自动连播导致 index 漂移也能正确交接）。
+                            (targetEp.isNullOrBlank() || it.currentEpisodeId == targetEp)
                     }
                 }
                 MobilePlayerScreen(
@@ -1031,8 +1078,17 @@ private fun MobileAppContent(
                     seed = seed,
                     onBack = { playerDetailOverlay = null },
                     onPlay = { series, episodes, index, position ->
+                        // 一起看由电视端唯一控制剧/集：手机详情覆盖层里的「立即播放」会切剧/切集，
+                        // 一律拦截，只提示，避免把手机自己切走再被电视心跳拉回。
+                        if (vm.lan.state.value.watchParty) {
+                            vm.toast("一起看由电视控制选集，可在电视上切换")
+                            return@MobileDetailScreen
+                        }
                         // 覆盖层里主动选了剧集：关掉覆盖层并正式切到该集播放（新建会话）。
+                        // 先把第一层共享会话彻底停掉（覆盖层的静默暂停可能因关闭时序被恢复），
+                        // 否则新的全屏会话起播后，旧会话还在后面出声。
                         playerDetailOverlay = null
+                        sharedPlayer?.takeIf { !it.isReleased }?.pauseAndSave()
                         navigate(MobileRoute.Player(series, episodes, index, position))
                     },
                     // 覆盖层内跳关联剧仍留在覆盖层（只换 seed），不切路由，播放页 session 继续存活。

@@ -185,9 +185,24 @@ class PlayerSession(
      * 仅在 feedHistoryPolicy=FULLSCREEN 时参与判定，其余策略不影响。
      */
     var inVideoFlow: Boolean = true,
-) {
+) : PlaybackCoordinator.Owner {
     // 跨季连播会在同一会话内把剧集整体换成下一季，因此 series/episodes 必须可观察，
     // 让 PlayerScreen 的季标题、集数、选集列表随之重组。
+    /**
+     * 双屏同看·手机跟随态：手机端加入一起看后由电视端唯一控制剧/集，
+     * 本会话禁止自行自动连播、自动跨季（否则手机先跳一集又被电视心跳拉回，来回切屏）。
+     * 注意只锁「自动推进」：电视通过 COMMAND 下发 EPISODE/SERIES 时仍走 selectEpisode/selectSeason 正常跟随。
+     */
+    var followHostOnly: Boolean = false
+        private set
+
+    /** 进入一起看跟随态时摘掉已追加的下一集预载队列，避免 Media3 自行过渡到下一集。 */
+    fun setFollowHostOnly(enabled: Boolean) {
+        if (followHostOnly == enabled) return
+        followHostOnly = enabled
+        if (enabled) discardQueue()
+    }
+
     var series by mutableStateOf(initialSeries)
         private set
     var episodes by mutableStateOf(initialEpisodes)
@@ -222,6 +237,15 @@ class PlayerSession(
         private set
     var firstFrameGeneration by mutableIntStateOf(0)
         private set
+    /**
+     * feed 画面层（[attachFeedSurface] / [detachFeedSurface]）是否已绑定 surface。
+     * 仅用于首帧兜底：Media3 的 onRenderedFirstFrame 是单点易失事件，surface 重绑（进二级页返回）
+     * 或弱网视频轨迟到时可能不补发；当播放器已 READY 且视频轨格式就绪、画面层也已绑定时，
+     * 据此主动撤掉封面，避免「声音在播但永久停在首帧前的全屏海报」。
+     */
+    private var feedSurfaceAttached = false
+    /** 当前真正持有 feed 画面的 PlayerView；旧页 onRelease 晚到时不误清新一轮绑定。 */
+    private var feedSurfaceView: PlayerView? = null
     var position by mutableLongStateOf(0L)
         private set
     var duration by mutableLongStateOf(0L)
@@ -863,6 +887,9 @@ class PlayerSession(
                     buffering = false
                     suppressBuffering = false
                     ready = true
+                    // 首帧回调丢失兜底：READY 且视频轨已就绪、feed 画面层已绑定时撤掉封面。
+                    // 放在 downgrading 等提前 return 之前，弱网/降档路径同样能救回画面。
+                    promoteFirstFrameIfReady()
                     // 真正播起来了，把「地址失效」的重试额度还回去：同一集后面再出问题还能再救一次。
                     sourceRetries = 0
                     errorKind = ""
@@ -906,7 +933,7 @@ class PlayerSession(
                     // 极端情况下播放器报告 ENDED 时 playlist 的下一项仍在队列但未自动推进：
                     // 直接消费已预载 MediaItem，避免重新取流破坏无感连播。
                     val nextMediaIndex = owner.currentMediaItemIndex + 1
-                    if (library.autoNext && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
+                    if (library.autoNext && !followHostOnly && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
                         owner.getMediaItemAt(nextMediaIndex).mediaId == episodes.getOrNull(index + 1)
                     ) {
                         save(completed = true, report = true)
@@ -919,10 +946,10 @@ class PlayerSession(
                     completedIndex = index
                     playing = false
                     // playlist 已包含下一集时由 Media3 自己过渡，不能再手动 prepare(index+1)。
-                    if (library.autoNext && !queuedAppended && index < episodes.lastIndex) {
+                    if (library.autoNext && !followHostOnly && !queuedAppended && index < episodes.lastIndex) {
                         noticeAutoAdvanced()
                         prepare(index + 1, 0L)
-                    } else if (library.autoNext && library.autoSeason && index == episodes.lastIndex) {
+                    } else if (library.autoNext && !followHostOnly && library.autoSeason && index == episodes.lastIndex) {
                         // 本季最后一集播完且开启跨季连播：异步取下一季，在同一会话内接着播。
                         switchToNextSeason(expectedSeriesId = series.id, expectedIndex = index)
                     }
@@ -977,6 +1004,11 @@ class PlayerSession(
                 return
             }
             playing = isPlaying
+            // 真正起播即抢占：其它残留会话（如首页共享会话/旧全屏页）立即静音暂停，
+            // 杜绝首页与全屏各一套声音同时播放。
+            if (isPlaying) PlaybackCoordinator.claim(this@PlayerSession)
+            // 起播后补一次首帧兜底：onRenderedFirstFrame 可能因 surface 换绑而丢失。
+            if (isPlaying) promoteFirstFrameIfReady()
             // 观看时长账本：真正在播才开始计时，暂停/缓冲停下并结算这一段。
             if (isPlaying) startWatchTime() else settleWatchTime()
             // 弹幕跟着播放状态走：暂停时停帧，继续时从当前媒体时间接着滚。
@@ -1203,6 +1235,7 @@ class PlayerSession(
     }
 
     init {
+        PlaybackCoordinator.register(this)
         // 选集抽屉的进度环要显示「之前看过的集」，进入时先从本地读回每集进度。
         reloadEpisodeProgress()
         PlaybackDiagnostics.beginSession(series.id, currentEpisodeId, index, extras.seamlessPlayback)
@@ -1329,6 +1362,10 @@ class PlayerSession(
             attachDecoderWatch(exo)
             player = exo
             activeMainListener = listener
+            // 重建播放器（解码恢复/旋转/降档重建）后必须把当前画面层改绑到新实例：
+            // 否则画面层仍挂着已释放的旧 ExoPlayer —— 新实例有声音，画面却永远不动/定格封面。
+            feedSurfaceView?.let { view -> if (view.player !== exo) view.player = exo }
+            playerViews.getOrNull(activeSlot)?.let { view -> if (view.player !== exo) view.player = exo }
             true
         } catch (problem: Exception) {
             created?.let { runCatching { it.release() } }
@@ -1766,10 +1803,15 @@ class PlayerSession(
             "FEED",
             "attachSurface view=${System.identityHashCode(view)} series=${series.id} player=${System.identityHashCode(player)}",
         )
+        feedSurfaceView = view
         if (view.player !== player) view.player = player
         view.resizeMode = frameResizeMode
         view.alpha = 1f
         view.translationX = 0f
+        feedSurfaceAttached = true
+        // 返回首页时 surface 重绑，若播放器本就 READY/在播，首帧回调可能已错过且不补发，
+        // 这里兜底确认首帧可见，避免视频层 alpha=0 永久露出封面。
+        promoteFirstFrameIfReady()
     }
 
     /** feed 画面解绑：只断播放器引用，不碰播放页那套双层状态。 */
@@ -1778,7 +1820,54 @@ class PlayerSession(
             "FEED",
             "detachSurface view=${System.identityHashCode(view)} series=${series.id} bound=${view.player === player}",
         )
+        // 旧页面的 onRelease 可能晚于新页面 attach（Pager 回收顺序不定）：
+        // 之前无条件把 feedSurfaceAttached 清 false，会误伤刚绑定的新页面，
+        // 使首帧兜底与封面撤除永久失效（声音在播、画面卡封面）。
+        val isCurrent = feedSurfaceView === view
         if (view.player === player) view.player = null
+        if (isCurrent) {
+            feedSurfaceView = null
+            feedSurfaceAttached = false
+        }
+    }
+
+    /**
+     * 供首页预览镜像心跳调用：只要当前确有 feed 画面层绑定、解码已出视频格式且播放器
+     * READY/在播，就把首帧视为可见。Media3 的 onRenderedFirstFrame 是单点易失事件，
+     * 弱网、surface 重绑、切剧都可能漏发；每 90ms 兜一次，绝不长期停留在「有声无画」。
+     */
+    fun ensureFeedFirstFrameVisible() {
+        promoteFirstFrameIfReady()
+    }
+
+    /**
+     * 首帧兜底：Media3 1.11.1 的 [Player.Listener.onRenderedFirstFrame] 是单点易失事件——
+     * surface 重绑（onOutputChanged → lowerFirstFrameState(NOT_RENDERED)）或弱网视频轨迟到时
+     * 不会补发，而 prepare() 又无条件把 [firstFrameReady] 归零。若只凭该回调决定封面可见性，
+     * 就会出现「声音在播（STATE_READY + isPlaying）、画面层 alpha=0、永久卡在全屏海报」。
+     *
+     * 当播放器已 READY 且视频轨格式就绪（videoFormat != null，说明已解出画面尺寸、正在/即将出画），
+     * 且 feed 画面层已绑定 surface 时，主动把首帧置为可见。正常起播时 onRenderedFirstFrame 更早
+     * 置位，兜底无副作用；只在回调丢失时救回画面。
+     */
+    private fun promoteFirstFrameIfReady() {
+        if (released || firstFrameReady || !feedSurfaceAttached) return
+        val exo = player ?: return
+        // 画面层仍绑在旧实例上时不能置位（否则撤掉封面只露出黑屏/旧画面）。
+        if (feedSurfaceView?.player !== exo) return
+        val hasVideo = exo.videoFormat != null ||
+            (exo.videoSize.width > 0 && exo.videoSize.height > 0) ||
+            runCatching { exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) }.getOrDefault(false)
+        if (hasVideo &&
+            (exo.playbackState == Player.STATE_READY || exo.isPlaying)
+        ) {
+            firstFrameReady = true
+            PlaybackDiagnostics.event(
+                "FEED_FIRST_FRAME_FALLBACK",
+                "promote firstFrameReady on READY+videoFormat (onRenderedFirstFrame lost)",
+                mapOf("episodeIndex" to index, "positionMs" to exo.currentPosition),
+            )
+        }
     }
 
     private fun friendlyError(error: PlaybackException): String {
@@ -2038,7 +2127,7 @@ class PlayerSession(
                 queuedAppended = false
             // 自动连播开启才加入 playlist。关闭自动连播时仅缓存 RemoteVideo，
             // 手动按「下一集」仍可直接复用预载，但播放器不会自己跳集。
-            if (library.autoNext) {
+            if (library.autoNext && !followHostOnly) {
                 runCatching { exo.removeMediaItems(0, exo.currentMediaItemIndex) }
                 if (force) runCatching {
                     exo.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(PLAYLIST_PRELOAD_US))
@@ -2777,8 +2866,13 @@ class PlayerSession(
     }
 
     /** 局域网实时弹幕：直接叠加到当前弹幕宿主的独立通道，不碰官方弹幕调度。 */
-    fun showRemoteDanmaku(text: String, color: Int? = null) {
-        danmakuView?.showRemote(text, color)
+    fun showRemoteDanmaku(
+        text: String,
+        color: Int? = null,
+        position: Int = 0,
+        repeat: Int = 1,
+    ) {
+        danmakuView?.showRemote(text, color, position, repeat)
     }
 
     /** 离开弹幕宿主（退出播放页）时停驱动并彻底释放引用，含 View 持有的 Activity context。
@@ -3337,6 +3431,8 @@ class PlayerSession(
         // 用户主动恢复播放：取消「焦点回来自动续播」与「离页压制异步起播」的挂起意图。
         resumeOnAudioFocusGain = false
         pauseAfterAsyncReady = false
+        // 先抢占再起播：若另有会话仍在响（如首屏旧剧/未释放的全屏会话），此刻立即停掉。
+        PlaybackCoordinator.claim(this)
         player?.play()
     }
 
@@ -3952,16 +4048,30 @@ class PlayerSession(
         if (report) onProgressReport?.invoke(progress)
     }
 
+    /** 被其它播放源抢占（新全屏会话/新共享会话起播）：立即静音暂停，不落盘不覆盖设置。 */
+    override fun pauseBecauseOtherStarted() {
+        if (released) return
+        // 压制在途异步起播：切剧/取流完成后也不得再自动出声。
+        pauseAfterAsyncReady = true
+        runCatching { player?.pause() }
+        runCatching { standbyPlayer?.playWhenReady = false }
+    }
+
     fun release() {
         if (released) return
         val releaseStartedAt = android.os.SystemClock.elapsedRealtime()
+        val caller = Throwable().stackTrace
+            .drop(1).take(8)
+            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
         PlaybackDiagnostics.event("PLAYER_RELEASE_BEGIN", "PlayerSession release", mapOf(
             "episodeIndex" to index, "positionMs" to position, "mediaItemCount" to (player?.mediaItemCount ?: -1),
             "dual" to useDualDecoder, "standbyExists" to (standbyPlayer != null),
+            "caller" to caller,
         ))
         saveLeavingEpisode()
         settleWatchTime() // 结算最后一段真实观看秒数，退出不丢账
         released = true
+        PlaybackCoordinator.unregister(this)
         // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
         abandonAudioFocus()
         // 退出会话时先静音、摘掉监听并主动断开当前视频流。

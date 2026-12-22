@@ -10,8 +10,19 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -28,7 +39,11 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -53,11 +68,10 @@ import com.hongguotv.nativeapp.ui.nav.Tab
 import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.screens.AccountScreen
 import com.hongguotv.nativeapp.ui.screens.ActorRankScreen
-import com.hongguotv.nativeapp.ui.screens.CastScreen
+import com.hongguotv.nativeapp.ui.screens.ConnectScreen
 import com.hongguotv.nativeapp.ui.screens.CollectionScreen
 import com.hongguotv.nativeapp.ui.screens.DetailScreen
 import com.hongguotv.nativeapp.ui.screens.HomeScreen
-import com.hongguotv.nativeapp.ui.screens.LanScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryScreen
 import com.hongguotv.nativeapp.ui.screens.NewDramaScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryTab
@@ -68,9 +82,13 @@ import com.hongguotv.nativeapp.ui.screens.SearchScreen
 import com.hongguotv.nativeapp.ui.screens.SettingsScreen
 import com.hongguotv.nativeapp.ui.screens.TheaterScreen
 import java.io.File
+import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
+import com.hongguotv.nativeapp.ui.theme.Paper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,6 +97,7 @@ import java.util.Locale
 @Composable
 fun HongguoApp(vm: AppViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val lanState by vm.lan.state.collectAsStateWithLifecycle()
     val navLayout by vm.navLayout.collectAsStateWithLifecycle()
     val navEntries = remember(navLayout) { navLayout.visibleEntries() }
     /** 直达项的焦点锚点：随可见项派生，保证每个直达项都有稳定 requester。 */
@@ -428,6 +447,12 @@ fun HongguoApp(vm: AppViewModel) {
         vm.consumeLanOpen()
         route = Route.Player(open.series, open.episodes, open.episodeIndex, open.positionMs)
     }
+    // 一起看对端退出播放：本端也退出播放页返回主界面。
+    LaunchedEffect(state.lanExitPlaybackSeq) {
+        if (state.lanExitPlaybackSeq > 0 && route is Route.Player) {
+            route = Route.Main
+        }
+    }
 
     // 冷启动、切换 Tab、从详情/搜索返回时，把光标带回「下划线所在的导航项」。
     // 之前这里请求的是内容区第一个元素，一旦数据没就绪/未 attach 就整段失败，
@@ -652,7 +677,10 @@ fun HongguoApp(vm: AppViewModel) {
                     )
                 }
 
-                is Route.Cast -> CastScreen(
+                // 「互联」页：投播（分享文案识别播放）与手机互动（与手机配对互动）两页可切换，
+                // 顶栏一个入口、启动页一个入口，两处都进这里；两页互不混排、互不串味。
+                is Route.Cast, is Route.Lan -> ConnectScreen(
+                    vm = vm,
                     state = state.cast,
                     onBack = { route = Route.Main },
                     showBack = snapshot?.showScreenBack == true,
@@ -661,12 +689,6 @@ fun HongguoApp(vm: AppViewModel) {
                     onStop = vm::stopCastServer,
                     onDismissCandidates = vm::dismissCastCandidates,
                     onPick = vm::pickCastCandidate,
-                    onOpenLan = { route = Route.Lan },
-                )
-
-                is Route.Lan -> LanScreen(
-                    vm = vm,
-                    onBack = { route = Route.Main },
                 )
 
                 is Route.Search -> SearchScreen(
@@ -776,6 +798,16 @@ fun HongguoApp(vm: AppViewModel) {
             message = state.toast,
             kind = state.toastKind,
             modifier = Modifier.align(Alignment.BottomCenter).background(androidx.compose.ui.graphics.Color.Transparent),
+        )
+    }
+
+    // 手机发起的一起看邀请：电视拥有最终决定权，任何页面都能弹出同意/拒绝。
+    val partyInvite = lanState.partyInvite
+    if (partyInvite != null) {
+        WatchPartyInviteDialog(
+            invite = partyInvite,
+            onAccept = { vm.lan.respondWatchPartyInvite(true) },
+            onReject = { vm.lan.respondWatchPartyInvite(false) },
         )
     }
 
@@ -889,6 +921,8 @@ private fun PlayerRoute(
     DisposableEffect(session) {
         vm.setActivePlayer(session)
         onDispose {
+            // 一起看时本机退出播放页，立刻通知对端一起退出。
+            vm.lan.notifyPlaybackClosed()
             vm.setActivePlayer(null)
             // 离开播放页即视为「停下来」，不必等下一次空闲检测 tick。
             vm.setPlaybackActive(false)
@@ -926,6 +960,7 @@ private fun PlayerRoute(
         session = session,
         settings = remember { vm.settingsSnapshot() },
         onBack = onBack,
+        onPlaybackToggled = { playing -> vm.lan.notifyPlaybackToggle(playing) },
         clock = clock,
         startupCandidates = effectiveCandidates,
         startupIndex = route.startupIndex,
@@ -934,6 +969,16 @@ private fun PlayerRoute(
         onPreloadNeighbors = vm::preloadNeighborSeries,
         // 第一层划到某剧：记入去重，3 天内不再出现在推荐 feed 池。
         onSeriesSwiped = { id -> vm.markSeriesSwiped(id) },
+        // 第一层演员胶囊：与手机端首页同源，取 detail.actors 前 2 名。
+        onActors = { id ->
+            withContext(Dispatchers.IO) {
+                runCatching { vm.repository.detail(id).actors }
+                    .getOrDefault(emptyList())
+                    .filter { it.name.isNotBlank() }
+                    .take(2)
+                    .joinToString(" ") { it.name }
+            }
+        },
         // 第一层左右键切剧种：首部优先立即播，其余后台补全（VM 内缓存，来回切零网络）。
         onLoadCategory = { cat -> vm.loadStartupCategory(cat) },
         onLoadCategoryFirst = { cat, excludeId -> vm.loadCategoryFirst(cat, excludeId) },
@@ -999,7 +1044,10 @@ private fun MainTabContent(
     LaunchedEffect(tab, state.booted, state.account.signedIn) {
         if (!state.booted) return@LaunchedEffect
         when (tab) {
-            Tab.THEATER -> if (state.theater.items.isEmpty() && !state.theater.loading) vm.loadTheater(state.theater.type)
+            Tab.THEATER -> if (state.theater.items.isEmpty() && !state.theater.loading) {
+                // 与手机端一致：剧场默认进「综合」（官方 bookmall 找剧首页流）。
+                vm.loadTheater(null, comprehensive = true)
+            }
             Tab.RANK -> if (state.ranking.items.isEmpty() && !state.ranking.loading)
                 vm.loadRanking(state.ranking.board, state.ranking.kind)
             Tab.NEW_DRAMA -> {
@@ -1054,12 +1102,18 @@ private fun MainTabContent(
         Tab.THEATER -> TheaterScreen(
             state = state.theater,
             posterColumns = snapshot?.posterColumns ?: 0,
-            onType = { type -> vm.loadTheater(type) },
+            // 综合走官方 bookmall 找剧首页流（无筛选面板）；真人剧/漫剧/AI剧走 landpage 筛选流。
+            onType = { type -> vm.loadTheater(type, comprehensive = (type == null)) },
             onFilter = { group, option -> vm.selectTheaterFilter(group, option) },
             onResetFilters = vm::clearTheaterFilters,
             onLoadMore = vm::loadMoreTheater,
             onDetail = onDetail,
-            onRetry = { vm.loadTheater(state.theater.type) },
+            onRetry = {
+                vm.loadTheater(
+                    if (state.theater.comprehensive) null else state.theater.type,
+                    comprehensive = state.theater.comprehensive,
+                )
+            },
             entryFocus = theaterEntry,
             upFocus = upFocus,
             returnToTopTick = contentReturnTick,
@@ -1169,5 +1223,51 @@ private fun MainTabContent(
             entryFocus = accountEntry,
             upFocus = upFocus,
         )
+    }
+}
+
+/** 电视端「一起看」邀请弹窗：手机只能发起邀请，必须电视点同意才开始同步。 */
+@Composable
+private fun WatchPartyInviteDialog(
+    invite: com.hongguotv.core.LanModels.Playback,
+    onAccept: () -> Unit,
+    onReject: () -> Unit,
+) {
+    val acceptFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { acceptFocus.requestFocus() }
+    Dialog(onDismissRequest = onReject) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF1B1F2A),
+            modifier = Modifier.width(520.dp).focusable(),
+        ) {
+            Column(
+                modifier = Modifier.padding(32.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    "手机邀请你一起看",
+                    color = Gold.Core,
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Text(
+                    buildString {
+                        append("《").append(invite.title.ifBlank { "正在播放的剧" }).append("》")
+                        if (invite.episodeLabel.isNotBlank()) append(" ").append(invite.episodeLabel)
+                        append("\n同意后以电视为主端同步播放，手机进度将跟随电视。")
+                    },
+                    color = Paper.Primary,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Button(onClick = onAccept, modifier = Modifier.focusRequester(acceptFocus).weight(1f)) {
+                        Text("同意一起看")
+                    }
+                    Button(onClick = onReject, modifier = Modifier.weight(1f)) {
+                        Text("拒绝")
+                    }
+                }
+            }
+        }
     }
 }
