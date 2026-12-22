@@ -20,11 +20,13 @@ import java.util.concurrent.atomic.AtomicLong
  * 连接策略（避免双端同时互连产生重复会话）：
  * - 两端都开 [ServerSocket]（端口写在发现广播里），但固定由 [LanProtocol.Role.PHONE]
  *   主动连 [LanProtocol.Role.TV]；TV 永远只接受入站连接，消息通过同一条连接双向流动。
- * - 握手：手机发 HELLO（含 6 位配对码或已保存的 token）；电视校验通过回 HELLO_ACK。
- *   电视把已配对设备 id 持久化（由上层传入 [trustedDeviceIds]），下次免输码。
+ * - 握手：手机发 HELLO（含本机的持久 [selfToken] 与首次配对用的 6 位码）；电视校验通过回 HELLO_ACK。
+ *   电视只信任「deviceId 与已保存的 clientToken 同时匹配」的设备（[trustedTokens]），
+ *   仅凭伪造的 deviceId 无法通过，必须持有首次配对时绑定的 token；角色也严格校验（电视只收手机入站）。
  * - 心跳：周期 PING/PONG，超时自动断开，手机侧按退避重连。
  *
  * 仅接受 IPv4 站点本地地址（测试可开 allowLoopback），不建立任何公网连接。
+ * 注：局域网明文传输，token 认证防「冒用已配对 id 绕过配对码」，不防同一物理网段的被动嗅探。
  */
 class LanNode(
     private val address: Inet4Address,
@@ -36,13 +38,20 @@ class LanNode(
     private val onFileChunk: (LanProtocol.FileChunk, LanProtocol.Device) -> Unit = { _, _ -> },
     private val onStateChanged: (Boolean, LanProtocol.Device?) -> Unit = { _, _ -> },
     private val allowLoopback: Boolean = false,
+    @Deprecated("仅凭 deviceId 不可信，改用 trustedTokens；保留参数仅为兼容旧调用")
     private val trustedDeviceIds: Set<String> = emptySet(),
     private val port: Int = LanProtocol.DEFAULT_TCP_PORT,
+    /** 手机端持久身份凭证，随 HELLO 以 clientToken 发送；电视端留空。 */
+    private val selfToken: String = "",
+    /** 电视端已配对设备的 clientToken（deviceId → token），免码重连时严格校验。 */
+    private val trustedTokens: Map<String, String> = emptyMap(),
+    /** 电视端首次配对成功时回调（deviceId → clientToken），由上层持久化。 */
+    private val onPairBound: (String, String) -> Unit = { _, _ -> },
 ) : Closeable {
     private val stopped = AtomicBoolean(false)
     private val peers = ConcurrentHashMap<String, Session>()
-    /** 运行时新增的已配对设备（首次配对后无需重启即可免码重连）。 */
-    private val runtimeTrusted = ConcurrentHashMap.newKeySet<String>()
+    /** 运行时首次配对绑定/更新的 clientToken（deviceId → token），无需重启即可免码重连。 */
+    private val runtimeTrustedTokens = ConcurrentHashMap<String, String>()
     private val listener: ServerSocket
     /** 当前有效的 6 位配对码（电视端生成并在界面展示；手机端为空）。 */
     @Volatile private var currentPin: String? = null
@@ -77,9 +86,9 @@ class LanNode(
         tickThread = Thread({ tickLoop() }, "hongguotv-lan-tick").apply { isDaemon = true; start() }
     }
 
-    /** 配对成功后登记为可信设备，使本次会话内掉线重连免码。 */
-    fun trustDevice(id: String) {
-        if (id.isNotBlank()) runtimeTrusted += id
+    /** 配对成功后登记设备与 token，使本次会话内掉线重连免码；无 token 不登记。 */
+    fun trustDevice(id: String, clientToken: String = "") {
+        if (id.isNotBlank() && clientToken.isNotBlank()) runtimeTrustedTokens[id] = clientToken
     }
 
     /** 电视端生成并显示 6 位配对码；有效期内手机可用它完成首次配对。 */
@@ -119,6 +128,8 @@ class LanNode(
                 .put("port", tcpPort).put("addr", address.hostAddress)
             if (!pin.isNullOrBlank()) hello.put("pin", pin)
             if (!token.isNullOrBlank()) hello.put("token", token)
+            // 手机侧持久身份凭证：电视端据此校验，而非仅凭可伪造的 deviceId。
+            if (selfToken.isNotBlank()) hello.put("clientToken", selfToken)
             val out = socket.getOutputStream()
             LanProtocol.sendJson(out, LanProtocol.Type.HELLO, hello)
             val (flags, payload) = LanProtocol.readFrame(socket.getInputStream())
@@ -219,6 +230,10 @@ class LanNode(
             if (type != LanProtocol.Type.HELLO) return false
             val id = data.optString("id").takeIf { it.isNotBlank() } ?: return false
             val remoteRole = LanProtocol.Role.from(data.optString("role")) ?: return false
+            // 角色严格校验：电视只接受手机入站，手机只接受电视应答，杜绝角色混淆。
+            if (remoteRole == role) return false
+            if (role == LanProtocol.Role.TV && remoteRole != LanProtocol.Role.PHONE) return false
+            if (role == LanProtocol.Role.PHONE && remoteRole != LanProtocol.Role.TV) return false
             val remotePort = data.optInt("port")
             if (remotePort <= 0 || remotePort > 65535) return false
             val peer = LanProtocol.Device(
@@ -229,31 +244,42 @@ class LanNode(
                 address = data.optString("addr").ifBlank { session.socket.inetAddress.hostAddress },
                 lastSeenMs = System.currentTimeMillis(),
             )
-            val known = trustedDeviceIds.contains(id) || runtimeTrusted.contains(id) || peers.containsKey(id)
+            val clientToken = data.optString("clientToken")
+            // 真正的认证：必须持有该 id 绑定的 clientToken，或用有效的 6 位配对码首次绑定。
+            // 仅凭可伪造的 deviceId 不再放行；旧版只存 trustedDeviceIds 的已配对设备需重新配对一次。
+            val boundToken = runtimeTrustedTokens[id] ?: trustedTokens[id]
+            val tokenOk = !boundToken.isNullOrBlank() && boundToken == clientToken
             val pin = currentPin
             val pinOk = pin != null && pin.isNotBlank() && System.currentTimeMillis() < pinExpiresAt && pin == data.optString("pin")
-            if (!known && !pinOk) {
+            if (!tokenOk && !pinOk) {
+                val reason = if (boundToken.isNullOrBlank()) "配对码不正确或已过期，请在电视上重新获取"
+                else "设备身份校验失败，请在电视上重新获取配对码"
                 LanProtocol.sendJson(
                     session.output,
                     LanProtocol.Type.HELLO_REJECT,
-                    JSONObject().put("reason", "配对码不正确或已过期，请在电视上重新获取"),
+                    JSONObject().put("reason", reason),
                 )
-                onPairResult(false, peer, "配对码不正确或已过期")
+                onPairResult(false, peer, reason)
                 return false
             }
             session.peer = peer
-            val token = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+            val serverToken = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
             LanProtocol.sendJson(
                 session.output,
                 LanProtocol.Type.HELLO_ACK,
                 JSONObject()
                     .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                     .put("port", tcpPort).put("addr", address.hostAddress)
-                    .put("token", token),
+                    .put("token", serverToken),
             )
-            if (!known) {
+            if (!tokenOk) {
+                // 首次配对：把手机的 clientToken 绑定到该 id 并通知上层持久化。
+                if (clientToken.isNotBlank()) {
+                    runtimeTrustedTokens[id] = clientToken
+                    onPairBound(id, clientToken)
+                }
                 clearPin()
-                onPairResult(true, peer, token)
+                onPairResult(true, peer, serverToken)
             }
             true
         } catch (_: Exception) {

@@ -8,7 +8,6 @@ import com.hongguotv.core.Series
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 观看时长账本：按「自然日 + 剧 ID」累加真实观看秒数，供「观看统计」页使用。
@@ -23,10 +22,11 @@ class WatchTimeStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("native-watch-time-v1", Context.MODE_PRIVATE)
     private val zone: ZoneId = ZoneId.of("Asia/Shanghai")
-    private val loaded = AtomicBoolean(false)
+    /** 仅由 [lock] 保护：load() 必须读到完整数据后才置 true。 */
+    private var loaded = false
     /** 上次落盘的 elapsedRealtime；用于心跳高频累加时的写盘节流。 */
     @Volatile private var lastSaveRealtime = 0L
-    /** 保护 days map 的累加/落盘/清理，避免心跳(IO线程)与结算/清理并发改动。 */
+    /** 保护 days / sessions / activeSession 的读写、加载、落盘与清理。 */
     private val lock = Any()
 
     /** 单条：某天看某剧的累计秒数 + 剧元信息快照（避免统计页反查已被清理的 series）。 */
@@ -75,8 +75,9 @@ class WatchTimeStore(context: Context) {
 
     private fun dayKey(date: LocalDate): String = date.toString()
 
+    /** 仅供 [lock] 内调用：完整读取落盘数据后才发布 loaded，避免并发线程读到半加载状态。 */
     private fun load() {
-        if (!loaded.compareAndSet(false, true)) return
+        if (loaded) return
         runCatching {
             val root = org.json.JSONObject(prefs.getString(KEY, null) ?: return)
             root.keys().forEach { day ->
@@ -117,6 +118,18 @@ class WatchTimeStore(context: Context) {
                     )
                 }
             }
+        }
+        // 按开始时间归序后剪掉最早的超出部分，避免长期膨胀。
+        sessions.sortBy { it.startAt }
+        trimSessionsLocked()
+        loaded = true
+    }
+
+    /** 会话流水数量上限：防止长时间高频播放导致 sessions 无限膨胀、每次 save 全量序列化成本失控。 */
+    private fun trimSessionsLocked() {
+        if (sessions.size > MAX_SESSIONS) {
+            val drop = sessions.size - MAX_SESSIONS
+            sessions.subList(0, drop).clear()
         }
     }
 
@@ -198,6 +211,7 @@ class WatchTimeStore(context: Context) {
                     sessions += Session(s.seriesId, s.title, s.type, s.startAt, s.endAt, s.seconds)
                 }
                 sessions.sortBy { it.startAt }
+                trimSessionsLocked()
                 changed = true
             }
             if (changed) {
@@ -303,6 +317,7 @@ class WatchTimeStore(context: Context) {
                     endAt = endAt,
                     seconds = activeSessionSeconds,
                 )
+                trimSessionsLocked()
             }
             activeSessionStartAt = 0L
             activeSessionSeconds = 0L
@@ -312,20 +327,21 @@ class WatchTimeStore(context: Context) {
     }
 
     /** 区间内的会话流水，按开始时间正序（旧→新）。用开始时间落在区间内判定归属。 */
-    fun rangeSessions(from: LocalDate, to: LocalDate): List<Session> {
+    fun rangeSessions(from: LocalDate, to: LocalDate): List<Session> = synchronized(lock) {
         load()
         val startMs = from.atStartOfDay(zone).toInstant().toEpochMilli()
         val endMs = to.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        // 与写入侧（结算/prune）共用 [lock]，避免遍历时并发增删导致 ConcurrentModificationException。
-        return synchronized(lock) {
-            sessions.filter { it.startAt in startMs until endMs }
-                .sortedBy { it.startAt }
-        }
+        sessions.filter { it.startAt in startMs until endMs }
+            .sortedBy { it.startAt }
     }
 
     /** 某天各剧时长，按秒数降序。 */
-    fun dayEntries(date: LocalDate = LocalDate.now(zone)): List<SeriesTime> {
+    fun dayEntries(date: LocalDate = LocalDate.now(zone)): List<SeriesTime> = synchronized(lock) {
         load()
+        dayEntriesLocked(date)
+    }
+
+    private fun dayEntriesLocked(date: LocalDate): List<SeriesTime> {
         val inner = days[dayKey(date)] ?: return emptyList()
         return inner.map { (sid, e) ->
             SeriesTime(
@@ -336,29 +352,31 @@ class WatchTimeStore(context: Context) {
     }
 
     /** 某天总秒数。 */
-    fun dayTotal(date: LocalDate = LocalDate.now(zone)): Long =
-        dayEntries(date).sumOf { it.seconds }
+    fun dayTotal(date: LocalDate = LocalDate.now(zone)): Long = synchronized(lock) {
+        load()
+        dayEntriesLocked(date).sumOf { it.seconds }
+    }
 
     /** 区间总秒数（含首尾）。 */
-    fun rangeTotal(from: LocalDate, to: LocalDate): Long {
+    fun rangeTotal(from: LocalDate, to: LocalDate): Long = synchronized(lock) {
         load()
         var sum = 0L
         var d = from
         while (!d.isAfter(to)) {
-            sum += dayTotal(d)
+            sum += dayEntriesLocked(d).sumOf { it.seconds }
             d = d.plusDays(1)
         }
-        return sum
+        sum
     }
 
     /** 区间内按剧聚合的时长排行（跨天累加），降序。 */
-    fun rangeEntries(from: LocalDate, to: LocalDate): List<SeriesTime> {
+    fun rangeEntries(from: LocalDate, to: LocalDate): List<SeriesTime> = synchronized(lock) {
         load()
         // 用可变累加器，避免 data class copy 反复分配、也避免元信息回写遗漏。
         val acc = LinkedHashMap<String, MutableSeriesTime>()
         var d = from
         while (!d.isAfter(to)) {
-            dayEntries(d).forEach { st ->
+            dayEntriesLocked(d).forEach { st ->
                 val cur = acc.getOrPut(st.seriesId) { MutableSeriesTime(st.title, st.cover, st.type) }
                 if (cur.title.isBlank() && st.title.isNotBlank()) cur.title = st.title
                 if (cur.cover.isBlank() && st.cover.isNotBlank()) cur.cover = st.cover
@@ -373,25 +391,29 @@ class WatchTimeStore(context: Context) {
             }
             d = d.plusDays(1)
         }
-        return acc.map { (sid, v) ->
+        acc.map { (sid, v) ->
             SeriesTime(sid, v.title, v.cover, v.seconds, v.type, v.firstAt, v.lastAt, v.days, v.hours)
         }.sortedByDescending { it.seconds }
     }
 
     /** 最近 N 天（含今天）每日总秒数，从旧到新，供柱状图。 */
-    fun dailyTotals(daysCount: Int, end: LocalDate = LocalDate.now(zone)): List<DayTotal> {
+    fun dailyTotals(daysCount: Int, end: LocalDate = LocalDate.now(zone)): List<DayTotal> = synchronized(lock) {
         load()
         val out = ArrayList<DayTotal>(daysCount)
         for (i in daysCount - 1 downTo 0) {
             val d = end.minusDays(i.toLong())
-            out += DayTotal(d, dayTotal(d))
+            out += DayTotal(d, dayEntriesLocked(d).sumOf { it.seconds })
         }
-        return out
+        out
     }
 
     /** 某天按剧种聚合的秒数：storedValue(short/comic/ai) -> 秒数。 */
-    fun dayTypeTotals(date: LocalDate = LocalDate.now(zone)): Map<String, Long> {
+    fun dayTypeTotals(date: LocalDate = LocalDate.now(zone)): Map<String, Long> = synchronized(lock) {
         load()
+        dayTypeTotalsLocked(date)
+    }
+
+    private fun dayTypeTotalsLocked(date: LocalDate): Map<String, Long> {
         val inner = days[dayKey(date)] ?: return emptyMap()
         val out = HashMap<String, Long>()
         inner.values.forEach { e ->
@@ -402,24 +424,24 @@ class WatchTimeStore(context: Context) {
     }
 
     /** 区间按剧种聚合的秒数（跨天累加）。 */
-    fun rangeTypeTotals(from: LocalDate, to: LocalDate): Map<String, Long> {
+    fun rangeTypeTotals(from: LocalDate, to: LocalDate): Map<String, Long> = synchronized(lock) {
         load()
         val out = HashMap<String, Long>()
         var d = from
         while (!d.isAfter(to)) {
-            dayTypeTotals(d).forEach { (t, s) -> out[t] = (out[t] ?: 0L) + s }
+            dayTypeTotalsLocked(d).forEach { (t, s) -> out[t] = (out[t] ?: 0L) + s }
             d = d.plusDays(1)
         }
-        return out
+        out
     }
 
     /**
      * 某天 24 小时分布：hour(0~23) -> (剧种 storedValue -> 秒数)。供「每天」24 小时堆叠柱。
      * 只返回有数据的小时桶（空桶由 UI 补 0）。
      */
-    fun dayHourTypeTotals(date: LocalDate = LocalDate.now(zone)): Map<Int, Map<String, Long>> {
+    fun dayHourTypeTotals(date: LocalDate = LocalDate.now(zone)): Map<Int, Map<String, Long>> = synchronized(lock) {
         load()
-        val inner = days[dayKey(date)] ?: return emptyMap()
+        val inner = days[dayKey(date)] ?: return@synchronized emptyMap()
         val out = HashMap<Int, HashMap<String, Long>>()
         inner.values.forEach { e ->
             val t = e.type.ifBlank { "short" }
@@ -430,7 +452,7 @@ class WatchTimeStore(context: Context) {
                 }
             }
         }
-        return out
+        out
     }
 
     private data class MutableSeriesTime(
@@ -497,5 +519,7 @@ class WatchTimeStore(context: Context) {
         const val SESSIONS_KEY = "watchTime-sessions-v1"
         /** 心跳累加上，距上次落盘至少间隔这么久才写一次盘（30 秒）。结算路径强制落盘不受此限。 */
         const val SAVE_INTERVAL_MS = 30_000L
+        /** 会话流水条数上限：即便每天高频播放，也把全量序列化成本钉死在上限内。 */
+        const val MAX_SESSIONS = 5_000
     }
 }

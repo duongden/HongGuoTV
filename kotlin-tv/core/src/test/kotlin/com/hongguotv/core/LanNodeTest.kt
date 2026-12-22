@@ -93,18 +93,76 @@ class LanNodeTest {
         }
     }
 
-    @Test fun knownDeviceSkipsPin() {
+    @Test fun knownDeviceWithValidTokenSkipsPin() {
         val tvDevice = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
         val phoneDevice = LanProtocol.Device("phone-3", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
         val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
-            allowLoopback = true, trustedDeviceIds = setOf("phone-3"), port = 0)
-        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+            allowLoopback = true, trustedTokens = mapOf("phone-3" to "client-token-3"), port = 0)
+        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
+            allowLoopback = true, selfToken = "client-token-3", port = 0)
         try {
             val peer = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
             assertTrue(phone.connectTo(peer))
             assertEquals(1, tv.connectedPeers.size)
         } finally {
             phone.close(); tv.close()
+        }
+    }
+
+    @Test fun forgedDeviceIdWithoutTokenIsRejected() {
+        // 电视已信任 phone-3（绑定了 token）；攻击者伪造同一 id 但不持有 token，必须拒绝。
+        val tvDevice = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val forgedPhone = LanProtocol.Device("phone-3", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        var boundId: String? = null
+        var boundToken: String? = null
+        val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
+            allowLoopback = true, trustedTokens = mapOf("phone-3" to "real-token"),
+            onPairBound = { id, token -> boundId = id; boundToken = token }, port = 0)
+        val attacker = LanNode(loopback, forgedPhone, LanProtocol.Role.PHONE, { _, _, _ -> },
+            allowLoopback = true, selfToken = "fake-token", port = 0)
+        try {
+            val peer = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
+            assertFalse(attacker.connectTo(peer))
+            assertTrue(tv.connectedPeers.isEmpty())
+            assertNull(boundId)
+            assertNull(boundToken)
+        } finally {
+            attacker.close(); tv.close()
+        }
+    }
+
+    @Test fun firstPairBindsClientToken() {
+        val tvDevice = LanProtocol.Device("tv-5", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val phoneDevice = LanProtocol.Device("phone-5", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        var boundId: String? = null
+        var boundToken: String? = null
+        val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
+            allowLoopback = true, onPairBound = { id, token -> boundId = id; boundToken = token }, port = 0)
+        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
+            allowLoopback = true, selfToken = "fresh-client-token", port = 0)
+        try {
+            val pin = tv.issuePin()
+            val peer = LanProtocol.Device("tv-5", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
+            assertTrue(phone.connectTo(peer, pin = pin))
+            assertEquals("phone-5", boundId)
+            assertEquals("fresh-client-token", boundToken)
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun tvRejectsTvPeer() {
+        val tvDevice = LanProtocol.Device("tv-6", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val otherTv = LanProtocol.Device("tv-7", "另一台电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        // 伪造 TV 角色的节点：connectTo 本身就会因角色守卫返回 false，握手侧同样拒绝。
+        val peer = LanProtocol.Device("tv-6", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
+        val fake = LanNode(loopback, otherTv, LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            assertFalse(fake.connectTo(peer, pin = tv.issuePin()))
+            assertTrue(tv.connectedPeers.isEmpty())
+        } finally {
+            fake.close(); tv.close()
         }
     }
 }

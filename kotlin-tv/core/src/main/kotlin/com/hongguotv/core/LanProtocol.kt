@@ -12,6 +12,7 @@ import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -255,6 +256,28 @@ object LanProtocol {
         val payload = envelope(type, data).toString().toByteArray(Charsets.UTF_8)
         writeFrame(out, FLAG_JSON, payload)
     }
+
+    /** 把字节数组编码为小写十六进制（SHA-256 摘要）。 */
+    fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    /** 计算字节数组的 SHA-256 十六进制摘要；摘要失败返回空串。 */
+    fun sha256Hex(data: ByteArray): String = runCatching {
+        hex(MessageDigest.getInstance("SHA-256").digest(data))
+    }.getOrDefault("")
+
+    /** 流式计算文件 SHA-256，避免大文件整块读入内存。 */
+    fun sha256Hex(file: java.io.File): String = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        file.inputStream().buffered().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        hex(digest.digest())
+    }.getOrDefault("")
 
     /** 安全截断字符串，避免异常报文塞进超长 text。 */
     fun safeText(value: String?, max: Int = 200): String =

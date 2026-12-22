@@ -57,7 +57,11 @@ class DanmakuCacheStore(
                     val obj = JSONObject(file.readText(Charsets.UTF_8))
                     val sid = obj.optString("s")
                     val vid = obj.optString("v")
-                    if (sid.isBlank() || vid.isBlank()) return@forEach
+                    if (sid.isBlank() || vid.isBlank()) {
+                        // 缺少身份字段的残缺缓存：直接清理，避免长期占位。
+                        file.delete()
+                        return@forEach
+                    }
                     loaded += Meta(
                         fileName = file.name,
                         file = file,
@@ -68,6 +72,9 @@ class DanmakuCacheStore(
                         complete = obj.optBoolean("c", true),
                         fetchedAt = obj.optLong("t"),
                     )
+                }.onFailure {
+                    // 断电/强杀留下的半截 JSON：主动删除，下次自然重建。
+                    file.delete()
                 }
             }
         }
@@ -124,8 +131,15 @@ class DanmakuCacheStore(
         val payload = encode(seriesId, vid, durationMs, comments, complete)
         val bytes = payload.toByteArray(Charsets.UTF_8)
         val existing = index[name]
+        // 原子写：先写同目录临时文件，再 renameTo 替换，避免中断留下半截 JSON。
+        val tmp = File(root, "$name.tmp")
         runCatching {
-            file.writeBytes(bytes)
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                // 目标存在时部分系统的 renameTo 不覆盖，退化为删除后重命名。
+                file.delete()
+                if (!tmp.renameTo(file)) throw java.io.IOException("无法替换缓存文件 $name")
+            }
             val meta = Meta(
                 fileName = name,
                 file = file,
@@ -143,6 +157,8 @@ class DanmakuCacheStore(
             index[name] = meta
             totalBytes += meta.bytes
             evict()
+        }.onFailure {
+            runCatching { tmp.delete() }
         }
     }
 
@@ -215,7 +231,12 @@ class DanmakuCacheStore(
             fetchedAt = obj.optLong("t", meta.fetchedAt),
             complete = obj.optBoolean("c", meta.complete),
         )
-    }.getOrNull()
+    }.getOrElse {
+        // 运行期读到损坏文件：从索引摘除并删除，避免反复命中坏文件；下次拉取会重建。
+        if (index.remove(meta.fileName) != null) totalBytes -= meta.bytes
+        runCatching { meta.file.delete() }
+        null
+    }
 
     private fun encode(
         seriesId: String,

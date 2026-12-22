@@ -58,6 +58,15 @@ class LanHub private constructor(private val app: Context) {
         prefs.edit().putString("deviceId", it).apply()
     }
     private var deviceName: String = prefs.getString("deviceName", null) ?: defaultName()
+    /**
+     * 手机侧持久身份凭证：首次安装生成并落盘，随 HELLO 发给电视；电视据此校验，
+     * 而非仅凭可伪造的 deviceId。电视端不使用本字段。
+     */
+    private val clientToken: String = prefs.getString("clientToken", null) ?: randomHex(16).also {
+        prefs.edit().putString("clientToken", it).apply()
+    }
+    /** 电视端保存的已配对设备身份凭证（deviceId → clientToken）。 */
+    private val trustedTokens = ConcurrentHashMap<String, String>().also { putAllTrustedTokens(it) }
 
     private var discovery: LanDiscovery? = null
     private var node: LanNode? = null
@@ -72,6 +81,10 @@ class LanHub private constructor(private val app: Context) {
     private val connectExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "hongguotv-lan-connect").apply { isDaemon = true }
     }
+    /** 在途建连的目标集合（deviceId|address），避免发现回调与重连定时器对同一电视堆积多个连接任务。 */
+    private val connectingTargets = ConcurrentHashMap.newKeySet<String>()
+    /** 上次同看 Seek 的墙钟时刻，用于冷却，避免网络波动时反复 Seek。 */
+    private var lastPartySeekAt = 0L
     /** 保护接收文件流的写入与关闭跨线程互斥（读线程写块，主线程收尾/退后台）。 */
     private val fileLock = Any()
     private var currentPeer: LanProtocol.Device? = null
@@ -95,6 +108,8 @@ class LanHub private constructor(private val app: Context) {
         private const val RECONNECT_INTERVAL_MS = 4_000L
         private const val SYNC_INTERVAL_MS = 60_000L
         private const val PARTY_TOLERANCE_MS = 2_000L
+        /** 同看 Seek 冷却：一次 Seek 后至少间隔这么久才允许再次 Seek，抑制网络抖动。 */
+        private const val PARTY_SEEK_COOLDOWN_MS = 1_500L
     }
 
     private fun defaultName(): String = when (role) {
@@ -131,6 +146,9 @@ class LanHub private constructor(private val app: Context) {
                 onFileChunk = { chunk, peer -> onFileChunk(chunk, peer) },
                 onStateChanged = { connected, peer -> onStateChanged(connected, peer) },
                 trustedDeviceIds = trustedIds(),
+                selfToken = clientToken,
+                trustedTokens = trustedTokens.toMap(),
+                onPairBound = { id, token -> bindTrustedToken(id, token) },
             )
             val d = LanDiscovery(address, self.copy(tcpPort = n.tcpPort), { list ->
                 val others = list.filter { it.role != role }
@@ -228,20 +246,29 @@ class LanHub private constructor(private val app: Context) {
         return true
     }
 
-    /** 后台串行建连；失败原因由 LanNode 的 onPairResult 回调统一给出（切主线程）。 */
+    /**
+     * 后台串行建连；失败原因由 LanNode 的 onPairResult 回调统一给出（切主线程）。
+     * 对同一目标做在途去重：发现回调与重连定时器可能同帧各投一次，避免堆积重复连接。
+     */
     private fun scheduleConnect(device: LanProtocol.Device, pin: String? = null, token: String? = null) {
         if (!started) return
+        val key = "${device.id}|${device.address}"
+        if (!connectingTargets.add(key)) return
         connectExecutor.execute {
-            if (!started || node == null) return@execute
-            val ok = runCatching { node?.connectTo(device, pin = pin, token = token) }.getOrDefault(false) == true
-            if (!ok) {
-                main.post {
-                    update { st ->
-                        if (st.pairMessage.startsWith("正在连接")) {
-                            st.copy(pairMessage = "连接失败，请确认电视已打开互动通道且配对码正确", pairingWith = null)
-                        } else st.copy(pairingWith = null)
+            try {
+                if (!started || node == null) return@execute
+                val ok = runCatching { node?.connectTo(device, pin = pin, token = token) }.getOrDefault(false) == true
+                if (!ok) {
+                    main.post {
+                        update { st ->
+                            if (st.pairMessage.startsWith("正在连接")) {
+                                st.copy(pairMessage = "连接失败，请确认电视已打开互动通道且配对码正确", pairingWith = null)
+                            } else st.copy(pairingWith = null)
+                        }
                     }
                 }
+            } finally {
+                connectingTargets.remove(key)
             }
         }
     }
@@ -413,23 +440,52 @@ class LanHub private constructor(private val app: Context) {
                     t.accepted = true
                     val targetId = peer.id
                     val fileName = t.file.name
+                    val expectedSize = t.file.length()
                     // 文件读取/分块发送放 IO 线程，绝不阻塞主线程（大文件可达数百 MB）。
                     Thread({
+                        var sentBytes = 0L
+                        var complete = false
                         runCatching {
+                            val digest = java.security.MessageDigest.getInstance("SHA-256")
                             t.file.inputStream().buffered().use { input ->
                                 val buffer = ByteArray(LanProtocol.MAX_CHUNK_DATA)
                                 var seqNo = 0
                                 while (started && currentPeer?.id == targetId) {
                                     val read = input.read(buffer)
-                                    if (read < 0) break
+                                    if (read < 0) {
+                                        complete = true
+                                        break
+                                    }
                                     val chunk = LanProtocol.FileChunk(id, seqNo++, buffer.copyOf(read))
                                     if (node?.sendChunk(targetId, chunk) != true) break
-                                    t.received += read
+                                    digest.update(buffer, 0, read)
+                                    sentBytes += read
+                                    t.received = sentBytes
                                 }
                             }
-                            node?.send(targetId, LanProtocol.Type.FILE_DONE, JSONObject().put("transferId", id))
-                            main.post { update { st -> st.copy(transferStatus = "已发送 $fileName") } }
+                            if (complete && sentBytes == expectedSize) {
+                                // 只有真正读到 EOF 且字节数吻合才发 FILE_DONE，携带实际字节数与 SHA-256。
+                                val sha = LanProtocol.hex(digest.digest())
+                                node?.send(
+                                    targetId, LanProtocol.Type.FILE_DONE,
+                                    JSONObject().put("transferId", id).put("bytes", sentBytes).put("sha256", sha),
+                                )
+                                main.post { update { st -> st.copy(transferStatus = "已发送 $fileName，等待对方校验…") } }
+                            } else {
+                                // 循环中断/字节数不符：发 FILE_ERROR，绝不发 FILE_DONE，也绝不显示发送成功。
+                                node?.send(
+                                    targetId, LanProtocol.Type.FILE_ERROR,
+                                    JSONObject().put("transferId", id).put("reason", "传输中断，文件不完整"),
+                                )
+                                main.post { update { st -> st.copy(transferStatus = "发送失败：传输中断") } }
+                            }
                         }.onFailure {
+                            runCatching {
+                                node?.send(
+                                    targetId, LanProtocol.Type.FILE_ERROR,
+                                    JSONObject().put("transferId", id).put("reason", it.message ?: "未知错误"),
+                                )
+                            }
                             main.post { update { st -> st.copy(transferStatus = "发送失败：${it.message ?: "未知错误"}") } }
                         }
                         transfers.remove(id)
@@ -449,19 +505,50 @@ class LanHub private constructor(private val app: Context) {
                     }
                     t.stream = null
                     val temp = t.tempFile
-                    if (temp != null && t.received == t.expectedSize && temp.length() == t.expectedSize) {
-                        val target = File(hooks?.incomingDir() ?: return@post, t.name)
+                    val declaredBytes = data.optLong("bytes", -1L)
+                    val declaredSha = data.optString("sha256").ifBlank { null }
+                    // 完整性校验：实际收块数、临时文件长度、发送端声明字节数、SHA-256 全部一致才算成功。
+                    val sizeOk = temp != null && t.received == t.expectedSize &&
+                        temp.length() == t.expectedSize && declaredBytes == t.expectedSize
+                    val shaOk = declaredSha == null || (temp != null && LanProtocol.sha256Hex(temp).equals(declaredSha, true))
+                    val incomingDir = hooks?.incomingDir()
+                    if (sizeOk && shaOk && temp != null && incomingDir != null) {
+                        val target = File(incomingDir, t.name)
                         val final = if (target.exists()) File(target.parentFile, "${target.nameWithoutExtension}-${System.currentTimeMillis()}.${target.extension}") else target
                         if (temp.renameTo(final)) {
                             update { it.copy(transferStatus = "已收到 ${t.name}") }
                             hooks?.toast("已收到文件：${t.name}")
-                        } else temp.delete()
-                    } else temp?.delete()
+                            node?.send(peer.id, LanProtocol.Type.FILE_ACK, JSONObject().put("transferId", id).put("ok", true))
+                        } else {
+                            temp.delete()
+                            node?.send(peer.id, LanProtocol.Type.FILE_ERROR, JSONObject().put("transferId", id).put("reason", "保存文件失败"))
+                            update { it.copy(transferStatus = "文件接收失败：保存失败") }
+                        }
+                    } else {
+                        temp?.delete()
+                        val reason = if (!sizeOk) "文件大小或字节数不符" else "SHA-256 校验失败"
+                        node?.send(peer.id, LanProtocol.Type.FILE_ERROR, JSONObject().put("transferId", id).put("reason", reason))
+                        update { it.copy(transferStatus = "文件接收失败：$reason") }
+                    }
                     transfers.remove(id)
-                    node?.send(peer.id, LanProtocol.Type.FILE_ACK, JSONObject().put("transferId", id))
                 }
-                LanProtocol.Type.FILE_ACK, LanProtocol.Type.FILE_ERROR -> {
-                    update { it.copy(transferStatus = if (type == LanProtocol.Type.FILE_ACK) "文件传输完成" else "文件传输失败") }
+                LanProtocol.Type.FILE_ACK -> {
+                    val ok = data.optBoolean("ok", true)
+                    update { it.copy(transferStatus = if (ok) "文件传输完成" else "文件传输失败") }
+                }
+                LanProtocol.Type.FILE_ERROR -> {
+                    // 发送端中断时，接收端也要清理在途临时文件，避免残留 .part。
+                    val id = data.optLong("transferId")
+                    val t = transfers[id]?.takeIf { !it.outgoing }
+                    if (t != null) {
+                        synchronized(fileLock) {
+                            runCatching { t.stream?.close() }
+                            t.tempFile?.delete()
+                        }
+                        transfers.remove(id)
+                    }
+                    val reason = data.optString("reason").ifBlank { "未知错误" }
+                    update { it.copy(transferStatus = "文件传输失败：$reason") }
                 }
                 LanProtocol.Type.NOTICE -> {
                     val text = LanProtocol.safeText(data.optString("text"), 120)
@@ -529,7 +616,12 @@ class LanHub private constructor(private val app: Context) {
         if (pb.playing != local.playing) {
             hooks?.applyCommand(LanModels.Command(if (pb.playing) LanProtocol.Action.PLAY else LanProtocol.Action.PAUSE))
         }
-        if (pb.positionMs > 0L && kotlin.math.abs(pb.positionMs - local.positionMs) > PARTY_TOLERANCE_MS) {
+        // 冷却 + 滞回：2 秒阈值触发 Seek，但一次 Seek 后至少隔 1.5s 才允许再次 Seek，
+        // 避免网络抖动导致 host 上报位置来回波动时 guest 频繁 Seek 卡顿。
+        val now = System.currentTimeMillis()
+        val drift = if (pb.positionMs > 0L) kotlin.math.abs(pb.positionMs - local.positionMs) else 0L
+        if (drift > PARTY_TOLERANCE_MS && now - lastPartySeekAt >= PARTY_SEEK_COOLDOWN_MS) {
+            lastPartySeekAt = now
             hooks?.applyCommand(LanModels.Command(LanProtocol.Action.SEEK, positionMs = pb.positionMs))
         }
     }
@@ -544,8 +636,8 @@ class LanHub private constructor(private val app: Context) {
         main.post {
             if (ok && peer != null) {
                 if (role == LanProtocol.Role.TV) {
+                    // 身份凭证由 onPairBound 绑定并持久化（trustedTokens）；trusted id 集合仅留作兼容记录。
                     prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
-                    node?.trustDevice(peer.id)
                     update { it.copy(pairMessage = "已与 ${peer.name} 配对", pin = "") }
                 } else {
                     rememberedTv = RememberedTv(peer.id, peer.name, peer.address, peer.tcpPort, info)
@@ -580,6 +672,33 @@ class LanHub private constructor(private val app: Context) {
     }
 
     private fun trustedIds(): Set<String> = prefs.getStringSet("trusted", emptySet())?.toSet().orEmpty()
+
+    private fun randomHex(bytes: Int): String =
+        java.security.SecureRandom().let { rnd ->
+            ByteArray(bytes).also { rnd.nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+        }
+
+    /** 读取电视端已配对设备的身份凭证映射（deviceId → clientToken）。 */
+    private fun putAllTrustedTokens(target: ConcurrentHashMap<String, String>) {
+        val raw = prefs.getString("trustedTokens", null) ?: return
+        runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { id ->
+                val token = obj.optString(id)
+                if (id.isNotBlank() && token.isNotBlank()) target[id] = token
+            }
+        }
+    }
+
+    /** 电视端首次配对成功后绑定并持久化该设备的 clientToken（来自握手线程）。 */
+    private fun bindTrustedToken(id: String, clientToken: String) {
+        if (id.isBlank() || clientToken.isBlank()) return
+        trustedTokens[id] = clientToken
+        node?.trustDevice(id, clientToken)
+        val obj = JSONObject()
+        trustedTokens.forEach { (k, v) -> runCatching { obj.put(k, v) } }
+        prefs.edit().putString("trustedTokens", obj.toString()).apply()
+    }
 
     private fun readRememberedTv(): RememberedTv? {
         val id = prefs.getString("tvId", null) ?: return null

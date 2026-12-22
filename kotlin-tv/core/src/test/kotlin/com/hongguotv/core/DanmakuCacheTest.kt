@@ -180,6 +180,49 @@ class DanmakuCacheTest {
         assertFalse("越界弹幕被裁掉", ass.contains("越界"))
     }
 
+    @Test fun corruptedFileIsCleanedOnReopen() {
+        val dir = tempDir()
+        DanmakuCacheStore(dir).put("s1", "v1", 90_000L, comments(), complete = true)
+        val cacheFile = dir.listFiles()!!.first { it.name.endsWith(DanmakuCacheStore.SUFFIX) }
+        // 模拟断电留下的半截 JSON
+        cacheFile.writeText("{\"s\":\"s1\",\"v\":\"v1\",\"k\":[")
+        val reopened = DanmakuCacheStore(dir)
+        assertEquals("损坏缓存应在启动时清理", 0, reopened.size())
+        assertFalse(cacheFile.exists())
+        // 清理后可正常重建
+        reopened.put("s1", "v1", 90_000L, comments(), complete = true)
+        assertNotNull(reopened.window("s1", "v1", 0L))
+    }
+
+    @Test fun corruptedFileIsCleanedOnRuntimeRead() {
+        val dir = tempDir()
+        val store = DanmakuCacheStore(dir)
+        store.put("s2", "v2", 90_000L, comments(), complete = true)
+        val f2 = dir.listFiles()!!.first { it.name.endsWith(DanmakuCacheStore.SUFFIX) }
+        f2.writeText("not json")
+        assertNull(store.get("s2", "v2"))
+        assertEquals(0, store.size())
+        assertFalse(f2.exists())
+    }
+
+    @Test fun putLeavesNoTempFile() {
+        val dir = tempDir()
+        val store = DanmakuCacheStore(dir)
+        store.put("s1", "v1", 90_000L, comments(), complete = true)
+        val files = dir.listFiles()!!.map { it.name }
+        assertEquals(1, files.size)
+        assertFalse("不应残留临时文件", files.any { it.endsWith(".tmp") })
+        assertNotNull(store.window("s1", "v1", 0L))
+    }
+
+    @Test fun assWriterCapsDialogueCountForHugeInput() {
+        val huge = (0 until 50_000).map { Danmaku("id$it", it.toLong() * 10L, "弹幕$it") }
+        val ass = DanmakuAssWriter.build(listOf(DanmakuAssWriter.AssEpisode(huge)))
+        val dialogues = ass.lines().count { it.startsWith("Dialogue:") }
+        assertTrue("Dialogue 条数须受 20000 上限约束，实际 $dialogues", dialogues in 1..20_000)
+        assertTrue("单集须受 3000 上限约束", dialogues <= 3_000)
+    }
+
     @Test fun assWriterFormatTimeAndWidth() {
         assertEquals("0:00:00.00", DanmakuAssWriter.formatTime(0L))
         assertEquals("0:01:30.50", DanmakuAssWriter.formatTime(90_500L))
