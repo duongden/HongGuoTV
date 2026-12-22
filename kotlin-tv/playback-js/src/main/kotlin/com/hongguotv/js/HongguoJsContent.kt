@@ -139,7 +139,8 @@ class HongguoJsContent(
     }
 
     override fun detail(id: String): Detail {
-        val data = callCached("detail", DETAIL_TTL_MS, id)
+        val key = "detail|$id"
+        val data = cache.get(key)?.let { JSONObject(it) } ?: call("detail", id)
         val drama = data.optJSONObject("drama") ?: throw IOException("详情缺少剧集信息")
         val series = dramaToSeries(drama) ?: throw IOException("详情剧集 ID 无效")
         val chapters = data.optJSONArray("chapters") ?: JSONArray()
@@ -149,6 +150,11 @@ class HongguoJsContent(
                 ?.takeIf { it.isNotBlank() }
         }
         if (episodes.isEmpty()) throw IOException("详情没有返回分集")
+        // 待上线占位（仅 1 集且 vid == 剧 ID）：不写缓存，避免上游瞬时降级被固化 2 分钟，
+        // 下一次进入详情自动重新拉取；正常剧照常缓存，行为不变。对齐 seasons 空结果保护。
+        if (!(episodes.size == 1 && episodes[0] == series.id)) {
+            cache.put(key, data.toString(), DETAIL_TTL_MS)
+        }
         // JS 的 detail 已在 drama 里下发 score / heat / views，但旧版 bridge 只读了 tags，
         // 把 social 写死成空对象，导致详情页评分/热度 chip 永远不显示。这里补上：
         // 评分可能是 "9.2" 或 "9.2分" 这类文本，先取数字再校验 0..10，异常值当无评分；

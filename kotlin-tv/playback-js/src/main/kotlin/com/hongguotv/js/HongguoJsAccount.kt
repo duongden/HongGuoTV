@@ -967,6 +967,7 @@ private fun JSONObject.boolLoose(name: String, fallback: Boolean = false): Boole
             "false", "0", "no" -> false
             else -> fallback
         }
+        null -> fallback
         else -> fallback
     }
 }
