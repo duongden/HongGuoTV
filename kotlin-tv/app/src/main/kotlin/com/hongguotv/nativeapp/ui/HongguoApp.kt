@@ -57,6 +57,7 @@ import com.hongguotv.nativeapp.ui.screens.CastScreen
 import com.hongguotv.nativeapp.ui.screens.CollectionScreen
 import com.hongguotv.nativeapp.ui.screens.DetailScreen
 import com.hongguotv.nativeapp.ui.screens.HomeScreen
+import com.hongguotv.nativeapp.ui.screens.LanScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryScreen
 import com.hongguotv.nativeapp.ui.screens.NewDramaScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryTab
@@ -421,6 +422,13 @@ fun HongguoApp(vm: AppViewModel) {
         route = Route.Detail(open.series.id, open.series, autoplay = true)
     }
 
+    // 局域网甩屏接力：一次性开播请求，消费后立即清空，避免重组重复进播放页。
+    LaunchedEffect(state.lanOpen) {
+        val open = state.lanOpen ?: return@LaunchedEffect
+        vm.consumeLanOpen()
+        route = Route.Player(open.series, open.episodes, open.episodeIndex, open.positionMs)
+    }
+
     // 冷启动、切换 Tab、从详情/搜索返回时，把光标带回「下划线所在的导航项」。
     // 之前这里请求的是内容区第一个元素，一旦数据没就绪/未 attach 就整段失败，
     // 表现为下划线已经跳到首页、光标还赖在设置上，再按一次确定又回设置页。
@@ -653,6 +661,12 @@ fun HongguoApp(vm: AppViewModel) {
                     onStop = vm::stopCastServer,
                     onDismissCandidates = vm::dismissCastCandidates,
                     onPick = vm::pickCastCandidate,
+                    onOpenLan = { route = Route.Lan },
+                )
+
+                is Route.Lan -> LanScreen(
+                    vm = vm,
+                    onBack = { route = Route.Main },
                 )
 
                 is Route.Search -> SearchScreen(
@@ -873,7 +887,9 @@ private fun PlayerRoute(
             .collect { vm.setPlaybackActive(it) }
     }
     DisposableEffect(session) {
+        vm.setActivePlayer(session)
         onDispose {
+            vm.setActivePlayer(null)
             // 离开播放页即视为「停下来」，不必等下一次空闲检测 tick。
             vm.setPlaybackActive(false)
             // 先落盘再刷新首页：否则「接着看」要等下次启动才出现。

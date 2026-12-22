@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -101,6 +102,8 @@ fun MobileMineScreen(
     dark: Boolean,
     onToggleDark: () -> Unit,
     onOpenIdentify: () -> Unit,
+    /** 「连接电视」：局域网直连甩屏/一起看/同步。 */
+    onOpenLan: () -> Unit,
     onOpenWatchStats: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAccount: () -> Unit,
@@ -205,6 +208,31 @@ fun MobileMineScreen(
                         contentDescription = null,
                         tint = MobileColors.Accent,
                         modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                // 连接电视：局域网直连入口，与识别胶囊并列，电视图标一眼可辨。
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(MobileColors.SoftAccent)
+                        .border(1.dp, MobileColors.AccentBorder, RoundedCornerShape(50))
+                        .clickable(onClick = onOpenLan)
+                        .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Tv,
+                        contentDescription = "连接电视",
+                        tint = MobileColors.Accent,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Text(
+                        "连电视",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MobileColors.AccentText,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
                 Spacer(Modifier.weight(1f))

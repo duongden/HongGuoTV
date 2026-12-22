@@ -18,6 +18,8 @@ sealed interface Route {
     data object Search : Route
     /** 投播：扫码把手机里的分享文案推到电视播放。 */
     data object Cast : Route
+    /** 局域网互动：配对码 + 手机直连甩屏/一起看/同步。 */
+    data object Lan : Route
     data class Detail(
         val seriesId: String,
         val seed: com.hongguotv.core.Series,

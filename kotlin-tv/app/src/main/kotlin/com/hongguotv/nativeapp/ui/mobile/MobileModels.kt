@@ -45,6 +45,8 @@ sealed interface MobileRoute {
     data object Reserve : MobileRoute
     /** 「我的」页左上角「识别」：粘贴分享文案，复用 TV 投播的识别与匹配。 */
     data object Identify : MobileRoute
+    /** 手机端「连接电视」：局域网发现、配对、甩屏、副屏播控与同步。 */
+    data object Lan : MobileRoute
 }
 
 /** 手机端首页内容分区。 */

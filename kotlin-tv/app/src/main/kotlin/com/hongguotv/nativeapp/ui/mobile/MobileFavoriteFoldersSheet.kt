@@ -31,7 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -199,7 +199,7 @@ internal fun MobileFavoriteFoldersSheet(
                             .clickable { currentFolder = null },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.ArrowBack, "返回收藏夹列表", tint = MobileColors.InkSoft, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回收藏夹列表", tint = MobileColors.InkSoft, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(8.dp))
                 }

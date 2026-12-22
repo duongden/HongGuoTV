@@ -41,6 +41,9 @@ interface DanmakuRenderer {
     /** 页面级驱动开关：仅进出播放页调用，与集级 bind/unbind 解耦。 */
     fun activate(active: Boolean) {}
 
+    /** 局域网实时弹幕：以墙钟时间独立叠加播放，不进入官方弹幕调度与缓冲。 */
+    fun showRemote(text: String, color: Int? = null) {}
+
     /** 诊断快照，供心跳日志确认弹幕状态。 */
     fun diagnostics(): String = "n/a"
 }

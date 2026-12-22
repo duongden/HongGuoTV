@@ -115,6 +115,7 @@ import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
 import com.hongguotv.nativeapp.ui.data.UpdateUiState
+import com.hongguotv.nativeapp.ui.components.TRANSIENT_HINT_DELAY_MS
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -275,6 +276,29 @@ private fun MobileAppContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    // 局域网互传的文件选择器：选中的文件复制到应用缓存目录后交给 LanHub 发送。
+    val lanFileLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val copied = runCatching {
+            val name = runCatching {
+                val cursor = context.contentResolver.query(uri, null, null, null, null)
+                cursor?.use {
+                    val idx = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && it.moveToFirst()) it.getString(idx) else null
+                }
+            }.getOrNull()?.ifBlank { null } ?: "lan-file-${System.currentTimeMillis()}"
+            val dir = java.io.File(context.cacheDir, "lan-outgoing").also { it.mkdirs() }
+            val target = java.io.File(dir, name.replace('/', '_').replace('\\', '_'))
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().buffered().use { output -> input.copyTo(output) }
+            }
+            target.takeIf { it.isFile && it.length() > 0L }
+        }.getOrNull()
+        if (copied != null) vm.lan.sendFile(copied) else vm.toast("文件读取失败")
+    }
+
     // ── 暗场 feed 共享播放器（TV 端单播放器同构）────────────────────────────
     // 唯一实例由本层跨 route 持有：feed 停住页用它放映，进播放页时同一个实例交接过去，
     // 全程只有一个 ExoPlayer，零重新缓冲。仅 IMMERSIVE 主题启用，其它主题保持原轻量试看。
@@ -283,7 +307,13 @@ private fun MobileAppContent(
         onDispose {
             sharedPlayer?.release()
             sharedPlayer = null
+            vm.setActivePlayer(null)
         }
+    }
+    // 局域网：非播放页（首页沉浸 feed）时把共享播放器登记为活跃会话，任意场景都能甩屏/同步进度。
+    // 第二层播放页由 MobilePlayerScreen 自己登记，这里不插手，避免两层互相覆盖。
+    LaunchedEffect(sharedPlayer, route) {
+        if (route !is MobileRoute.Player) vm.setActivePlayer(sharedPlayer)
     }
     // 停住页切剧：由 feed 的 LaunchedEffect 驱动（series.episodes 自带，零 detail 请求）。
     fun activateFeedSeries(session: PlayerSession, series: Series) {
@@ -311,6 +341,25 @@ private fun MobileAppContent(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         vm.onAppBackground()
         if (route !is MobileRoute.Player) sharedPlayer?.onAppBackground()
+    }
+
+    // 云同步轮询开关跟随「当前页是否展示云端数据」（与 TV 端 HongguoApp 同口径）：
+    // 首页（接着看）与「我的」（历史/收藏/预约镜像）才需要；剧场、搜索、播放等页一律停掉，
+    // 避免在没人看的地方空跑 JS runtime。首页的「进来就拉」交给 setHomeVisible 的延迟任务
+    // （让首屏推荐先占运行时），这里传 deferSync 避免同一刻重复发一轮；「我的」页进来就拉。
+    LaunchedEffect(tab, route) {
+        vm.setCloudSyncVisible(
+            route == MobileRoute.Main && (tab == MobileTab.HOME || tab == MobileTab.MINE),
+            deferSync = tab == MobileTab.HOME,
+        )
+    }
+
+    // 播放页可见性由路由驱动：播放期间自动轮询/按需同步/回前台补拉全部跳过，
+    // 避免起 JS runtime 抢取流闸门拖慢起播/换集；退出播放页立即补一轮，
+    // 把播放期间云端的变化拉回来。独立 effect，不能并入下方 sharedPlayer 的 effect——
+    // 那个有 `sharedPlayer ?: return`，从详情/搜索另起的播放器会被漏掉。
+    LaunchedEffect(route) {
+        vm.setPlayerVisible(route is MobileRoute.Player)
     }
 
     // 首页视频流历史策略中的「进入全屏观看」：sharedPlayer 被交接给第二层全屏播放页时，
@@ -385,6 +434,13 @@ private fun MobileAppContent(
 
     fun goBack() {
         route = if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex) else MobileRoute.Main
+    }
+
+    // 局域网甩屏接力 / 回家续播：一次性开播请求，消费后立即清空。
+    LaunchedEffect(state.lanOpen) {
+        val open = state.lanOpen ?: return@LaunchedEffect
+        vm.consumeLanOpen()
+        navigate(MobileRoute.Player(open.series, open.episodes, open.episodeIndex, open.positionMs))
     }
 
     fun selectTab(next: MobileTab) {
@@ -742,6 +798,7 @@ private fun MobileAppContent(
                                 vm.resetIdentify()
                                 navigate(MobileRoute.Identify)
                             },
+                            onOpenLan = { navigate(MobileRoute.Lan) },
                             onOpenWatchStats = { navigate(MobileRoute.WatchStats) },
                             onOpenSettings = { navigate(MobileRoute.Settings) },
                             onOpenAccount = {
@@ -876,6 +933,12 @@ private fun MobileAppContent(
                 vm = vm,
                 onBack = { goBack() },
                 onOpenTheme = { navigate(MobileRoute.Theme) },
+            )
+
+            MobileRoute.Lan -> MobileLanScreen(
+                vm = vm,
+                onBack = { goBack() },
+                onPickFile = { lanFileLauncher.launch("*/*") },
             )
 
             MobileRoute.WatchStats -> MobileWatchStatsScreen(
@@ -1290,6 +1353,18 @@ private fun MobileBootstrapScreen(
 /** 本地库加载中的品牌启动页。 */
 @Composable
 private fun MobileSplashScreen(error: String?) {
+    // 与播放缓冲提示共用 [TRANSIENT_HINT_DELAY_MS]：冷启动读本地库通常只有几十~几百毫秒，
+    // 图标之后立刻画「红果 / 短剧·漫剧·看个不停」+ 转圈会闪一瞬很碍眼（TV 端没有这道整页门）。
+    // 超过阈值还没 booted 才显示图标之后的文案与转圈，真慢时仍有反馈，快启动只留干净的图标。
+    var showAfterMark by remember { mutableStateOf(false) }
+    LaunchedEffect(error) {
+        if (error != null) {
+            showAfterMark = true
+        } else {
+            delay(TRANSIENT_HINT_DELAY_MS)
+            showAfterMark = true
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -1302,21 +1377,23 @@ private fun MobileSplashScreen(error: String?) {
             // 描一次后呼吸），不再用旧的「橙红方块 + 白三角」BrandMark——后者正是启动一瞬间闪现的
             // 突兀红色方框。两处 logo 统一，冷启动第一眼观感一致。
             AnimatedAppMark(88.dp)
-            Spacer(Modifier.height(18.dp))
-            Text("红果", style = MaterialTheme.typography.displaySmall, color = MobileColors.Ink)
-            Spacer(Modifier.height(6.dp))
-            Text("短剧 · 漫剧 · 看个不停", style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted)
-            Spacer(Modifier.height(30.dp))
-            if (error != null) {
-                Text(
-                    error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MobileColors.Danger,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 36.dp),
-                )
-            } else {
-                CircularProgressIndicator(color = MobileColors.Accent, strokeWidth = 2.6.dp, modifier = Modifier.size(24.dp))
+            if (showAfterMark) {
+                Spacer(Modifier.height(18.dp))
+                Text("红果", style = MaterialTheme.typography.displaySmall, color = MobileColors.Ink)
+                Spacer(Modifier.height(6.dp))
+                Text("短剧 · 漫剧 · 看个不停", style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted)
+                Spacer(Modifier.height(30.dp))
+                if (error != null) {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MobileColors.Danger,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 36.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(color = MobileColors.Accent, strokeWidth = 2.6.dp, modifier = Modifier.size(24.dp))
+                }
             }
         }
     }

@@ -865,8 +865,54 @@ class DanmakuView(
         // 绘制只看有无数据源，不检查 running：暂停时用不变的 currentPosition 画静止帧，
         // 弹幕停在暂停那一刻。
         if (loader != null) drawFrame(canvas, now)
+        // 局域网实时弹幕独立走墙钟叠加，不占官方轨道、不进缓冲，暂停/无官方弹幕时照常滚动。
+        drawRemote(canvas)
         // 自持续：播放中且 attached 时按 vsync 连续绘制；暂停时靠 tick 的 500ms 兜底画静止帧。
         if (running && isAttachedToWindow) postInvalidateOnAnimation()
+    }
+
+    // ---------------------------------------------------------------- 局域网实时弹幕
+    // 与官方弹幕完全隔离：墙钟驱动、固定 6 秒横穿、轮转轨道，从下往上排布，不和顶部滚动弹幕抢位。
+    private data class RemoteBullet(
+        val bitmap: Bitmap,
+        val startWall: Long,
+        val lane: Int,
+    )
+
+    private val remoteBullets = ArrayList<RemoteBullet>(8)
+    private var remoteLaneCursor = 0
+    private val remoteTravelMs = 6_000L
+
+    override fun showRemote(text: String, color: Int?) {
+        if (width <= 0 || text.isBlank()) return
+        val clean = text.take(80)
+        val tint = color ?: Color.WHITE
+        val bodyWidth = fill.measureText(clean)
+        val bitmap = bakeText(clean, tint, bodyWidth)
+        val lanes = 4
+        val lane = remoteLaneCursor++ % lanes
+        synchronized(remoteBullets) {
+            remoteBullets += RemoteBullet(bitmap, SystemClock.uptimeMillis(), lane)
+            while (remoteBullets.size > 16) remoteBullets.removeAt(0)
+        }
+        invalidate()
+    }
+
+    private fun drawRemote(canvas: Canvas) {
+        val wall = SystemClock.uptimeMillis()
+        synchronized(remoteBullets) {
+            remoteBullets.removeAll { wall - it.startWall > remoteTravelMs + 200L }
+            if (remoteBullets.isEmpty()) return
+            val rowH = lineHeightPx.coerceAtLeast(baseTextSize * 1.4f)
+            val bottom = height.toFloat()
+            for (b in remoteBullets) {
+                val progress = (wall - b.startWall).toFloat() / remoteTravelMs.toFloat()
+                if (progress < 0f || progress > 1f) continue
+                val x = width.toFloat() - (width.toFloat() + b.bitmap.width) * progress
+                val y = (bottom - rowH * (b.lane + 1)).coerceAtLeast(0f)
+                canvas.drawBitmap(b.bitmap, x, y, bitmapPaint)
+            }
+        }
     }
 
     /**

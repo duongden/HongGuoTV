@@ -81,7 +81,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -131,7 +130,7 @@ import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
-import com.hongguotv.nativeapp.ui.components.PulseDots
+import com.hongguotv.nativeapp.ui.components.PlayerBufferingIndicator
 import com.hongguotv.nativeapp.ui.components.SliderDialog
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.TvButton
@@ -1023,20 +1022,7 @@ fun PlayerScreen(
         ) {
 
 
-            if (session.buffering && session.error == null) {
-                Column(
-                    Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    PulseDots(Color.White)
-                    Spacer(Modifier.height(d(14)))
-                    Text(
-                        session.loadingLabel.ifBlank { "正在缓冲…" },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Paper.Secondary,
-                    )
-                }
-            }
+            PlayerBufferingIndicator(session.buffering, session.error, session.loadingLabel)
 
             session.error?.let { message ->
                 val canRetryDecode = session.decodeError

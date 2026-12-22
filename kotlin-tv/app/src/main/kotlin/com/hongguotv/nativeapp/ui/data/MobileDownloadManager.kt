@@ -13,6 +13,8 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import com.hongguotv.core.ContentRepository
+import com.hongguotv.core.DanmakuAssWriter
+import com.hongguotv.core.DanmakuCacheWarmup
 import com.hongguotv.core.FileMergeSource
 import com.hongguotv.core.MergeCancelledException
 import com.hongguotv.core.MergeInput
@@ -23,6 +25,7 @@ import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.Series
 import com.hongguotv.core.StreamInfo
+import com.hongguotv.nativeapp.DanmakuCache
 import com.hongguotv.nativeapp.playbackStreamSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -231,6 +234,8 @@ class MobileDownloadManager private constructor(private val app: Context) {
     private val mergeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mergeJobs = ConcurrentHashMap<String, Job>()
     private val mergeCancelled = ConcurrentHashMap.newKeySet<String>()
+    /** 弹幕预热串行限流（单并发 + 起播后延时），绝不抢 JS runtime 的起播闸门。 */
+    private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     init {
         root.mkdirs()
@@ -453,7 +458,10 @@ class MobileDownloadManager private constructor(private val app: Context) {
         }
         mutableItems.value = mutableItems.value.filter { it.seriesId != seriesId }
         runCatching { File(workDir, seriesId).deleteRecursively() }
-        if (deleteFile) cleanupEmptySeriesFolder(seriesTitle, seriesId)
+        if (deleteFile) {
+            warmupScope.launch { DanmakuCache.store(app).removeSeries(seriesId) }
+            cleanupEmptySeriesFolder(seriesTitle, seriesId)
+        }
         scope.launch { persistItems() }
         recomputeSummary()
     }
@@ -468,6 +476,7 @@ class MobileDownloadManager private constructor(private val app: Context) {
         cancelAllMerges()
         deleteAllMerges()
         done.forEach { if (deleteFile) deleteStoredPath(it.path) }
+        if (deleteFile) warmupScope.launch { DanmakuCache.store(app).clear() }
         mutableItems.value = mutableItems.value.filter { it.state != DownloadState.COMPLETED }
         if (deleteFile) folderTargets.forEach { (sid, title) -> cleanupEmptySeriesFolder(title, sid) }
         scope.launch { persistItems() }
@@ -688,14 +697,179 @@ class MobileDownloadManager private constructor(private val app: Context) {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
             app.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    /** 删除缓存文件：兼容 content://（MediaStore）与文件绝对路径。 */
+    /** 删除缓存文件：兼容 content://（MediaStore）与文件绝对路径，并连带删除同名 .ass。 */
     private fun deleteStoredPath(path: String?) {
         if (path.isNullOrBlank()) return
         runCatching {
-            if (path.startsWith("content://")) app.contentResolver.delete(Uri.parse(path), null, null)
-            else File(path).delete()
+            if (path.startsWith("content://")) {
+                val uri = Uri.parse(path)
+                assContentUriOf(uri)?.let { app.contentResolver.delete(it, null, null) }
+                app.contentResolver.delete(uri, null, null)
+            } else {
+                val file = File(path)
+                assFileOf(file).delete()
+                file.delete()
+            }
         }
     }
+
+    /** 与 MP4 同目录同主名的 .ass 文件（私有 / legacy 公共目录）。 */
+    private fun assFileOf(mp4: File): File =
+        File(mp4.parentFile, DanmakuAssWriter.assFileName(mp4.name))
+
+    /** MediaStore 的 RELATIVE_PATH 规范为「不以 / 结尾、以 / 结尾」两种形态，统一去掉尾斜杠。 */
+    private fun normalizedRelative(relative: String): String = relative.trim().trimEnd('/')
+
+    /** 由 MediaStore 的 MP4 URI 推导同目录同名 .ass 的 URI（Q+ 公共下载目录）。 */
+    private fun assContentUriOf(mp4Uri: Uri): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val name = queryMediaColumn(mp4Uri, MediaStore.MediaColumns.DISPLAY_NAME) ?: return null
+            val relative = queryMediaColumn(mp4Uri, MediaStore.MediaColumns.RELATIVE_PATH) ?: return null
+            val base = Environment.getExternalStorageDirectory()
+            return Uri.fromFile(File(base, "${normalizedRelative(relative)}/${DanmakuAssWriter.assFileName(name)}"))
+        }
+        val name = queryMediaColumn(mp4Uri, MediaStore.MediaColumns.DISPLAY_NAME) ?: return null
+        val relative = queryMediaColumn(mp4Uri, MediaStore.MediaColumns.RELATIVE_PATH) ?: return null
+        val assName = DanmakuAssWriter.assFileName(name)
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?"
+        val args = arrayOf("${normalizedRelative(relative)}/", assName)
+        app.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.MediaColumns._ID), selection, args, null,
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                val id = c.getLong(0)
+                return MediaStore.Downloads.EXTERNAL_CONTENT_URI.buildUpon().appendPath(id.toString()).build()
+            }
+        }
+        return null
+    }
+
+    private fun queryMediaColumn(uri: Uri, column: String): String? = runCatching {
+        app.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    /** 宿主 MP4 是否仍存在：预热排队期间视频可能被自动合并删除，避免写出孤儿 .ass。 */
+    private fun isMp4StillPresent(mp4Path: String?): Boolean {
+        if (mp4Path.isNullOrBlank()) return false
+        return runCatching {
+            if (mp4Path.startsWith("content://")) {
+                queryMediaColumn(Uri.parse(mp4Path), MediaStore.MediaColumns.DISPLAY_NAME) != null
+            } else {
+                File(mp4Path).isFile
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 在 MP4 同目录写同名 .ass，供外部播放器自动加载。
+     * 兼容私有目录与公共 Download 目录（MediaStore / legacy）。
+     */
+    private fun writeAssBeside(mp4Path: String?, assText: String) {
+        if (mp4Path.isNullOrBlank() || !isMp4StillPresent(mp4Path)) return
+        runCatching {
+            val bytes = assText.toByteArray(Charsets.UTF_8)
+            if (mp4Path.startsWith("content://")) {
+                val uri = Uri.parse(mp4Path)
+                val name = queryMediaColumn(uri, MediaStore.MediaColumns.DISPLAY_NAME) ?: return
+                val relative = queryMediaColumn(uri, MediaStore.MediaColumns.RELATIVE_PATH) ?: return
+                val assName = DanmakuAssWriter.assFileName(name)
+                val dir = normalizedRelative(relative)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // 同目录同名旧 .ass 先删，避免系统自动改名。
+                    val selection = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?"
+                    app.contentResolver.delete(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, selection, arrayOf("$dir/", assName),
+                    )
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, assName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, dir)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val assUri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+                    app.contentResolver.openOutputStream(assUri)?.use { it.write(bytes) }
+                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    runCatching { app.contentResolver.update(assUri, done, null, null) }
+                } else {
+                    if (!hasLegacyStoragePermission()) return
+                    val base = Environment.getExternalStorageDirectory()
+                    val file = assFileOf(File(File(base, dir), name))
+                    file.parentFile?.mkdirs()
+                    file.writeBytes(bytes)
+                }
+            } else {
+                val file = assFileOf(File(mp4Path))
+                file.parentFile?.mkdirs()
+                file.writeBytes(bytes)
+            }
+        }
+    }
+
+    /**
+     * 预热一集弹幕并落盘同名 .ass。串行、延时、全程静默失败（弹幕是装饰，绝不影响视频缓存）。
+     */
+    private fun warmupEpisodeAss(
+        seriesId: String,
+        vid: String,
+        durationMs: Long,
+        mp4Path: String?,
+        startOffsetMs: Long = 0L,
+        endOffsetMs: Long = Long.MAX_VALUE,
+    ) {
+        if (vid.isBlank() || durationMs <= 0L || mp4Path.isNullOrBlank()) return
+        warmupScope.launch {
+            val wait = DanmakuCache.warmupDelayUntilMs - System.currentTimeMillis()
+            if (wait > 0L) kotlinx.coroutines.delay(wait)
+            if (!warmupScope.isActive || !isMp4StillPresent(mp4Path)) return@launch
+            DanmakuCache.warmEpisode(app, seriesId, vid, durationMs) { !warmupScope.isActive }
+            if (!isMp4StillPresent(mp4Path)) return@launch
+            val ass = DanmakuCacheWarmup.assForEpisode(
+                DanmakuCache.store(app), seriesId, vid, startOffsetMs, endOffsetMs,
+            ) ?: return@launch
+            writeAssBeside(mp4Path, ass)
+        }
+    }
+
+    /**
+     * 合并产物弹幕：按各集在产物内的时间轴偏移预热并写同名 .ass。
+     * 单集下载时已预热过，这里多命中本地缓存，几乎不额外占 JS runtime。
+     */
+    private fun warmupMergedAss(products: List<MergedFile>) {
+        if (products.isEmpty()) return
+        warmupScope.launch {
+            val wait = DanmakuCache.warmupDelayUntilMs - System.currentTimeMillis()
+            if (wait > 0L) kotlinx.coroutines.delay(wait)
+            for (product in products) {
+                if (!warmupScope.isActive) return@launch
+                val aligned = product.episodeVideoIds.size == product.episodeStartUs.size &&
+                    product.episodeVideoIds.size == product.episodeEndUs.size
+                if (!aligned) continue
+                val segments = ArrayList<DanmakuCacheWarmup.Segment>()
+                for (i in product.episodeVideoIds.indices) {
+                    val vid = product.episodeVideoIds[i]
+                    val startUs = product.episodeStartUs[i]
+                    val endUs = product.episodeEndUs[i]
+                    if (vid.isBlank() || startUs < 0L || endUs <= startUs) continue
+                    val startMs = startUs / 1000L
+                    val endMs = endUs / 1000L
+                    DanmakuCache.warmEpisode(app, product.seriesId, vid, endMs - startMs) { !warmupScope.isActive }
+                    segments += DanmakuCacheWarmup.Segment(vid, startMs, endMs)
+                }
+                val ass = DanmakuCacheWarmup.assForMerged(
+                    DanmakuCache.store(app), product.seriesId, segments,
+                ) ?: continue
+                writeAssBeside(product.path, ass)
+            }
+        }
+    }
+
+    /** 探测本地/公共目录 MP4 的时长（毫秒）；失败返回 0。 */
+    private fun probeDurationMs(path: String?): Long = runCatching {
+        Mp4Merge.probe("probe") { openSourceForPath(path) ?: throw IOException("文件不可读") }.durationUs / 1000L
+    }.getOrDefault(0L)
 
     /** 当前已下载文件占用字节。 */
     fun cachedBytes(): Long = mutableItems.value.sumOf { it.bytes }
@@ -801,6 +975,13 @@ class MobileDownloadManager private constructor(private val app: Context) {
                     stage = "已完成", speedBytesPerSec = 0L,
                 )
             }
+            // 缓存单集时连同弹幕一起缓存：后台预热落盘，并在 MP4 同目录产出同名 .ass。
+            warmupEpisodeAss(
+                seriesId = item.seriesId,
+                vid = item.videoId,
+                durationMs = probeDurationMs(storedPath),
+                mp4Path = storedPath,
+            )
             if (mutableSettings.value.autoMerge) {
                 val sid = item.seriesId
                 mergeScope.launch { maybeAutoMerge(sid) }
@@ -1154,7 +1335,7 @@ class MobileDownloadManager private constructor(private val app: Context) {
                             onProgress = { p ->
                                 setMergeState(seriesId, (gi + p.coerceIn(0f, 1f)) / groupsTotal, "正在合并 ${gi + 1}/$groupsTotal 组")
                             },
-                            isCancelled = { mergeCancelled.contains(seriesId) || job?.isActive != true },
+                            isCancelled = { mergeCancelled.contains(seriesId) || !job.isActive },
                         )
                     }
                     val storedPath = sink.commit(summary.fileBytes)
@@ -1197,6 +1378,7 @@ class MobileDownloadManager private constructor(private val app: Context) {
                 return
             }
             commitMergeRecords(seriesId, oldProducts, created, consumedOld)
+            warmupMergedAss(created)
             if (reusedOld.isNotEmpty()) {
                 refreshReusedMerges(reusedOld, sourceStamp, seriesCover, seriesEpisodeCount)
             }

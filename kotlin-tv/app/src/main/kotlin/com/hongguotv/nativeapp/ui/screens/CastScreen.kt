@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Refresh
@@ -105,6 +106,8 @@ fun CastScreen(
     onStop: () -> Unit,
     onDismissCandidates: () -> Unit,
     onPick: (Series) -> Unit,
+    /** 进入局域网互动页（手机直连甩屏/一起看/同步）。 */
+    onOpenLan: () -> Unit = {},
     modifier: Modifier = Modifier,
     /** 屏幕顶部是否显示可点击的返回箭头；遥控器返回键始终可用，不受此开关影响。 */
     showBack: Boolean = true,
@@ -152,7 +155,7 @@ fun CastScreen(
                     .fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CastCopy(state, Modifier.weight(1f).padding(end = d(46)))
+                CastCopy(state, Modifier.weight(1f).padding(end = d(46)), onOpenLan)
                 TicketQr(state)
             }
         }
@@ -173,7 +176,7 @@ fun CastScreen(
 // ------------------------------------------------------------------ 左栏：文案与状态
 
 @Composable
-private fun CastCopy(state: CastState, modifier: Modifier = Modifier) {
+private fun CastCopy(state: CastState, modifier: Modifier = Modifier, onOpenLan: () -> Unit = {}) {
     Column(modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -216,6 +219,26 @@ private fun CastCopy(state: CastState, modifier: Modifier = Modifier) {
         StatusBlock(state)
         Spacer(Modifier.height(d(16)))
         AddressBar(state)
+        Spacer(Modifier.height(d(18)))
+        // 局域网互动入口：与扫码投播并列，手机 App 直连（甩屏/一起看/同步），不经云端。
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(d(14)))
+                .background(Gold.Core.copy(alpha = 0.14f))
+                .border(d(1f), Gold.Core.copy(alpha = 0.5f), RoundedCornerShape(d(14)))
+                .clickable { onOpenLan() }
+                .padding(horizontal = d(18), vertical = d(12)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.CastConnected, null, tint = Gold.Core, modifier = Modifier.size(d(20)))
+            Spacer(Modifier.width(d(10)))
+            Column {
+                Text("手机直连 · 局域网互动", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+                Text("配对后甩屏、一起看、发弹幕、双向同步", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+            }
+            Spacer(Modifier.width(d(10)))
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = Gold.Core, modifier = Modifier.size(d(18)))
+        }
     }
 }
 

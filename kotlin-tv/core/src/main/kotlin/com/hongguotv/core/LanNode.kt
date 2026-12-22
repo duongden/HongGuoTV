@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.hongguotv.core
+
+import org.json.JSONObject
+import java.io.Closeable
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 局域网双向长连接节点：一端监听、一端主动连入，建连后双向收发 JSON 消息与文件块。
+ *
+ * 连接策略（避免双端同时互连产生重复会话）：
+ * - 两端都开 [ServerSocket]（端口写在发现广播里），但固定由 [LanProtocol.Role.PHONE]
+ *   主动连 [LanProtocol.Role.TV]；TV 永远只接受入站连接，消息通过同一条连接双向流动。
+ * - 握手：手机发 HELLO（含 6 位配对码或已保存的 token）；电视校验通过回 HELLO_ACK。
+ *   电视把已配对设备 id 持久化（由上层传入 [trustedDeviceIds]），下次免输码。
+ * - 心跳：周期 PING/PONG，超时自动断开，手机侧按退避重连。
+ *
+ * 仅接受 IPv4 站点本地地址（测试可开 allowLoopback），不建立任何公网连接。
+ */
+class LanNode(
+    private val address: Inet4Address,
+    private val self: LanProtocol.Device,
+    private val role: LanProtocol.Role,
+    private val onMessage: (LanProtocol.Type, JSONObject, LanProtocol.Device) -> Unit,
+    private val onPeersChanged: (List<LanProtocol.Device>) -> Unit = {},
+    private val onPairResult: (Boolean, LanProtocol.Device?, String) -> Unit = { _, _, _ -> },
+    private val onFileChunk: (LanProtocol.FileChunk, LanProtocol.Device) -> Unit = { _, _ -> },
+    private val onStateChanged: (Boolean, LanProtocol.Device?) -> Unit = { _, _ -> },
+    private val allowLoopback: Boolean = false,
+    private val trustedDeviceIds: Set<String> = emptySet(),
+    private val port: Int = LanProtocol.DEFAULT_TCP_PORT,
+) : Closeable {
+    private val stopped = AtomicBoolean(false)
+    private val peers = ConcurrentHashMap<String, Session>()
+    /** 运行时新增的已配对设备（首次配对后无需重启即可免码重连）。 */
+    private val runtimeTrusted = ConcurrentHashMap.newKeySet<String>()
+    private val listener: ServerSocket
+    /** 当前有效的 6 位配对码（电视端生成并在界面展示；手机端为空）。 */
+    @Volatile private var currentPin: String? = null
+    @Volatile private var pinExpiresAt = 0L
+    private val seq = AtomicLong(0L)
+    private val acceptThread: Thread
+    private val tickThread: Thread
+
+    val tcpPort: Int get() = listener.localPort
+    val connectedPeers: List<LanProtocol.Device> get() = peers.values.mapNotNull { it.peer }
+
+    init {
+        require(LanProtocol.isLanAddress(address, allowLoopback)) { "局域网节点必须绑定局域网 IPv4" }
+        listener = runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(address, port), 8)
+                soTimeout = 400
+            }
+        }.recoverCatching { error ->
+            if (error is java.net.BindException && port != 0) {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(address, 0), 8)
+                    soTimeout = 400
+                }
+            } else throw error
+        }.getOrThrow()
+        acceptThread = Thread({ acceptLoop() }, "hongguotv-lan-accept").apply { isDaemon = true; start() }
+        tickThread = Thread({ tickLoop() }, "hongguotv-lan-tick").apply { isDaemon = true; start() }
+    }
+
+    /** 配对成功后登记为可信设备，使本次会话内掉线重连免码。 */
+    fun trustDevice(id: String) {
+        if (id.isNotBlank()) runtimeTrusted += id
+    }
+
+    /** 电视端生成并显示 6 位配对码；有效期内手机可用它完成首次配对。 */
+    fun issuePin(digits: Int = 6): String {
+        val random = SecureRandom()
+        val pin = buildString { repeat(digits) { append(random.nextInt(10)) } }
+        currentPin = pin
+        pinExpiresAt = System.currentTimeMillis() + LanProtocol.PIN_TTL_MS
+        return pin
+    }
+
+    fun clearPin() {
+        currentPin = null
+        pinExpiresAt = 0L
+    }
+
+    /** 手机主动连接电视；pin 仅首次配对需要，已配对设备用 token 即可。 */
+    fun connectTo(device: LanProtocol.Device, pin: String? = null, token: String? = null): Boolean {
+        if (role != LanProtocol.Role.PHONE || device.role != LanProtocol.Role.TV) return false
+        if (device.id == self.id || peers.containsKey(device.id)) return true
+        return runCatching {
+            // 建连前严格校验目标为站点本地 IPv4 字面量，绝不触发 DNS（防域名指向公网）。
+            val target = LanProtocol.parseLanIpv4(device.address, allowLoopback) ?: return false
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
+            socket.connect(InetSocketAddress(target, device.tcpPort), LanProtocol.CONNECT_TIMEOUT_MS.toInt())
+            if (!LanProtocol.isLanAddress(socket.inetAddress, allowLoopback)) {
+                socket.close()
+                return false
+            }
+            socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
+            val hello = JSONObject()
+                .put("id", self.id).put("name", self.name).put("role", self.role.wire)
+                .put("port", tcpPort).put("addr", address.hostAddress)
+            if (!pin.isNullOrBlank()) hello.put("pin", pin)
+            if (!token.isNullOrBlank()) hello.put("token", token)
+            val out = socket.getOutputStream()
+            LanProtocol.sendJson(out, LanProtocol.Type.HELLO, hello)
+            val (flags, payload) = LanProtocol.readFrame(socket.getInputStream())
+            if (flags != LanProtocol.FLAG_JSON) {
+                socket.close()
+                return false
+            }
+            val (type, data) = LanProtocol.decodeEnvelope(payload) ?: run { socket.close(); return false }
+            if (type != LanProtocol.Type.HELLO_ACK) {
+                val reason = data.optString("reason").ifBlank { "电视拒绝了配对" }
+                socket.close()
+                onPairResult(false, device, reason)
+                return false
+            }
+            val peer = LanProtocol.Device(
+                id = data.optString("id").ifBlank { device.id },
+                name = data.optString("name").ifBlank { device.name },
+                role = LanProtocol.Role.TV,
+                tcpPort = data.optInt("port", device.tcpPort),
+                address = device.address,
+                lastSeenMs = System.currentTimeMillis(),
+            )
+            val session = Session(socket, peer)
+            peers[peer.id] = session
+            onPairResult(true, peer, data.optString("token"))
+            onPeersChanged(connectedPeers)
+            onStateChanged(true, peer)
+            startPeerReadLoop(session)
+            true
+        }.getOrElse {
+            onPairResult(false, device, it.message ?: "无法连接电视")
+            false
+        }
+    }
+
+    /** 向指定对端发送 JSON 控制消息。 */
+    fun send(peerId: String, type: LanProtocol.Type, data: JSONObject = JSONObject()): Boolean =
+        peers[peerId]?.send(type, data) ?: false
+
+    /** 向所有已连接对端广播 JSON 消息。 */
+    fun broadcast(type: LanProtocol.Type, data: JSONObject = JSONObject()) {
+        peers.values.forEach { it.send(type, data) }
+    }
+
+    /** 发送文件块（离线片源互传）。 */
+    fun sendChunk(peerId: String, chunk: LanProtocol.FileChunk): Boolean =
+        peers[peerId]?.sendChunk(chunk) ?: false
+
+    fun disconnect(peerId: String) {
+        peers.remove(peerId)?.close()
+        onPeersChanged(connectedPeers)
+        onStateChanged(false, null)
+    }
+
+    override fun close() {
+        stopped.set(true)
+        runCatching { listener.close() }
+        peers.values.forEach { it.close() }
+        peers.clear()
+    }
+
+    private fun acceptLoop() {
+        try {
+            while (!stopped.get()) {
+                val socket = try { listener.accept() } catch (_: SocketTimeoutException) { continue } catch (_: Exception) { break }
+                if (!LanProtocol.isLanAddress(socket.inetAddress, allowLoopback)) {
+                    socket.close()
+                    continue
+                }
+                socket.tcpNoDelay = true
+                socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
+                val session = Session(socket, null)
+                // 握手在独立读线程里完成，避免卡住 accept。
+                Thread({
+                    if (handshake(session)) {
+                        val peer = session.peer ?: return@Thread
+                        val existing = peers.put(peer.id, session)
+                        existing?.close()
+                        onPeersChanged(connectedPeers)
+                        onStateChanged(true, peer)
+                        startPeerReadLoop(session)
+                    } else session.close()
+                }, "hongguotv-lan-peer").apply { isDaemon = true; start() }
+            }
+        } catch (_: Exception) {
+            // 关闭监听 socket 时正常退出。
+        }
+    }
+
+    /** 电视端校验入站 HELLO；返回 true 表示配对通过并已回 HELLO_ACK。 */
+    private fun handshake(session: Session): Boolean {
+        return try {
+            val (flags, payload) = LanProtocol.readFrame(session.input)
+            if (flags != LanProtocol.FLAG_JSON) return false
+            val (type, data) = LanProtocol.decodeEnvelope(payload) ?: return false
+            if (type != LanProtocol.Type.HELLO) return false
+            val id = data.optString("id").takeIf { it.isNotBlank() } ?: return false
+            val remoteRole = LanProtocol.Role.from(data.optString("role")) ?: return false
+            val remotePort = data.optInt("port")
+            if (remotePort <= 0 || remotePort > 65535) return false
+            val peer = LanProtocol.Device(
+                id = id,
+                name = LanProtocol.safeText(data.optString("name"), 40).ifBlank { "红果手机" },
+                role = remoteRole,
+                tcpPort = remotePort,
+                address = data.optString("addr").ifBlank { session.socket.inetAddress.hostAddress },
+                lastSeenMs = System.currentTimeMillis(),
+            )
+            val known = trustedDeviceIds.contains(id) || runtimeTrusted.contains(id) || peers.containsKey(id)
+            val pin = currentPin
+            val pinOk = pin != null && pin.isNotBlank() && System.currentTimeMillis() < pinExpiresAt && pin == data.optString("pin")
+            if (!known && !pinOk) {
+                LanProtocol.sendJson(
+                    session.output,
+                    LanProtocol.Type.HELLO_REJECT,
+                    JSONObject().put("reason", "配对码不正确或已过期，请在电视上重新获取"),
+                )
+                onPairResult(false, peer, "配对码不正确或已过期")
+                return false
+            }
+            session.peer = peer
+            val token = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+            LanProtocol.sendJson(
+                session.output,
+                LanProtocol.Type.HELLO_ACK,
+                JSONObject()
+                    .put("id", self.id).put("name", self.name).put("role", self.role.wire)
+                    .put("port", tcpPort).put("addr", address.hostAddress)
+                    .put("token", token),
+            )
+            if (!known) {
+                clearPin()
+                onPairResult(true, peer, token)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 已在握手阶段完成读第一条帧，这里从第二条帧继续读并负责超时清理。 */
+    private fun startPeerReadLoop(session: Session) {
+        Thread({
+            session.readLoop()
+            val peer = session.peer
+            if (peer != null && peers.remove(peer.id, session)) {
+                onPeersChanged(connectedPeers)
+                onStateChanged(false, null)
+            } else session.close()
+        }, "hongguotv-lan-read").apply { isDaemon = true; start() }
+    }
+
+    private fun tickLoop() {
+        while (!stopped.get()) {
+            Thread.sleep(LanProtocol.PING_INTERVAL_MS)
+            val now = System.currentTimeMillis()
+            peers.values.forEach { session ->
+                if (now - session.lastPongAt > LanProtocol.PONG_TIMEOUT_MS) {
+                    session.close()
+                    val peer = session.peer
+                    if (peer != null && peers.remove(peer.id, session)) {
+                        onPeersChanged(connectedPeers)
+                        onStateChanged(false, null)
+                    }
+                } else {
+                    session.send(LanProtocol.Type.PING, JSONObject().put("n", seq.incrementAndGet()))
+                }
+            }
+        }
+    }
+
+    private inner class Session(val socket: Socket, var peer: LanProtocol.Device?) : Closeable {
+        // 握手阶段已用 socket 原始流读过第一帧，这里必须用同一个原始流，不能套 buffered
+        // （否则缓冲预读会把后续帧吞进缓冲区，readLoop 永远读不到）。
+        val input = socket.getInputStream()
+        val output = socket.getOutputStream()
+        @Volatile var lastPongAt = System.currentTimeMillis()
+        private val closed = AtomicBoolean(false)
+
+        fun send(type: LanProtocol.Type, data: JSONObject): Boolean {
+            if (closed.get()) return false
+            return runCatching {
+                LanProtocol.sendJson(output, type, data)
+                true
+            }.getOrElse { close(); false }
+        }
+
+        fun sendChunk(chunk: LanProtocol.FileChunk): Boolean {
+            if (closed.get()) return false
+            return runCatching {
+                LanProtocol.writeFrame(output, LanProtocol.FLAG_FILE_CHUNK, LanProtocol.chunkPayload(chunk.transferId, chunk.seq, chunk.data))
+                true
+            }.getOrElse { close(); false }
+        }
+
+        fun readLoop() {
+            try {
+                while (!stopped.get() && !closed.get()) {
+                    val (flags, payload) = LanProtocol.readFrame(input)
+                    val current = peer ?: break
+                    if (flags == LanProtocol.FLAG_FILE_CHUNK) {
+                        val chunk = LanProtocol.FileChunk.parse(payload)
+                        if (chunk != null) runCatching { onFileChunk(chunk, current) }
+                        continue
+                    }
+                    val (type, data) = LanProtocol.decodeEnvelope(payload) ?: continue
+                    if (type == LanProtocol.Type.PING) {
+                        send(LanProtocol.Type.PONG, JSONObject().put("n", data.optLong("n")))
+                        continue
+                    }
+                    if (type == LanProtocol.Type.PONG) {
+                        lastPongAt = System.currentTimeMillis()
+                        continue
+                    }
+                    runCatching { onMessage(type, data, current) }
+                }
+            } catch (_: Exception) {
+                // EOF / 超时 / 连接重置：由外层清理会话。
+            } finally {
+                close()
+            }
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) runCatching { socket.close() }
+        }
+    }
+}

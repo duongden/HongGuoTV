@@ -46,10 +46,9 @@ import com.hongguotv.core.Series
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.VideoRotation.Companion.next
-import com.hongguotv.js.HongguoJsDanmaku
-import com.hongguotv.js.HongguoJsStore
 import com.hongguotv.js.HongguoJsStreamSource
 import com.hongguotv.nativeapp.CrashReporter
+import com.hongguotv.nativeapp.DanmakuCache
 import com.hongguotv.nativeapp.DanmakuRenderer
 import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
@@ -374,7 +373,8 @@ class PlayerSession(
     var debugInfo by mutableStateOf(PlaybackDebugInfo())
         private set
 
-    private val danmakuSource = HongguoJsDanmaku(HongguoJsStore.get(context, repository.http))
+    // 缓存弹幕数据源：命中本地整集缓存时零网络零 JS 返回，未命中走 JS 并回填。
+    private val danmakuSource = DanmakuCache.source(context)
     private var danmakuView: DanmakuRenderer? = null
     private var danmakuLoader: DanmakuLoader? = null
     /** 合并弹幕（10 秒内相同文本合并并显示 ×N）；镜像成 Compose state，切换后立刻下发给渲染器重排。 */
@@ -400,6 +400,16 @@ class PlayerSession(
      */
     private data class PreparedStream(val video: RemoteVideo, val quality: String, val greenDowngraded: Boolean = false)
 
+    /**
+     * 预载流的后台预读窗口：按当前正在播的码率估算「目标秒数」需要的字节，
+     * 低码率保底 8MB、高码率封顶 32MB。同剧同档，当前集码率可代表下一集。
+     */
+    private fun preloadAheadBytes(): Long {
+        val bps = videoBitrate.toLong()
+        val byTime = if (bps > 0) bps / 8L * PRELOAD_AHEAD_SECONDS else 0L
+        return byTime.coerceIn(PRELOAD_AHEAD_MIN_BYTES, PRELOAD_AHEAD_MAX_BYTES)
+    }
+
     /** Closes a partially prepared stream if parsing or preparation fails. */
     private fun createPreparedStream(
         client: OkHttpClient,
@@ -417,6 +427,8 @@ class PlayerSession(
         primaryPlayback: Boolean = false,
         /** 播放中途失效的地址；非空时脚本强制刷新签名缓存、换线重取。仅重取流程传入。 */
         avoidUrl: String? = null,
+        /** 后台预读窗口字节数；仅预载/备用流关心，主播放流用默认值即可（其预读由 exo 播放驱动）。 */
+        aheadBytes: Long = PRELOAD_AHEAD_DEFAULT_BYTES,
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
@@ -487,7 +499,7 @@ class PlayerSession(
             ))
             throw failure
         }
-        val video = RemoteVideo(client, info)
+        val video = RemoteVideo(client, info, aheadBytes = aheadBytes)
         return try {
             PlaybackDiagnostics.event("STREAM_RESOLVED", "stream address resolved", mapOf(
                 "episodeId" to episodeId, "quality" to info.quality,
@@ -524,6 +536,7 @@ class PlayerSession(
                         client, episodeId, notifyOnFallback,
                         qualityHint = next, allowGreenDowngrade = false,
                         primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
+                        aheadBytes = aheadBytes,
                     ).copy(greenDowngraded = true) // 无论主播放/预载都标记，供预载流切上来恢复调试标志。
                 }
             }
@@ -665,9 +678,11 @@ class PlayerSession(
         watchSeriesSnapshot = null
         if (snapshot != null && watchLastRealtime > 0L) {
             val elapsed = SystemClock.elapsedRealtime() - watchLastRealtime
-            if (elapsed > 0L) {
-                val seconds = elapsed / 1000L
-                if (seconds > 0L) runCatching { library.watchTime.addSeconds(snapshot, seconds) }
+            val residualSeconds = if (elapsed > 0L) elapsed / 1000L else 0L
+            // 账本残余补记 + 会话流水（心跳累计 + 残余）合成一条，一次落盘。
+            // 残余为 0 时心跳累计仍会记一条整段流水，避免短会话丢失。
+            runCatching {
+                library.watchTime.settleSession(snapshot, residualSeconds, System.currentTimeMillis())
             }
         }
         watchLastRealtime = 0L
@@ -679,6 +694,8 @@ class PlayerSession(
         val snapshot = series
         watchSeriesSnapshot = snapshot
         watchLastRealtime = SystemClock.elapsedRealtime()
+        // 会话开始在 store 侧登记墙钟起点（仅内存、不落盘，不碰起播路径）。
+        runCatching { library.watchTime.beginSession(System.currentTimeMillis()) }
         val token = ++watchTickToken
         watchJob = scope.launch(Dispatchers.IO) {
             while (watchTickToken == token && !released) {
@@ -1781,6 +1798,8 @@ class PlayerSession(
     fun prepare(targetIndex: Int, startMs: Long, allowStandbyWait: Boolean = true) {
         if (released) return
         if (targetIndex !in episodes.indices) return
+        // 起播优先：压制后台弹幕预热，把 JS runtime 并发让给取流与首帧。
+        DanmakuCache.notePlaybackStarted()
         // 新一轮准备重置首帧状态：递增 generation、归零 ready，保证首帧事件与当前剧/集对应。
         firstFrameGeneration += 1
         firstFrameReady = false
@@ -2000,7 +2019,11 @@ class PlayerSession(
             val pending = AtomicReference<PreparedStream?>(null)
             try {
                 val prepared = withContext(Dispatchers.IO) {
-                    runCatching { createPreparedStream(repository.http, targetId).also(pending::set) }.getOrNull()
+                    runCatching {
+                        createPreparedStream(repository.http, targetId, aheadBytes = preloadAheadBytes())
+                            .also(pending::set)
+                            .also { it.video.warm() } // 启动后台预读：切集后首帧到连续播放不断流
+                    }.getOrNull()
                 }
                 if (released || queueGeneration != requestGeneration || prepared == null) {
                     if (queueGeneration == requestGeneration) queuePreparingIndex = -1
@@ -2227,7 +2250,10 @@ class PlayerSession(
             VideoPlaybackCache.dataSourceFactory(context, video, localPath = localPath)
         ).createMediaSource(item)
         if (merged == null) return source
-        return ClippingMediaSource(source, merged.startUs, merged.endUs)
+        return ClippingMediaSource.Builder(source)
+            .setStartPositionUs(merged.startUs)
+            .setEndPositionUs(merged.endUs)
+            .build()
     }
 
     // ------------------------------------------------------------ 备用播放器
@@ -2335,7 +2361,9 @@ class PlayerSession(
             try {
                 val prepared = withContext(Dispatchers.IO) {
                     runCatching {
-                        createPreparedStream(http, targetId, notifyOnFallback = false).also(pending::set)
+                        createPreparedStream(http, targetId, notifyOnFallback = false, aheadBytes = preloadAheadBytes())
+                            .also(pending::set)
+                            .also { it.video.warm() } // 后台预读，接管后连续播放不卡
                     }.getOrNull()
                 }
                 if (released || !useDualDecoder || standbyIndex != nextIndex ||
@@ -2746,6 +2774,11 @@ class PlayerSession(
         applyDanmakuPrefs()
         view.setBlockedFilter { extras.blocks(it) }
         startDanmaku()
+    }
+
+    /** 局域网实时弹幕：直接叠加到当前弹幕宿主的独立通道，不碰官方弹幕调度。 */
+    fun showRemoteDanmaku(text: String, color: Int? = null) {
+        danmakuView?.showRemote(text, color)
     }
 
     /** 离开弹幕宿主（退出播放页）时停驱动并彻底释放引用，含 View 持有的 Activity context。
@@ -4055,6 +4088,14 @@ class PlayerSession(
 
         /** 备用实例的缓冲上限：15 秒 720P 约 4–6MB，8MB 够装且不抬高内存峰值。 */
         const val STANDBY_BUFFER_BYTES = 8 * 1024 * 1024
+
+        /** 预载流后台预读的目标时长（秒）：按当前集码率换算成字节，让切集后首帧到连续播放不断流。 */
+        const val PRELOAD_AHEAD_SECONDS = 12L
+        /** 预读窗口下限/上限：低码率保底 8MB（原值），高码率封顶 32MB 防内存峰值。 */
+        const val PRELOAD_AHEAD_MIN_BYTES = 8L * 1024 * 1024
+        const val PRELOAD_AHEAD_MAX_BYTES = 32L * 1024 * 1024
+        /** 预载流默认预读窗口（码率未知时兜底）。 */
+        const val PRELOAD_AHEAD_DEFAULT_BYTES = 8L * 1024 * 1024
 
         /**
          * 重叠换层保持时长：新层已出帧就提前收，最长等这么久。

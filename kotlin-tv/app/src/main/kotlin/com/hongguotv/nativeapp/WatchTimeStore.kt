@@ -47,6 +47,32 @@ class WatchTimeStore(context: Context) {
     /** day(yyyy-MM-dd) -> seriesId -> Entry */
     private val days = HashMap<String, HashMap<String, Entry>>()
 
+    /**
+     * 会话流水：每一次「开始播放 → 结算」记一条，用于导出「监控式流水」。
+     * 独立于按天聚合的 [days]，只增不改，按开始时间排序。旧数据为空。
+     */
+    data class Session(
+        val seriesId: String,
+        val title: String,
+        val type: String,
+        /** 这一段开始播放的墙钟时间(ms, epoch)。 */
+        val startAt: Long,
+        /** 这一段结算的墙钟时间(ms, epoch)。 */
+        val endAt: Long,
+        /** 这一段真实观看秒数（心跳分片累计 + 结算残余，即整段累计，不是残余）。 */
+        val seconds: Long,
+    )
+
+    private val sessions = ArrayList<Session>()
+
+    /**
+     * 进行中的会话状态（受 [lock] 保护）：[activeSessionStartAt] 为墙钟开始时间，
+     * [activeSessionSeconds] 为心跳分片累计的真实观看秒数。放这里与 days 同一把锁，
+     * 避免播放侧跨线程读写累加器带来可见性/一致性问题。结算时再补上残余秒数落一条流水。
+     */
+    private var activeSessionStartAt = 0L
+    private var activeSessionSeconds = 0L
+
     private fun dayKey(date: LocalDate): String = date.toString()
 
     private fun load() {
@@ -76,6 +102,21 @@ class WatchTimeStore(context: Context) {
                 }
                 if (inner.isNotEmpty()) days[day] = inner
             }
+            // 会话流水（独立 key，兼容旧数据：没有就是空）。
+            val sRoot = org.json.JSONObject(prefs.getString(SESSIONS_KEY, null) ?: "{}")
+            sRoot.optJSONArray("list")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    sessions += Session(
+                        seriesId = o.optString("id"),
+                        title = o.optString("t"),
+                        type = o.optString("ty"),
+                        startAt = o.optLong("sa"),
+                        endAt = o.optLong("ea"),
+                        seconds = o.optLong("s"),
+                    )
+                }
+            }
         }
     }
 
@@ -100,14 +141,108 @@ class WatchTimeStore(context: Context) {
             }
             root.put(day, bySeries)
         }
-        prefs.edit().putString(KEY, root.toString()).apply()
+        val sRoot = org.json.JSONObject()
+        val arr = org.json.JSONArray()
+        sessions.forEach { s ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", s.seriesId)
+                    .put("t", s.title)
+                    .put("ty", s.type)
+                    .put("sa", s.startAt)
+                    .put("ea", s.endAt)
+                    .put("s", s.seconds),
+            )
+        }
+        sRoot.put("list", arr)
+        prefs.edit().putString(KEY, root.toString()).putString(SESSIONS_KEY, sRoot.toString()).apply()
     }
 
     /**
-     * 累加一段真实观看秒数到今天，并记入当前小时桶。seconds<=0 直接忽略。
+     * 局域网资料同步：把对端的按天账本与会话流水合并进本机（同锁、同一次落盘）。
      *
-     * @param flush 是否强制落盘。高频心跳传 false，靠 [SAVE_INTERVAL_MS] 节流；
-     *              切剧/暂停/退出结算传默认 true，立即落盘不丢账。
+     * 与 [SyncMerge] 口径一致：按 (day, seriesId) 取较大秒数（两端都看不重复累加），
+     * 会话流水按 (seriesId, startAt, seconds) 去重。返回是否有新增/更新。
+     */
+    fun mergeRemote(
+        remoteDays: Map<String, Map<String, Long>>,
+        remoteSessions: List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>,
+        remoteTitles: Map<String, Triple<String, String, String>> = emptyMap(),
+    ): Boolean {
+        synchronized(lock) {
+            load()
+            var changed = false
+            remoteDays.forEach { (day, bySeries) ->
+                runCatching { LocalDate.parse(day) }.getOrNull() ?: return@forEach
+                val inner = days.getOrPut(day) { HashMap() }
+                bySeries.forEach { (sid, seconds) ->
+                    if (seconds <= 0L) return@forEach
+                    val entry = inner.getOrPut(sid) { Entry() }
+                    if (seconds > entry.seconds) {
+                        entry.seconds = seconds
+                        remoteTitles[sid]?.let { (title, cover, type) ->
+                            if (title.isNotBlank()) entry.title = title
+                            if (cover.isNotBlank()) entry.cover = cover
+                            if (type.isNotBlank()) entry.type = type
+                        }
+                        changed = true
+                    }
+                }
+            }
+            val existing = sessions.map { com.hongguotv.core.LanModels.SyncMerge.SessionRow(
+                it.seriesId, it.title, it.type, it.startAt, it.endAt, it.seconds,
+            ) }.toSet()
+            val extra = remoteSessions.filter { it !in existing }
+            if (extra.isNotEmpty()) {
+                extra.forEach { s ->
+                    sessions += Session(s.seriesId, s.title, s.type, s.startAt, s.endAt, s.seconds)
+                }
+                sessions.sortBy { it.startAt }
+                changed = true
+            }
+            if (changed) {
+                save()
+                lastSaveRealtime = SystemClock.elapsedRealtime()
+            }
+            return changed
+        }
+    }
+
+    /** 导出本机账本快照，供局域网同步打包。 */
+    fun snapshot(): Pair<Map<String, Map<String, Long>>, List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>> {
+        return synchronized(lock) {
+            // 与其他入口一致，load() 必须在同一把锁内，避免首次初始化与播放心跳并发读非线程安全的 days/sessions。
+            load()
+            val dayMap = days.mapValues { (_, inner) -> inner.mapValues { (_, e) -> e.seconds } }
+            val rows = sessions.map {
+                com.hongguotv.core.LanModels.SyncMerge.SessionRow(it.seriesId, it.title, it.type, it.startAt, it.endAt, it.seconds)
+            }
+            dayMap to rows
+        }
+    }
+
+    /** 仅供锁内调用：把 seconds 累加进 days 账本与当前小时桶，不落盘。 */
+    private fun accumulateLocked(series: Series, seconds: Long, now: LocalDateTime) {
+        val inner = days.getOrPut(dayKey(now.toLocalDate())) { HashMap() }
+        val entry = inner.getOrPut(series.id) { Entry(title = series.title, cover = series.cover) }
+        // 元信息快照以最新一次为准（剧名/封面/剧种可能更新）。
+        if (series.title.isNotBlank()) entry.title = series.title
+        if (series.cover.isNotBlank()) entry.cover = series.cover
+        if (series.contentType.storedValue.isNotBlank()) entry.type = series.contentType.storedValue
+        entry.seconds += seconds
+        // 首末观看时间戳（精确到分钟，导出用）。now 带时区，转 epoch millis。
+        val nowMs = now.atZone(zone).toInstant().toEpochMilli()
+        if (entry.firstAt == 0L || nowMs < entry.firstAt) entry.firstAt = nowMs
+        if (nowMs > entry.lastAt) entry.lastAt = nowMs
+        // 这段观看归到当前小时（心跳粒度 5s，跨小时边界误差最多几秒，可接受）。
+        val hour = now.hour
+        entry.hours[hour] = (entry.hours[hour] ?: 0L) + seconds
+    }
+
+    /**
+     * 累加一段真实观看秒数到账本，并计入当前会话累计。seconds<=0 直接忽略。
+     *
+     * 心跳分片传 flush=false，靠 [SAVE_INTERVAL_MS] 节流；结算残余由 [settleSession] 统一处理并落盘。
      */
     fun addSeconds(
         series: Series,
@@ -118,26 +253,73 @@ class WatchTimeStore(context: Context) {
         if (seconds <= 0) return
         synchronized(lock) {
             load()
-            val inner = days.getOrPut(dayKey(now.toLocalDate())) { HashMap() }
-            val entry = inner.getOrPut(series.id) { Entry(title = series.title, cover = series.cover) }
-            // 元信息快照以最新一次为准（剧名/封面/剧种可能更新）。
-            if (series.title.isNotBlank()) entry.title = series.title
-            if (series.cover.isNotBlank()) entry.cover = series.cover
-            if (series.contentType.storedValue.isNotBlank()) entry.type = series.contentType.storedValue
-            entry.seconds += seconds
-            // 首末观看时间戳（精确到分钟，导出用）。now 带时区，转 epoch millis。
-            val nowMs = now.atZone(zone).toInstant().toEpochMilli()
-            if (entry.firstAt == 0L || nowMs < entry.firstAt) entry.firstAt = nowMs
-            if (nowMs > entry.lastAt) entry.lastAt = nowMs
-            // 这段观看归到当前小时（心跳粒度 5s，跨小时边界误差最多几秒，可接受）。
-            val hour = now.hour
-            entry.hours[hour] = (entry.hours[hour] ?: 0L) + seconds
+            accumulateLocked(series, seconds, now)
+            // 会话累计与账本同一把锁内更新，避免跨线程可见性/一致性问题。
+            if (activeSessionStartAt > 0L) activeSessionSeconds += seconds
             // 落盘节流：强制 flush 立即写；否则距上次落盘满 30s 才写。
             val rt = SystemClock.elapsedRealtime()
             if (flush || rt - lastSaveRealtime >= SAVE_INTERVAL_MS) {
                 save()
                 lastSaveRealtime = rt
             }
+        }
+    }
+
+    /** 开始一段会话：仅内存登记墙钟起点、清零累计，不落盘、不触碰起播路径。 */
+    fun beginSession(startAt: Long) {
+        synchronized(lock) {
+            load()
+            activeSessionStartAt = startAt
+            activeSessionSeconds = 0L
+        }
+    }
+
+    /**
+     * 结算一段会话：把残余秒数补进账本，连同心跳累计合成一条流水，一次落盘。
+     *
+     * 关键：记录的是「心跳分片累计 + 结算残余」的整段累计秒数，不是残余；
+     * 即使残余为 0，只要心跳累计过（activeSessionSeconds>0）也照记一条，避免整段丢失。
+     * 账本残余累加与会话流水落在同一把锁、同一次 save 中，消除重复落盘。
+     */
+    fun settleSession(
+        series: Series,
+        residualSeconds: Long,
+        endAt: Long,
+        now: LocalDateTime = LocalDateTime.now(zone),
+    ) {
+        synchronized(lock) {
+            load()
+            if (activeSessionStartAt <= 0L) return
+            if (residualSeconds > 0L) {
+                accumulateLocked(series, residualSeconds, now)
+                activeSessionSeconds += residualSeconds
+            }
+            if (activeSessionSeconds > 0L) {
+                sessions += Session(
+                    seriesId = series.id,
+                    title = series.title,
+                    type = series.contentType.storedValue,
+                    startAt = activeSessionStartAt,
+                    endAt = endAt,
+                    seconds = activeSessionSeconds,
+                )
+            }
+            activeSessionStartAt = 0L
+            activeSessionSeconds = 0L
+            save()
+            lastSaveRealtime = SystemClock.elapsedRealtime()
+        }
+    }
+
+    /** 区间内的会话流水，按开始时间正序（旧→新）。用开始时间落在区间内判定归属。 */
+    fun rangeSessions(from: LocalDate, to: LocalDate): List<Session> {
+        load()
+        val startMs = from.atStartOfDay(zone).toInstant().toEpochMilli()
+        val endMs = to.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        // 与写入侧（结算/prune）共用 [lock]，避免遍历时并发增删导致 ConcurrentModificationException。
+        return synchronized(lock) {
+            sessions.filter { it.startAt in startMs until endMs }
+                .sortedBy { it.startAt }
         }
     }
 
@@ -276,6 +458,11 @@ class WatchTimeStore(context: Context) {
                     }
                 }
             }
+            // 会话流水同样按开始时间清理过期项。
+            val cutoffMs = cutoff.atStartOfDay(zone).toInstant().toEpochMilli()
+            val before = sessions.size
+            sessions.removeAll { it.startAt < cutoffMs }
+            if (sessions.size != before) changed = true
             if (changed) {
                 save()
                 lastSaveRealtime = SystemClock.elapsedRealtime()
@@ -306,6 +493,8 @@ class WatchTimeStore(context: Context) {
 
     private companion object {
         const val KEY = "watchTime-v1"
+        /** 会话流水独立 key，与按天聚合的 [KEY] 分开，互不干扰。 */
+        const val SESSIONS_KEY = "watchTime-sessions-v1"
         /** 心跳累加上，距上次落盘至少间隔这么久才写一次盘（30 秒）。结算路径强制落盘不受此限。 */
         const val SAVE_INTERVAL_MS = 30_000L
     }

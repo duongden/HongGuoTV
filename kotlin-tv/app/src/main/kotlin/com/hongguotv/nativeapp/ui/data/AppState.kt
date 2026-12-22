@@ -427,6 +427,18 @@ data class CastState(
         get() = phase == CastPhase.STARTING || phase == CastPhase.READY || phase == CastPhase.RECEIVING
 }
 
+/**
+ * 局域网甩屏接力的一次性开播请求：谁消费谁清空，避免重组重复进播放页。
+ * 两端界面（TV [com.hongguotv.nativeapp.ui.HongguoApp] / 手机 [com.hongguotv.nativeapp.ui.mobile.MobileApp]）
+ * 各自订阅并跳转到对应播放路由。
+ */
+data class LanOpen(
+    val series: com.hongguotv.core.Series,
+    val episodes: List<String>,
+    val episodeIndex: Int,
+    val positionMs: Long,
+)
+
 /** 手机端「识别」页的打开请求：与 TV 投播共用的匹配结果，由页面消费后清空。 */
 data class IdentifyOpen(
     val series: Series,
@@ -560,6 +572,8 @@ data class AppState(
     val library: LibraryState = LibraryState(),
     val account: AccountState = AccountState(),
     val cast: CastState = CastState(),
+    /** 局域网甩屏接力的一次性开播请求；消费后清空。 */
+    val lanOpen: LanOpen? = null,
     val script: ScriptUpdateState = ScriptUpdateState(),
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */
     val scriptSetup: ScriptSetupState = ScriptSetupState(),

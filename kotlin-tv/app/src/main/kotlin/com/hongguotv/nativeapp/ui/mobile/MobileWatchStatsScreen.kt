@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hongguotv.core.ContentType
@@ -93,22 +95,26 @@ fun MobileWatchStatsScreen(
     var filterMenuExpanded by remember { mutableStateOf(false) } // 详情筛选下拉菜单
     // ── 导出面板 ──────────────────────────────────────────────────────
     var exportDialog by remember { mutableStateOf(false) }
+    // 导出模式：0=汇总（一部剧一行） 1=流水（每次播放一条，监控式）
+    var exportMode by remember { mutableIntStateOf(0) }
+    // 时间预设：0=今日 1=近7日 2=近30日 3=自定义
+    var exportPreset by remember { mutableIntStateOf(2) } // 默认近 30 日
     var exportFrom by remember { mutableStateOf(today.minusDays(29)) } // 默认近 30 天
     var exportTo by remember { mutableStateOf(today) }
     var exportLimit by remember { mutableStateOf("200") }
     var exportBusy by remember { mutableStateOf(false) }
     var datePickerTarget by remember { mutableStateOf(0) } // 0=无 1=起始 2=结束
     val dateFormatter = remember { DateTimeFormatter.ofPattern("yyyy-MM-dd") }
-    // 导出列顺序（序号固定第1列；后面按此顺序输出，null=空框跳过不导出）
-    // 列标识见 EXPORT_COLUMNS
+    // 导出列顺序（序号固定第1列；后面按此顺序输出，null=未选中不导出）
+    // 默认：剧名 / 剧种 / 题材 / 看至集数 / 观看时长，其余 4 框显示未选中的列（灰显）
     var exportOrder by remember {
         mutableStateOf(listOf<String?>(
-            "title", "type", "duration", "watchSpan", "status", "progress", "tags", "peakHour", "avgDuration",
+            "title", "type", "tags", "progress", "duration", null, null, null, null,
         ))
     }
-    // 排序：列标识（见 EXPORT_COLUMNS），默认按观看时长；asc=false 降序。
+    // 排序：列标识（见 EXPORT_COLUMNS），默认按剧名（在默认导出列内）；asc=false 降序。
     // 排序选项动态跟随当前导出的列，避免出现「按一个没导出的列排序」的矛盾。
-    var exportSort by remember { mutableStateOf("duration") }
+    var exportSort by remember { mutableStateOf("title") }
     var exportAsc by remember { mutableStateOf(false) }
     // 每天模式查看的日期偏移：0=今天，-1=昨天 … 最多 -6（近 7 天）。切到周/月时归零。
     var dayOffset by remember { mutableIntStateOf(0) }
@@ -367,12 +373,23 @@ fun MobileWatchStatsScreen(
             ExportDialog(
                 from = exportFrom,
                 to = exportTo,
+                mode = exportMode,
+                onMode = { exportMode = it },
+                preset = exportPreset,
+                today = today,
                 limitText = exportLimit,
                 busy = exportBusy,
                 dateFormatter = dateFormatter,
+                onPreset = { p ->
+                    exportPreset = p
+                    when (p) {
+                        0 -> { exportFrom = today; exportTo = today }               // 今日
+                        1 -> { exportFrom = today.minusDays(6); exportTo = today }  // 近7日
+                        2 -> { exportFrom = today.minusDays(29); exportTo = today } // 近30日
+                        else -> Unit // 自定义：保留当前日期，等待用户点日期行
+                    }
+                },
                 onPickDate = { datePickerTarget = it },
-                onFromChange = { exportFrom = it },
-                onToChange = { exportTo = it },
                 onLimitChange = { exportLimit = it },
                 order = exportOrder,
                 onPick = { slot, column ->
@@ -398,14 +415,24 @@ fun MobileWatchStatsScreen(
                 sort = exportSort, asc = exportAsc,
                 onSort = { exportSort = it }, onAsc = { exportAsc = it },
                 onDismiss = { if (!exportBusy) exportDialog = false },
-                onExport = {
+                onExport = exportClick@ {
+                    // 汇总模式无任何选中列时拒绝导出（流水模式不依赖列选择，不受限）
+                    if (exportMode == 0 && exportOrder.filterNotNull().isEmpty()) {
+                        Toast.makeText(context, "请至少选择一列再导出", Toast.LENGTH_SHORT).show()
+                        return@exportClick
+                    }
                     val limit = exportLimit.toIntOrNull()?.coerceIn(1, 10000) ?: 200
                     exportBusy = true
                     // 历史快照在点击时取一次（内存操作），按 seriesId 建索引供导出富化。
                     val history = historyProvider().associateBy { it.series.id }
+                    val mode = exportMode
                     scope.launch {
                         val result = withContext(Dispatchers.IO) {
-                            exportWatchTimeCsv(context, store, exportFrom, exportTo, limit, exportOrder, exportSort, exportAsc, history)
+                            if (mode == 1) {
+                                exportWatchTimeFlowCsv(context, store, exportFrom, exportTo)
+                            } else {
+                                exportWatchTimeCsv(context, store, exportFrom, exportTo, limit, exportOrder, exportSort, exportAsc, history)
+                            }
                         }
                         exportBusy = false
                         exportDialog = false
@@ -430,6 +457,7 @@ fun MobileWatchStatsScreen(
                 TextButton(onClick = {
                     dateState.selectedDateMillis?.let { ms ->
                         val picked = Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
+                        exportPreset = 3 // 手动改日期后切到「自定义」
                         if (datePickerTarget == 1) {
                             exportFrom = picked
                             if (exportTo.isBefore(picked)) exportTo = picked
@@ -470,6 +498,10 @@ private fun exportColumnLabel(key: String?): String =
 private fun ExportDialog(
     from: LocalDate,
     to: LocalDate,
+    mode: Int,
+    onMode: (Int) -> Unit,
+    preset: Int,
+    today: LocalDate,
     limitText: String,
     busy: Boolean,
     dateFormatter: DateTimeFormatter,
@@ -479,9 +511,8 @@ private fun ExportDialog(
     asc: Boolean,
     onSort: (String) -> Unit,
     onAsc: (Boolean) -> Unit,
+    onPreset: (Int) -> Unit,
     onPickDate: (Int) -> Unit,
-    onFromChange: (LocalDate) -> Unit,
-    onToChange: (LocalDate) -> Unit,
     onLimitChange: (String) -> Unit,
     onDismiss: () -> Unit,
     onExport: () -> Unit,
@@ -523,30 +554,58 @@ private fun ExportDialog(
                     }
                 }
 
-                // 时间区间
+                // 导出模式：汇总（一部剧一行）/ 流水（每次播放一条，监控式）
+                ExportSectionLabel("导出模式")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExportChip("汇总", mode == 0, !busy) { onMode(0) }
+                    ExportChip("流水", mode == 1, !busy) { onMode(1) }
+                }
+                Text(
+                    if (mode == 1) "流水：按时间顺序，每次播放记一条（开始~结束、剧名、时长）"
+                    else "汇总：一部剧一行，累计时长与统计明细",
+                    fontSize = 11.sp, color = MobileColors.Muted,
+                )
+
+                // 时间区间：预设快捷 + 自定义日期
                 ExportSectionLabel("时间区间")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExportChip("今日", preset == 0, !busy) { onPreset(0) }
+                    ExportChip("近7日", preset == 1, !busy) { onPreset(1) }
+                    ExportChip("近30日", preset == 2, !busy) { onPreset(2) }
+                    ExportChip("自定义", preset == 3, !busy) { onPreset(3) }
+                }
                 ExportDateRow("开始", from.format(dateFormatter), !busy) { onPickDate(1) }
                 ExportDateRow("结束", to.format(dateFormatter), !busy) { onPickDate(2) }
 
-                // 数量
-                ExportSectionLabel("导出数量")
-                OutlinedTextField(
-                    value = limitText,
-                    onValueChange = onLimitChange,
-                    label = { Text("剧数量（1~10000）") },
-                    singleLine = true,
-                    enabled = !busy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // 数量（流水模式用不上，隐藏）
+                if (mode == 0) {
+                    ExportSectionLabel("导出数量")
+                    OutlinedTextField(
+                        value = limitText,
+                        onValueChange = onLimitChange,
+                        label = { Text("剧数量（1~10000）") },
+                        singleLine = true,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
+                // ── 以下仅汇总模式：列顺序 + 排序方式 ──────────────────────
+                if (mode == 0) {
                 // 列顺序：序号固定第1列，后面每个框点开选一列；选已被占用的列=对调
                 ExportSectionLabel("列顺序 · 序号固定在第 1 列")
+                // 未占用的列：空框借用它们显示（灰显=未选中），只是展示，不参与导出
+                val unselectedColumns = EXPORT_COLUMNS.map { it.first }.filter { it !in order }
+                var unselectedCursor = 0
                 order.withIndex().chunked(3).forEach { row ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { (slot, key) ->
                             Box(Modifier.weight(1f)) {
                                 val filled = key != null
+                                // 空框显示一个未选中的列名（灰显），不再是"空"
+                                val displayLabel = if (filled) exportColumnLabel(key)
+                                    else unselectedColumns.getOrNull(unselectedCursor++)?.let { exportColumnLabel(it) } ?: "空"
                                 val boxShape = RoundedCornerShape(10.dp)
                                 Row(
                                     Modifier
@@ -577,14 +636,16 @@ private fun ExportDialog(
                                     ) {
                                         Text(
                                             "${slot + 2}",
+                                            modifier = Modifier.fillMaxWidth(),
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
+                                            textAlign = TextAlign.Center,
                                             color = if (filled) MobileColors.Canvas else MobileColors.InkSoft,
                                         )
                                     }
                                     Spacer(Modifier.width(5.dp))
                                     Text(
-                                        exportColumnLabel(key),
+                                        displayLabel,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (filled) MobileColors.Ink else MobileColors.Muted,
@@ -645,11 +706,21 @@ private fun ExportDialog(
                     ExportChip("降序", !asc, !busy) { onAsc(false) }
                     ExportChip("升序", asc, !busy) { onAsc(true) }
                 }
+                } // if (mode == 0) 结束
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy, onClick = onExport) {
-                Text(if (busy) "导出中…" else "导出", fontWeight = FontWeight.Bold)
+            // 汇总模式必须至少保留一列：全清空时导出只有序号的空壳表，禁止导出
+            val noColumn = mode == 0 && order.filterNotNull().isEmpty()
+            TextButton(enabled = !busy && !noColumn, onClick = onExport) {
+                Text(
+                    when {
+                        busy -> "导出中…"
+                        noColumn -> "请至少选一列"
+                        else -> "导出"
+                    },
+                    fontWeight = FontWeight.Bold,
+                )
             }
         },
         dismissButton = {
@@ -782,7 +853,9 @@ private fun SeriesTimeRow(entry: WatchTimeStore.SeriesTime, index: Int, onClick:
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             color = MobileColors.Subtle,
-            modifier = Modifier.width(20.dp),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(32.dp),
         )
         if (entry.cover.isNotBlank()) {
             MobileImage(
@@ -800,7 +873,13 @@ private fun SeriesTimeRow(entry: WatchTimeStore.SeriesTime, index: Int, onClick:
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(entry.title.ifBlank { "未知短剧" }, style = MaterialTheme.typography.bodyMedium, color = MobileColors.Ink, maxLines = 1)
+            Text(
+                entry.title.ifBlank { "未知短剧" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MobileColors.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.height(3.dp))
             Text(
                 "${typeLabel(entry.type)} · ${formatDuration(entry.seconds)}",
@@ -1189,6 +1268,20 @@ private fun exportWatchTimeCsv(
         "avgDuration" -> csvCell(formatDuration(if (r.days > 0) r.seconds / r.days else r.seconds))
         else -> ""
     }
+    // 汇总统计（基于实际导出的 rows）
+    var totalSeconds = 0L
+    var totalEpisodes = 0L
+    var finishedCount = 0
+    var unfinishedCount = 0
+    rows.forEach { r ->
+        totalSeconds += r.seconds
+        val p = history[r.seriesId]
+        if (p != null) {
+            totalEpisodes += (p.episodeIndex + 1).coerceAtLeast(0).toLong()
+            if (WatchState.isSeriesFinished(p)) finishedCount++ else unfinishedCount++
+        }
+    }
+
     val header = buildList {
         add("序号")
         activeOrder.forEach { add(exportColumnLabel(it)) }
@@ -1198,7 +1291,11 @@ private fun exportWatchTimeCsv(
     sb.append("红果TV 观看记录导出\n")
     sb.append("统计区间,").append(csvCell("$from ~ $to")).append('\n')
     sb.append("导出时间,").append(csvCell(LocalDateTime.now(exportZone).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))).append('\n')
-    sb.append("剧数量,").append(rows.size).append('\n').append('\n')
+    sb.append("观看总时长,").append(csvCell(formatDuration(totalSeconds))).append('\n')
+    sb.append("观看剧数量,").append(rows.size).append('\n')
+    sb.append("观看总集数(各剧看至集数合计),").append(totalEpisodes).append('\n')
+    sb.append("已看完,").append(finishedCount).append("部\n")
+    sb.append("未看完,").append(unfinishedCount).append("部\n").append('\n')
     sb.append(header.joinToString(",")).append('\n')
     rows.forEachIndexed { idx, r ->
         val fields = buildList {
@@ -1208,6 +1305,48 @@ private fun exportWatchTimeCsv(
         sb.append(fields.joinToString(",")).append('\n')
     }
     val fileName = "观看记录_${from}_${to}_${LocalDateTime.now(exportZone).format(exportFileStamp)}.csv"
+    writeCsvToDownload(context, fileName, sb.toString())
+}
+
+/**
+ * 流水模式导出：按时间顺序，每次「开始播放→结算」记一条，形如监控/银行流水。
+ * 固定列：序号、日期、开始时间、结束时间、剧名、剧种、观看时长。数据来自 [WatchTimeStore.rangeSessions]。
+ */
+private fun exportWatchTimeFlowCsv(
+    context: Context,
+    store: WatchTimeStore,
+    from: LocalDate,
+    to: LocalDate,
+): Result<String> = runCatching {
+    val sessions = store.rangeSessions(from, to) // 已按开始时间正序（旧→新）
+    val timeFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+    fun stampOf(ms: Long): String =
+        if (ms <= 0L) "" else LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(ms), exportZone).format(timeFmt)
+    val totalSeconds = sessions.sumOf { it.seconds }
+
+    val sb = StringBuilder()
+    sb.append('\uFEFF')
+    sb.append("红果TV 观看流水导出\n")
+    sb.append("统计区间,").append(csvCell("$from ~ $to")).append('\n')
+    sb.append("导出时间,").append(csvCell(LocalDateTime.now(exportZone).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))).append('\n')
+    sb.append("观看段数,").append(sessions.size).append('\n')
+    sb.append("观看总时长,").append(csvCell(formatDuration(totalSeconds))).append('\n').append('\n')
+    sb.append("序号,日期,开始时间,结束时间,剧名,剧种,观看时长\n")
+    sessions.forEachIndexed { idx, s ->
+        val startMs = stampOf(s.startAt)
+        val date = if (startMs.length >= 10) startMs.substring(0, 10) else ""
+        val fields = listOf(
+            (idx + 1).toString(),
+            csvCell(date),
+            csvCell(startMs),
+            csvCell(stampOf(s.endAt)),
+            csvCell(s.title.ifBlank { "未知短剧" }),
+            csvCell(typeLabelOf(s.type)),
+            csvCell(formatDuration(s.seconds)),
+        )
+        sb.append(fields.joinToString(",")).append('\n')
+    }
+    val fileName = "观看流水_${from}_${to}_${LocalDateTime.now(exportZone).format(exportFileStamp)}.csv"
     writeCsvToDownload(context, fileName, sb.toString())
 }
 

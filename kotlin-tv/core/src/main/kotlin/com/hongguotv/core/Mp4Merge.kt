@@ -170,7 +170,7 @@ object Mp4Merge {
                 }
                 val parsed = parseMoovTree(header.moov)
                 if (templateParsed == null) templateParsed = parsed
-                val expected = templateParsed!!.tracks
+                val expected = templateParsed.tracks
                 if (parsed.tracks.size != expected.size) {
                     throw IOException("第 ${episode.info.label} 集轨道数量与首集不一致，无法合并")
                 }

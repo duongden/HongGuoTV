@@ -146,6 +146,7 @@ import com.hongguotv.nativeapp.LandscapeHorizontalGesture
 import com.hongguotv.nativeapp.LandscapeVerticalGesture
 import com.hongguotv.nativeapp.TapGestureAction
 import com.hongguotv.nativeapp.R
+import com.hongguotv.nativeapp.ui.components.PlayerBufferingIndicator
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackBridge
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackService
 import com.hongguotv.nativeapp.ui.player.PlayerSession
@@ -249,7 +250,9 @@ fun MobilePlayerScreen(
 
     // ── 生命周期 ──────────────────────────────────────────────────────────
     DisposableEffect(session) {
+        vm.setActivePlayer(session)
         onDispose {
+            vm.setActivePlayer(null)
             vm.setPlaybackActive(false)
             // 外部共享会话由上层统一释放，播放页退出不能 release（否则 feed 回去就黑屏）。
             if (ownsSession) session.release()
@@ -894,25 +897,8 @@ fun MobilePlayerScreen(
             }
         if (!inPip) Box(gestureModifier)
 
-        // ── 缓冲指示 ───────────────────────────────────────────────────────
-        if (session.buffering && session.error == null) {
-            Column(
-                Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                androidx.compose.material3.CircularProgressIndicator(
-                    color = Color.White,
-                    strokeWidth = 2.6.dp,
-                    modifier = Modifier.size(30.dp),
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    session.loadingLabel.ifBlank { "正在缓冲…" },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xCCFFFFFF),
-                )
-            }
-        }
+        // ── 缓冲指示（TV / 手机共用）───────────────────────────────────────
+        PlayerBufferingIndicator(session.buffering, session.error, session.loadingLabel)
 
         // ── 双击播放/暂停图标反馈 ─────────────────────────────────────────
         AnimatedVisibility(

@@ -43,8 +43,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +80,7 @@ import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.Signal
 import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
+import kotlinx.coroutines.delay
 
 /**
  * 把「上 / 下」方向钉在指定节点上。
@@ -583,6 +587,47 @@ fun PulseDots(color: Color = Rouge.Bright) {
                     .size(d(7))
                     .clip(CircleShape)
                     .background(color.copy(alpha = alpha)),
+            )
+        }
+    }
+}
+
+/**
+ * 瞬态加载提示的延迟阈值：短于该时长的缓冲 / 启动不弹动画与文案，避免一瞬闪现。
+ * 播放页缓冲提示与手机端冷启动品牌页共用，保证两端瞬时反馈的节奏一致。
+ */
+const val TRANSIENT_HINT_DELAY_MS = 350L
+
+/**
+ * 播放页缓冲提示（TV / 手机共用）：[PulseDots] 脉冲点 + 状态文案，居中显示在 BoxScope 内。
+ *
+ * 延迟 [TRANSIENT_HINT_DELAY_MS] 仍缓冲才显示：本地缓存 / playlist 预载切集只有几十~一两百毫秒的 buffering，
+ * 立刻画动画与文案很碍眼；持续超过阈值才弹，真卡顿时仍有反馈，一瞬缓冲零提示。
+ */
+@Composable
+fun BoxScope.PlayerBufferingIndicator(buffering: Boolean, error: String?, label: String) {
+    var showHint by remember { mutableStateOf(false) }
+    // buffering/error 任一变化都会取消上一轮协程（含未到期的 delay），
+    // 因此一瞬缓冲的 delay 会被立刻作废，只有持续超过阈值才置 showHint=true。
+    LaunchedEffect(buffering, error) {
+        if (buffering && error == null) {
+            delay(TRANSIENT_HINT_DELAY_MS)
+            showHint = true
+        } else {
+            showHint = false
+        }
+    }
+    if (showHint) {
+        Column(
+            Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            PulseDots(Color.White)
+            Spacer(Modifier.height(d(14)))
+            Text(
+                label.ifBlank { "正在缓冲…" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = Paper.Secondary,
             )
         }
     }

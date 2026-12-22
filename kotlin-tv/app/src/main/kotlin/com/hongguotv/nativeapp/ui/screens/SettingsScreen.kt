@@ -188,6 +188,10 @@ fun SettingsScreen(
         }
     }
     var choice by remember { mutableStateOf<ChoiceRequest?>(null) }
+    // 界面模式用 Compose 状态驱动，写入偏好后立即同步这里，保证「电视 / 自动」这类
+    // 不重建 Activity 的选项也能当场刷新 SettingRow 的显示值（不再依赖组合期直读
+    // SharedPreferences 恰好被重组到）。退出设置页再进来仍从偏好读取，保持一致。
+    var displayMode by remember { mutableStateOf(DeviceFormPrefs.readMode(context)) }
     var showMergeRules by remember { mutableStateOf(false) }
     var showFocusDetail by remember { mutableStateOf(false) }
     var showRotationDialog by remember { mutableStateOf(false) }
@@ -357,7 +361,7 @@ fun SettingsScreen(
                     SettingsSection.APPEARANCE -> appearancePanel(
                         snapshot = snapshot,
                         vm = vm,
-                        displayMode = DeviceFormPrefs.readMode(context),
+                        displayMode = displayMode,
                         onChoice = { choice = it },
                         onSlider = { slider = it },
                         onRotation = { showRotationDialog = true },
@@ -379,11 +383,13 @@ fun SettingsScreen(
                                 ) { answer ->
                                     DeviceFormPrefs.markPhoneTrial(context, answer == "trial")
                                     DeviceFormPrefs.writeMode(context, DisplayMode.PHONE)
+                                    displayMode = DisplayMode.PHONE
                                     (context as? androidx.activity.ComponentActivity)?.recreate()
                                 }
                             } else {
                                 DeviceFormPrefs.markPhoneTrial(context, false)
                                 DeviceFormPrefs.writeMode(context, mode)
+                                displayMode = mode
                                 // 选到手机界面时重建 Activity：TV 大屏界面切回触控界面。
                                 if (DeviceFormDetector.resolveForm(context, mode) == DeviceForm.PHONE) {
                                     (context as? androidx.activity.ComponentActivity)?.recreate()
@@ -465,8 +471,10 @@ fun SettingsScreen(
             choices = request.choices,
             selected = request.selected,
             onSelect = { key ->
-                request.onPick(key)
+                // 先关当前弹窗，再执行回调：界面模式选「手机」时 onPick 会弹出
+                // 「试用一次 / 长期使用」二级确认，若先 onPick 再置 null 会把二级弹窗冲掉。
                 choice = null
+                request.onPick(key)
             },
             onDismiss = { choice = null },
         )
@@ -763,7 +771,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     item {
         SettingRow(
             title = "视频流记录历史",
-            description = "首页放映时哪些短剧写入观看历史 · 与手机端一致",
+            description = "首页放映时哪些短剧写入观看历史",
             value = feedHistoryPolicy.label,
             onClick = {
                 onChoice(
