@@ -210,39 +210,22 @@ fun MobileMineScreen(
                         modifier = Modifier.size(16.dp),
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                // 连接电视：局域网直连入口，与识别胶囊并列，电视图标一眼可辨。
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(MobileColors.SoftAccent)
-                        .border(1.dp, MobileColors.AccentBorder, RoundedCornerShape(50))
-                        .clickable(onClick = onOpenLan)
-                        .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Tv,
-                        contentDescription = "连接电视",
-                        tint = MobileColors.Accent,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Text(
-                        "连电视",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MobileColors.AccentText,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
                 Spacer(Modifier.weight(1f))
-                // 观看统计：仿 iOS 屏幕使用时间，实心 InsertChart 图标，与后三枚同风格。
+                // 连接电视：局域网直连入口，做成与右侧图标组同风格的圆形按钮，
+                // 不额外占胶囊宽度，避免窄屏把最右侧「设置」挤出屏幕。
+                TopIconButton(
+                    icon = Icons.Rounded.Tv,
+                    description = "连接电视",
+                    onClick = onOpenLan,
+                )
+                Spacer(Modifier.width(4.dp))
+                // 观看统计：仿 iOS 屏幕使用时间，实心 InsertChart 图标，与后几枚同风格。
                 TopIconButton(
                     icon = Icons.Rounded.InsertChart,
                     description = "观看统计",
                     onClick = onOpenWatchStats,
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 Box {
                     TopIconButton(
                         icon = Icons.Rounded.Notifications,
@@ -272,13 +255,13 @@ fun MobileMineScreen(
                         }
                     }
                 }
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 TopIconButton(
                     icon = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                     description = if (dark) "切换到日间模式" else "切换到夜间模式",
                     onClick = onToggleDark,
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 TopIconButton(
                     icon = Icons.Rounded.Settings,
                     description = "设置",
@@ -550,13 +533,13 @@ private fun TopIconButton(
 ) {
     Box(
         Modifier
-            .size(40.dp)
+            .size(36.dp)
             .clip(CircleShape)
             .background(MobileColors.Cream)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, description, tint = MobileColors.InkSoft, modifier = Modifier.size(21.dp))
+        Icon(icon, description, tint = MobileColors.InkSoft, modifier = Modifier.size(19.dp))
     }
 }
 

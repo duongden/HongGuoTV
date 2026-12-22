@@ -190,6 +190,17 @@ internal class MobileFeedPreview(
         // feed 停住页重新激活时补一次 onAppForeground，让共享播放器无缝续播。
         s.onAppForeground()
         // 首帧/进度等从 session 镜像到本页字段，feed UI（12 处依赖）无需改动。
+        // 从二级页（连接电视/我的/设置）返回首页时本 preview 是新建的，firstFrame 初始 false：
+        // 若等 90ms 镜像循环第一轮才同步，期间视频层 alpha=0 露出封面，看起来像「画面卡住、声音在播」。
+        // 这里先立即同步一次真实首帧状态，再启动周期性镜像。
+        player = s.player
+        firstFrame = s.firstFrameReady
+        paused = !(s.playing || s.buffering) && s.player != null
+        failed = s.error != null
+        videoWidth = s.videoWidth
+        videoHeight = s.videoHeight
+        positionMs = s.position
+        durationMs = s.duration
         if (mirrorJob?.isActive == true) return
         mirrorJob = scope.launch(Dispatchers.Main.immediate) {
             while (isActive && !released) {
@@ -601,9 +612,12 @@ internal fun MobileFeedVideoLayer(
                     view.player = null
                 },
                 // 首帧出来前不显示视频层，避免起播瞬间闪黑盖住封面。
+                // 共享模式下直接读 session 的首帧状态（Compose State，零延迟），不走 preview 的
+                // 90ms 镜像：从二级页返回时 preview 是新建的、镜像尚未跑第一轮，若读 preview.firstFrame
+                // 会让视频层在重新 attach surface 后仍保持 alpha=0，表现为「画面卡住、声音在播」。
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = if (preview.firstFrame) 1f else 0f },
+                    .graphicsLayer { alpha = if (shared?.firstFrameReady == true || preview.firstFrame) 1f else 0f },
             )
         }
     }

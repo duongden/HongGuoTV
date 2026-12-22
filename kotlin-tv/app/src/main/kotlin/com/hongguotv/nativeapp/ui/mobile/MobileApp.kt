@@ -115,7 +115,6 @@ import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
 import com.hongguotv.nativeapp.ui.data.UpdateUiState
-import com.hongguotv.nativeapp.ui.components.TRANSIENT_HINT_DELAY_MS
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -336,7 +335,11 @@ private fun MobileAppContent(
     // feed 页的 preview 生命周期钩子在共享模式下会直接 return，必须靠这里暂停 session。
     LifecycleEventEffect(Lifecycle.Event.ON_START) {
         vm.onAppForeground()
-        if (route !is MobileRoute.Player) sharedPlayer?.onAppForeground()
+        // 只有停在首页沉浸视频流时才允许回前台续播；在「连接电视」等二级页
+        // 即便发生 ON_START（权限弹窗/系统分享返回），也不能让共享播放器在后台出声。
+        if (route == MobileRoute.Main && tab == MobileTab.HOME &&
+            themeStyle == MobileThemeStyle.IMMERSIVE
+        ) sharedPlayer?.onAppForeground()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         vm.onAppBackground()
@@ -416,13 +419,10 @@ private fun MobileAppContent(
     var resumingId by remember { mutableStateOf<String?>(null) }
 
     // 首次启动、本地没有任何可用脚本：先下载数据接口再进主界面。
+    // 除此之外不再设任何整页启动门：冷启动直接渲染主框架（与 TV 端一致），
+    // 窗口底色已按主题预设，本地库异步就绪后各页自行填充，彻底没有「图标之后一瞬」的过渡页。
     if (state.scriptSetup.active) {
         MobileBootstrapScreen(state = state.scriptSetup, onRetry = vm::retryScriptBootstrap)
-        return
-    }
-    // 本地库未加载完成前显示品牌启动页，避免首屏闪出空列表。
-    if (!state.booted) {
-        MobileSplashScreen(error = state.bootError)
         return
     }
 
@@ -631,6 +631,8 @@ private fun MobileAppContent(
     // ON_STOP → onAppBackground()，那才尊重「后台听剧」设置。两者口径不同，勿混用。
     val immersiveFeedVisible =
         route == MobileRoute.Main && tab == MobileTab.HOME && themeStyle == MobileThemeStyle.IMMERSIVE
+    // 记录离开 feed 前是否在播：回首页时只恢复「本来就在播」的会话，不覆盖用户主动暂停。
+    var wasPlayingOnLeave by remember { mutableStateOf(false) }
     LaunchedEffect(immersiveFeedVisible, route) {
         val s = sharedPlayer
         if (s == null || s.isReleased) return@LaunchedEffect
@@ -638,11 +640,18 @@ private fun MobileAppContent(
             // 应用内离开 feed（切到剧场/我的/发现等底栏 tab、进二级页）：无条件立即停。
             // onAppBackground 会尊重「后台听剧」设置而继续出声，那只该用于真正息屏退后台
             // （由上方 Lifecycle ON_STOP 处理），不该让应用内切 tab 还在后台播上一部。
-            // 回到 feed 的续播交给下方 detailOverlay effect / 切剧 effect，不在这里 play，
-            // 避免与详情覆盖层的暂停态打架。
             // 必须 pauseAndSave：只 pause 不落盘会让刚才在视频流里看的记录直接丢失
             // （「全部 / 播放满 N 秒」等策略在切去「我的」看历史时永远查不到）。
+            wasPlayingOnLeave = s.playing
             s.pauseAndSave()
+        } else if (immersiveFeedVisible && wasPlayingOnLeave && !detailOverlayOpen) {
+            // 从「连接电视」等二级页返回首页 feed：显式恢复播放并清掉 pauseAfterAsyncReady。
+            // 之前只靠 MobileImmersiveHomeScreen 的 settledPage effect 里一句 if(!s.playing) s.play()
+            // 兜底，那条路径前面有 pagerScrolling / items.getOrNull 等多个 early-return，返回瞬间
+            // 若正好命中就会停在暂停态，画面层重新 attach 后定格、或再被兜底按回去，声音/画面错乱。
+            // 这里只针对「回首页且无详情覆盖层 + 离页前在播」，尊重用户主动暂停，也不与详情打架。
+            wasPlayingOnLeave = false
+            s.play()
         }
     }
 
@@ -1345,55 +1354,6 @@ private fun MobileBootstrapScreen(
                 )
                 Spacer(Modifier.height(24.dp))
                 CircularProgressIndicator(color = MobileColors.Accent, strokeWidth = 2.6.dp, modifier = Modifier.size(26.dp))
-            }
-        }
-    }
-}
-
-/** 本地库加载中的品牌启动页。 */
-@Composable
-private fun MobileSplashScreen(error: String?) {
-    // 与播放缓冲提示共用 [TRANSIENT_HINT_DELAY_MS]：冷启动读本地库通常只有几十~几百毫秒，
-    // 图标之后立刻画「红果 / 短剧·漫剧·看个不停」+ 转圈会闪一瞬很碍眼（TV 端没有这道整页门）。
-    // 超过阈值还没 booted 才显示图标之后的文案与转圈，真慢时仍有反馈，快启动只留干净的图标。
-    var showAfterMark by remember { mutableStateOf(false) }
-    LaunchedEffect(error) {
-        if (error != null) {
-            showAfterMark = true
-        } else {
-            delay(TRANSIENT_HINT_DELAY_MS)
-            showAfterMark = true
-        }
-    }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(MobileColors.Canvas)
-            .windowInsetsPadding(WindowInsets.navigationBars),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            // 冷启动品牌页用与本机启动图标一致的新版描线 logo（深色圆盘 + 白线圆环/播放三角 + 金点，
-            // 描一次后呼吸），不再用旧的「橙红方块 + 白三角」BrandMark——后者正是启动一瞬间闪现的
-            // 突兀红色方框。两处 logo 统一，冷启动第一眼观感一致。
-            AnimatedAppMark(88.dp)
-            if (showAfterMark) {
-                Spacer(Modifier.height(18.dp))
-                Text("红果", style = MaterialTheme.typography.displaySmall, color = MobileColors.Ink)
-                Spacer(Modifier.height(6.dp))
-                Text("短剧 · 漫剧 · 看个不停", style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted)
-                Spacer(Modifier.height(30.dp))
-                if (error != null) {
-                    Text(
-                        error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MobileColors.Danger,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 36.dp),
-                    )
-                } else {
-                    CircularProgressIndicator(color = MobileColors.Accent, strokeWidth = 2.6.dp, modifier = Modifier.size(24.dp))
-                }
             }
         }
     }

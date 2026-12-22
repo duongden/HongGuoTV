@@ -802,9 +802,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bootStarted = true
         library.loadAsync(
             onFailure = { failure ->
+                val message = failure.message ?: "本地数据读取失败"
                 _state.update {
-                    it.copy(bootError = failure.message ?: "本地数据读取失败", scriptSetup = ScriptSetupState())
+                    it.copy(bootError = message, scriptSetup = ScriptSetupState())
                 }
+                // 手机端已去掉冷启动整页门，读库失败不再有启动页承载错误，用统一提示兜底。
+                toast("本地数据读取失败：$message", NoticeKind.ERROR)
             },
             onReady = {
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }

@@ -56,17 +56,19 @@ class LanNode(
 
     init {
         require(LanProtocol.isLanAddress(address, allowLoopback)) { "局域网节点必须绑定局域网 IPv4" }
+        // 通配监听：多网卡（Wi-Fi / 网线）时广播可能从任意网卡发出，手机会连广播包里的真实源 IP；
+        // 只绑定 primaryLanAddress 会导致连到其它网卡 IP 时无人监听。来源地址仍由 acceptLoop 校验。
         listener = runCatching {
             ServerSocket().apply {
                 reuseAddress = true
-                bind(InetSocketAddress(address, port), 8)
+                bind(InetSocketAddress(port), 8)
                 soTimeout = 400
             }
         }.recoverCatching { error ->
             if (error is java.net.BindException && port != 0) {
                 ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(address, 0), 8)
+                    bind(InetSocketAddress(0), 8)
                     soTimeout = 400
                 }
             } else throw error
@@ -109,7 +111,9 @@ class LanNode(
                 socket.close()
                 return false
             }
-            socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
+            // 握手阶段用较短超时：电视不在线/不回应时最多卡 CONNECT_TIMEOUT_MS，
+            // 不能拿长连接的 SOCKET_TIMEOUT_MS(20s) 等握手帧。
+            socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
             val hello = JSONObject()
                 .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                 .put("port", tcpPort).put("addr", address.hostAddress)
@@ -129,6 +133,8 @@ class LanNode(
                 onPairResult(false, device, reason)
                 return false
             }
+            // 握手通过后才切回长连接超时；此后由 PING/PONG 心跳保活。
+            socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
             val peer = LanProtocol.Device(
                 id = data.optString("id").ifBlank { device.id },
                 name = data.optString("name").ifBlank { device.name },

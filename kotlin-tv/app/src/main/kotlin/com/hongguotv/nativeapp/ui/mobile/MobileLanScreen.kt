@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -75,7 +76,44 @@ fun MobileLanScreen(
     val lanState by vm.lan.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var pinInput by remember { mutableStateOf("") }
+    var ipInput by remember { mutableStateOf("") }
+    var selectedDeviceId by remember { mutableStateOf<String?>(null) }
+    var localHint by remember { mutableStateOf("") }
     var danmakuInput by remember { mutableStateOf("") }
+    val lanDevices = lanState.devices.filter { it.role == LanProtocol.Role.TV }
+    val cleanPin = pinInput.filter { it.isDigit() }.take(6).takeIf { it.length == 6 }
+
+    fun tryConnectManual() {
+        val ip = ipInput.trim()
+        if (ip.isEmpty()) {
+            localHint = "请输入电视的局域网 IP，如 192.168.1.8"
+            return
+        }
+        if (!vm.lan.connectManual(ip, cleanPin)) {
+            localHint = "IP 格式不对，请输入局域网地址，如 192.168.1.8 或 192.168.1.8:9899"
+            return
+        }
+        localHint = ""
+    }
+
+    fun tryConnectWithPin() {
+        if (cleanPin == null) {
+            localHint = "请输入电视上显示的 6 位配对码"
+            return
+        }
+        if (ipInput.isNotBlank()) {
+            tryConnectManual()
+            return
+        }
+        val target = lanDevices.firstOrNull { it.id == selectedDeviceId }
+            ?: lanDevices.takeIf { it.size == 1 }?.firstOrNull()
+        if (target == null) {
+            localHint = "请先点选一台电视，或在上方输入电视 IP"
+            return
+        }
+        localHint = ""
+        vm.lan.connect(target, pin = cleanPin)
+    }
 
     Column(
         Modifier
@@ -103,7 +141,7 @@ fun MobileLanScreen(
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            lanState.connected?.name ?: "局域网直连",
+                            lanState.connected?.name ?: "未连接电视",
                             color = MobileColors.Ink,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
@@ -154,29 +192,38 @@ fun MobileLanScreen(
 
             // 发现到的电视
             LanSectionCard {
-                Text("附近的电视", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("附近的电视", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.weight(1f))
+                    LanSmallAction(Icons.Rounded.Refresh, "重新扫描") { vm.lan.restart() }
+                }
                 Spacer(Modifier.height(4.dp))
-                Text("同一 Wi-Fi 下自动发现，无需输入 IP", color = MobileColors.Muted, fontSize = 12.sp)
+                Text(
+                    "同一 Wi-Fi 下自动发现；电视需打开 App 并保持在前台。本机地址：${lanState.selfAddress.ifBlank { "获取中…" }}",
+                    color = MobileColors.Muted,
+                    fontSize = 12.sp,
+                )
                 Spacer(Modifier.height(10.dp))
-                val devices = lanState.devices.filter { it.role == LanProtocol.Role.TV }
-                if (devices.isEmpty()) {
+                if (lanDevices.isEmpty()) {
                     Text(
-                        "还没有发现电视… 请确认电视已打开「投播」通道",
+                        "还没有发现电视… 请确认两端连的是同一个 Wi-Fi，电视已打开 App 且未关掉本地网络；也可在下方直接输入电视 IP 连接。",
                         color = MobileColors.Muted,
                         fontSize = 12.5.sp,
                     )
                 } else {
-                    devices.forEach { device ->
+                    lanDevices.forEach { device ->
                         val isCurrent = lanState.connected?.id == device.id
+                        val isSelected = selectedDeviceId == device.id
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(if (isCurrent) MobileColors.SoftAccent else MobileColors.CanvasDeep)
-                                .border(1.dp, if (isCurrent) MobileColors.AccentBorder else MobileColors.Line, RoundedCornerShape(14.dp))
+                                .background(if (isCurrent || isSelected) MobileColors.SoftAccent else MobileColors.CanvasDeep)
+                                .border(1.dp, if (isCurrent || isSelected) MobileColors.AccentBorder else MobileColors.Line, RoundedCornerShape(14.dp))
                                 .clickable(enabled = !isCurrent) {
-                                    val pin = pinInput.takeIf { it.length == 6 }
-                                    vm.lan.connect(device, pin = pin)
+                                    selectedDeviceId = device.id
+                                    localHint = ""
+                                    vm.lan.connect(device, pin = cleanPin)
                                 }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -184,7 +231,7 @@ fun MobileLanScreen(
                             Icon(
                                 Icons.Rounded.Tv,
                                 contentDescription = null,
-                                tint = if (isCurrent) MobileColors.Accent else MobileColors.Ink,
+                                tint = if (isCurrent || isSelected) MobileColors.Accent else MobileColors.Ink,
                                 modifier = Modifier.size(22.dp),
                             )
                             Spacer(Modifier.width(10.dp))
@@ -203,24 +250,52 @@ fun MobileLanScreen(
                         Spacer(Modifier.height(8.dp))
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = pinInput,
-                    onValueChange = { pinInput = it.filter { c -> c.isDigit() }.take(6) },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("电视上的 6 位配对码（首次连接需要）", fontSize = 12.sp) },
-                    placeholder = { Text("输入电视显示的配对码", fontSize = 12.sp) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = lanTextFieldColors(),
-                )
+                Spacer(Modifier.height(6.dp))
+                Text("手动连接", color = MobileColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = ipInput,
+                        onValueChange = { ipInput = it.take(64) },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("电视 IP 或 IP:端口", fontSize = 12.sp) },
+                        placeholder = { Text("如 192.168.1.8", fontSize = 12.sp) },
+                        singleLine = true,
+                        // 用 Ascii 键盘：IP 需要小数点（以及可选的 :端口），Number 键盘常没有点号。
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = lanTextFieldColors(),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    LanConnectButton("直连") { tryConnectManual() }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it.filter { c -> c.isDigit() }.take(6) },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("电视上的 6 位配对码", fontSize = 12.sp) },
+                        placeholder = { Text("首次连接需要", fontSize = 12.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = lanTextFieldColors(),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    LanConnectButton("连接") { tryConnectWithPin() }
+                }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "配对成功后会自动记住这台电视，下次靠近即连，无需重复输入。",
+                    "首次连接请在电视上查看 6 位配对码，填好后点「连接」；已配对过的电视可免码直连，下次自动记住。",
                     color = MobileColors.Subtle,
                     fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
                 )
+                if (localHint.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(localHint, color = MobileColors.Gold, fontSize = 12.sp)
+                }
                 if (lanState.pairMessage.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(lanState.pairMessage, color = MobileColors.Accent, fontSize = 12.sp)
@@ -477,6 +552,21 @@ private fun LanSmallAction(icon: ImageVector, label: String, onClick: () -> Unit
         Icon(icon, contentDescription = null, tint = MobileColors.Accent, modifier = Modifier.size(17.dp))
         Spacer(Modifier.width(6.dp))
         Text(label, color = MobileColors.Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun LanConnectButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .height(56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MobileColors.Accent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = MobileColors.AccentText, fontSize = 13.sp, fontWeight = FontWeight.Bold)
     }
 }
 

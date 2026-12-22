@@ -36,15 +36,20 @@ class LanDiscovery(
 
     init {
         require(LanProtocol.isLanAddress(address, allowLoopback)) { "发现服务必须绑定局域网 IPv4" }
+        // 必须绑定通配地址 0.0.0.0:9898 才能收到发往广播地址（子网广播 / 255.255.255.255）的 UDP 包。
+        // 若绑定具体单播 IP，内核只投递目的地址等于该单播 IP 的包，广播心跳会被丢弃，
+        // 这正是「同一 Wi-Fi 却互相搜不到」的根因。
         socket = DatagramSocket(null).apply {
             reuseAddress = true
             broadcast = true
             soTimeout = 300
-            bind(InetSocketAddress(address, LanProtocol.DISCOVERY_PORT))
+            bind(InetSocketAddress(LanProtocol.DISCOVERY_PORT))
         }
-        val broadcast = LanProtocol.subnetBroadcast(address)
+        // 覆盖所有本机局域网网卡的子网广播 + 受限广播，避免多网卡（Wi-Fi / 网线）选错网段。
         targets = linkedSetOf<InetAddress>().apply {
-            if (broadcast != null) add(broadcast)
+            LanProtocol.localLanAddresses().forEach { addr ->
+                LanProtocol.subnetBroadcast(addr)?.let { add(it) }
+            }
             add(InetAddress.getByName("255.255.255.255"))
             if (allowLoopback) add(InetAddress.getByName("127.0.0.1"))
         }.toList()
@@ -113,7 +118,7 @@ class LanDiscovery(
             decoded.second,
             address = packet.address.hostAddress,
             seenAt = System.currentTimeMillis(),
-        ) ?: return
+        )?.copy(address = packet.address.hostAddress.orEmpty()) ?: return
         if (device.id == self.id) return
         if (device.tcpPort <= 0 || device.tcpPort > 65535) return
         val previous = devices[device.id]

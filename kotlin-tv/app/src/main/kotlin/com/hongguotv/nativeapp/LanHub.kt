@@ -17,6 +17,7 @@ import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -49,19 +50,28 @@ class LanHub private constructor(private val app: Context) {
     private val stateFlow = kotlinx.coroutines.flow.MutableStateFlow(LanState())
     val state: kotlinx.coroutines.flow.StateFlow<LanState> get() = stateFlow
 
+    // role 必须早于 deviceName 初始化：deviceName 缺省值调用 defaultName() 读取 role。
+    private val role: LanProtocol.Role = if (DeviceFormDetector.detect(app) == DeviceForm.TV) {
+        LanProtocol.Role.TV
+    } else LanProtocol.Role.PHONE
     private val deviceId: String = prefs.getString("deviceId", null) ?: UUID.randomUUID().toString().also {
         prefs.edit().putString("deviceId", it).apply()
     }
     private var deviceName: String = prefs.getString("deviceName", null) ?: defaultName()
-    private val role: LanProtocol.Role = if (DeviceFormDetector.detect(app) == DeviceForm.TV) {
-        LanProtocol.Role.TV
-    } else LanProtocol.Role.PHONE
 
     private var discovery: LanDiscovery? = null
     private var node: LanNode? = null
     private var started = false
     private val seq = AtomicLong(0L)
     private val transfers = ConcurrentHashMap<Long, Transfer>()
+    /**
+     * 主动建连统一放后台单线程串行执行：TCP connect + 握手读帧最坏可达数秒，
+     * 曾在主线程（reconnectTick / connect / 发现回调）执行，导致首页周期性卡死
+     * 而播放器音频线程独立继续出声。回调（onPairResult 等）由 LanHub 切回主线程。
+     */
+    private val connectExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hongguotv-lan-connect").apply { isDaemon = true }
+    }
     /** 保护接收文件流的写入与关闭跨线程互斥（读线程写块，主线程收尾/退后台）。 */
     private val fileLock = Any()
     private var currentPeer: LanProtocol.Device? = null
@@ -187,14 +197,52 @@ class LanHub private constructor(private val app: Context) {
         return pin
     }
 
-    /** 手机端向指定电视发起配对连接。 */
+    /** 手机端向指定电视发起配对连接（异步，不阻塞 UI 线程）。 */
     fun connect(device: LanProtocol.Device, pin: String? = null) {
-        val n = node ?: return
+        if (node == null) return
+        val cleanPin = pin?.filter { it.isDigit() }?.take(6)?.takeIf { it.length == 6 }
         val token = rememberedTv?.takeIf { it.id == device.id && it.address == device.address }?.token
         update { it.copy(pairMessage = "正在连接 ${device.name}…", pairingWith = device) }
-        val ok = n.connectTo(device, pin = pin, token = token)
-        if (!ok) {
-            update { it.copy(pairMessage = "连接失败，请确认电视已打开互动通道且配对码正确", pairingWith = device) }
+        scheduleConnect(device, pin = cleanPin, token = token)
+    }
+
+    /**
+     * 手动输入电视 IP 直连（广播发现受限时的兜底）。
+     * 支持 "192.168.1.8" 或 "192.168.1.8:9899"；严格校验站点本地 IPv4 字面量，不触发 DNS。
+     */
+    fun connectManual(host: String, pin: String? = null): Boolean {
+        val raw = host.trim().removePrefix("http://").removePrefix("https://")
+        val colon = raw.lastIndexOf(':')
+        val ip = if (colon >= 0 && raw.indexOf(':') == colon) raw.substring(0, colon) else raw
+        val port = if (colon >= 0 && raw.indexOf(':') == colon) raw.substring(colon + 1).toIntOrNull() ?: return false
+        else LanProtocol.DEFAULT_TCP_PORT
+        if (port !in 1..65535 || LanProtocol.parseLanIpv4(ip) == null) return false
+        val device = LanProtocol.Device(
+            id = "manual-$ip:$port",
+            name = "电视 $ip",
+            role = LanProtocol.Role.TV,
+            tcpPort = port,
+            address = ip,
+        )
+        connect(device, pin = pin)
+        return true
+    }
+
+    /** 后台串行建连；失败原因由 LanNode 的 onPairResult 回调统一给出（切主线程）。 */
+    private fun scheduleConnect(device: LanProtocol.Device, pin: String? = null, token: String? = null) {
+        if (!started) return
+        connectExecutor.execute {
+            if (!started || node == null) return@execute
+            val ok = runCatching { node?.connectTo(device, pin = pin, token = token) }.getOrDefault(false) == true
+            if (!ok) {
+                main.post {
+                    update { st ->
+                        if (st.pairMessage.startsWith("正在连接")) {
+                            st.copy(pairMessage = "连接失败，请确认电视已打开互动通道且配对码正确", pairingWith = null)
+                        } else st.copy(pairingWith = null)
+                    }
+                }
+            }
         }
     }
 
@@ -488,41 +536,46 @@ class LanHub private constructor(private val app: Context) {
 
     private fun onPeersChanged(peers: List<LanProtocol.Device>) {
         val others = peers.filter { it.role != role }
-        update { it.copy(devices = others) }
+        main.post { update { it.copy(devices = others) } }
     }
 
     private fun onPairResult(ok: Boolean, peer: LanProtocol.Device?, info: String) {
-        if (ok && peer != null) {
-            if (role == LanProtocol.Role.TV) {
-                prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
-                node?.trustDevice(peer.id)
-                update { it.copy(pairMessage = "已与 ${peer.name} 配对", pin = "") }
+        // 回调来自 socket 读线程/握手线程，状态与 toast 统一切主线程。
+        main.post {
+            if (ok && peer != null) {
+                if (role == LanProtocol.Role.TV) {
+                    prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
+                    node?.trustDevice(peer.id)
+                    update { it.copy(pairMessage = "已与 ${peer.name} 配对", pin = "") }
+                } else {
+                    rememberedTv = RememberedTv(peer.id, peer.name, peer.address, peer.tcpPort, info)
+                    prefs.edit()
+                        .putString("tvId", peer.id).putString("tvName", peer.name)
+                        .putString("tvAddr", peer.address).putInt("tvPort", peer.tcpPort)
+                        .putString("tvToken", info).apply()
+                    update { it.copy(pairMessage = "已与 ${peer.name} 配对", pairingWith = null) }
+                }
+                currentPeer = peer
+                update { it.copy(connected = peer) }
+                hooks?.toast("已连接 ${peer.name}")
+                // 首次同步统一由 onStateChanged 触发，避免这里重复发一轮。
             } else {
-                rememberedTv = RememberedTv(peer.id, peer.name, peer.address, peer.tcpPort, info)
-                prefs.edit()
-                    .putString("tvId", peer.id).putString("tvName", peer.name)
-                    .putString("tvAddr", peer.address).putInt("tvPort", peer.tcpPort)
-                    .putString("tvToken", info).apply()
-                update { it.copy(pairMessage = "已与 ${peer.name} 配对", pairingWith = null) }
+                update { it.copy(pairMessage = info.ifBlank { "配对失败" }, pairingWith = null) }
             }
-            currentPeer = peer
-            update { it.copy(connected = peer) }
-            hooks?.toast("已连接 ${peer.name}")
-            // 首次同步统一由 onStateChanged 触发，避免这里重复发一轮。
-        } else {
-            update { it.copy(pairMessage = info.ifBlank { "配对失败" }) }
         }
     }
 
     private fun onStateChanged(connected: Boolean, peer: LanProtocol.Device?) {
-        if (connected) {
-            currentPeer = peer
-            update { it.copy(connected = peer, pairMessage = "") }
-            main.post { syncNow() }
-        } else {
-            currentPeer = null
-            watchPartyState = LanModels.WatchParty()
-            update { it.copy(connected = null, remotePlayback = null, homeResume = null, watchParty = false, watchPartyHost = false) }
+        main.post {
+            if (connected) {
+                currentPeer = peer
+                update { it.copy(connected = peer, pairMessage = "") }
+                syncNow()
+            } else {
+                currentPeer = null
+                watchPartyState = LanModels.WatchParty()
+                update { it.copy(connected = null, remotePlayback = null, homeResume = null, watchParty = false, watchPartyHost = false) }
+            }
         }
     }
 
@@ -539,7 +592,7 @@ class LanHub private constructor(private val app: Context) {
         if (role != LanProtocol.Role.PHONE || currentPeer != null) return
         val target = rememberedTv ?: return
         val found = devices.firstOrNull { it.id == target.id && it.address == target.address } ?: return
-        node?.connectTo(found.copy(tcpPort = target.port), token = target.token)
+        scheduleConnect(found.copy(tcpPort = target.port), token = target.token)
     }
 
     private val reportTick = object : Runnable {
@@ -572,7 +625,7 @@ class LanHub private constructor(private val app: Context) {
                 val target = rememberedTv
                 val found = stateFlow.value.devices.firstOrNull { target != null && it.id == target.id }
                 if (found != null && target != null) {
-                    node?.connectTo(found.copy(tcpPort = target.port), token = target.token)
+                    scheduleConnect(found.copy(tcpPort = target.port), token = target.token)
                 }
             }
             main.postDelayed(this, RECONNECT_INTERVAL_MS)
