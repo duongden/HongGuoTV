@@ -156,8 +156,8 @@ private fun LanCopy(
         }
         Spacer(Modifier.height(d(20)))
         // 已连接设备
-        if (lan.connected != null) {
-            val peer = lan.connected!!
+        val peer = lan.connected
+        if (peer != null) {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(d(16)))

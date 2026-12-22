@@ -512,7 +512,7 @@ class LanHub private constructor(private val app: Context) {
                         temp.length() == t.expectedSize && declaredBytes == t.expectedSize
                     val shaOk = declaredSha == null || (temp != null && LanProtocol.sha256Hex(temp).equals(declaredSha, true))
                     val incomingDir = hooks?.incomingDir()
-                    if (sizeOk && shaOk && temp != null && incomingDir != null) {
+                    if (sizeOk && shaOk && incomingDir != null) {
                         val target = File(incomingDir, t.name)
                         val final = if (target.exists()) File(target.parentFile, "${target.nameWithoutExtension}-${System.currentTimeMillis()}.${target.extension}") else target
                         if (temp.renameTo(final)) {
