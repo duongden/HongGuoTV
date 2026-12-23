@@ -26,13 +26,12 @@ class LanKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Android 8+ 硬性要求：startForegroundService() 后必须在数秒内调用 startForeground()，
-        // 否则系统直接抛出 ForegroundServiceDidNotStartInTimeException 杀掉主进程。
-        // 因此无论此刻业务上是否还需要保活，都必须先无条件把服务置为前台，再决定是否立刻自停。
+        // 否则系统抛出 ForegroundServiceDidNotStartInTimeException 杀掉主进程。
+        // 因此无论本次是否需要保活，都必须先无条件置为前台，再按需撤掉通知。
         val promoted = promoteToForeground()
-        // 系统重建服务或启动竞态期间已无连接/传输时，先置前台再自停，避免空挂通知。
-        val stillNeeded = runCatching { LanHub.get(this).hasActiveLanLink() }.getOrDefault(false)
-        if (!promoted || !stillNeeded) {
-            onStartFailed()
+        val need = intent?.getBooleanExtra(EXTRA_NEED, false) == true
+        if (!promoted || !need) {
+            if (!promoted) onStartFailed()
             if (promoted) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -41,14 +40,17 @@ class LanKeepAliveService : Service() {
                     stopForeground(true)
                 }
             }
-            stopSelf()
+            // 不调用 stopSelf()：后台断连/重连抖动时 stopSelf ↔ startForegroundService 会与
+            // ServiceRecord 的 stopping 状态竞态，下一次 startForegroundService 复用旧记录却
+            // 不派发 onStartCommand，最终仍触发 DidNotStartInTime。保留轻量空壳服务，
+            // 下次拉起必然走 onStartCommand 并立刻 startForeground。
         }
         return START_NOT_STICKY
     }
 
     /** 尽最大努力完成 startForeground；通知构建或前台类型异常时逐级降级，绝不跳过这一步。 */
     private fun promoteToForeground(): Boolean {
-        ensureChannel()
+        ensureChannel(this)
         val notification = runCatching { buildNotification() }.getOrNull() ?: minimalNotification() ?: return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             if (runCatching {
@@ -116,51 +118,57 @@ class LanKeepAliveService : Service() {
             .build()
     }
 
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "局域网互联保活",
-            NotificationManager.IMPORTANCE_MIN,
-        ).apply {
-            description = "手机切后台时保持与电视的连接，用于视频流转、副屏播控与文件传送"
-            setShowBadge(false)
-        }
-        manager.createNotificationChannel(channel)
-    }
-
     companion object {
         private const val CHANNEL_ID = "hongguotv_lan_keepalive"
         private const val NOTIFICATION_ID = 4802
+        private const val EXTRA_NEED = "need_foreground"
 
-        @Volatile private var active = false
-
-        /** 服务内部启动失败或自停时复位静态状态，允许后续连接/传输变化时重新拉起。 */
-        fun onStartFailed() {
-            active = false
+        private fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "局域网互联保活",
+                NotificationManager.IMPORTANCE_MIN,
+            ).apply {
+                description = "手机切后台时保持与电视的连接，用于视频流转、副屏播控与文件传送"
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
         }
 
-        /** 由 LanHub 统一驱动，只需要在后台保持连接/传输时存活。 */
+        @Volatile private var active = false
+        /** 系统回收服务后短暂避开 stopping 窗口，防止立刻重拉复用旧 ServiceRecord。 */
+        @Volatile private var lastStopAt = 0L
+
+        /** 服务内部启动失败或被系统回收时复位静态状态，允许后续连接/传输变化时重新拉起。 */
+        fun onStartFailed() {
+            active = false
+            lastStopAt = System.currentTimeMillis()
+        }
+
+        /** 由 LanHub 统一驱动：只切换前台/非前台，不再 stopService，消除服务 stopping 竞态。 */
         fun sync(context: Context, need: Boolean) {
             if (need == active) return
+            if (need && System.currentTimeMillis() - lastStopAt < 1_000L) return
             val app = context.applicationContext
-            // 拉起前复核活跃链路，避免「刚决定启动、业务已断开」造成服务起来即自停。
+            // 拉起前复核活跃链路，避免「刚决定启动、业务已断开」的无谓拉起。
             if (need && !runCatching { LanHub.get(app).hasActiveLanLink() }.getOrDefault(false)) return
             active = need
-            val intent = Intent(app, LanKeepAliveService::class.java)
+            // 提前创建通知渠道，缩短 onStartCommand 在主线程上到 startForeground 的关键路径。
+            runCatching { ensureChannel(app) }
+            val intent = Intent(app, LanKeepAliveService::class.java).putExtra(EXTRA_NEED, need)
             runCatching {
-                if (need) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        app.startForegroundService(intent)
-                    } else {
-                        app.startService(intent)
-                    }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    app.startForegroundService(intent)
                 } else {
-                    app.stopService(intent)
+                    app.startService(intent)
                 }
-            }.onFailure { active = !need }
+            }.onFailure { e ->
+                active = !need
+                android.util.Log.w("LanKeepAliveService", "sync need=$need failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 }
