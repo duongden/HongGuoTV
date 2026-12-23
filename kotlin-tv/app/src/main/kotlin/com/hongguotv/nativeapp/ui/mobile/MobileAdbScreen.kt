@@ -132,7 +132,9 @@ fun MobileAdbScreen(onBack: () -> Unit) {
                     port = "5555"
                     localError = ""
                 }
-                found.isEmpty() -> scanMessage = "未发现开启无线调试的电视，请检查电视 ADB 开关与端口（Android 11+ 无线调试端口随机，可手动填写）"
+                found.isEmpty() -> scanMessage =
+                    "未发现开启无线调试的电视，请检查电视 ADB 开关与端口（Android 11+ 无线调试端口随机，可手动填写）" +
+                        AdbLink.lastScanSummary.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
             }
         }
     }

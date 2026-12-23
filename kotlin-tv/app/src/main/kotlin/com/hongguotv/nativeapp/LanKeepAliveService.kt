@@ -25,29 +25,53 @@ import com.hongguotv.nativeapp.ui.ComposeActivity
 class LanKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 系统重建服务时若已无连接/传输，立刻自停并复位 active，避免空挂通知或卡死重试。
-        if (!LanHub.get(this).hasActiveLanLink()) {
+        // Android 8+ 硬性要求：startForegroundService() 后必须在数秒内调用 startForeground()，
+        // 否则系统直接抛出 ForegroundServiceDidNotStartInTimeException 杀掉主进程。
+        // 因此无论此刻业务上是否还需要保活，都必须先无条件把服务置为前台，再决定是否立刻自停。
+        val promoted = promoteToForeground()
+        // 系统重建服务或启动竞态期间已无连接/传输时，先置前台再自停，避免空挂通知。
+        val stillNeeded = runCatching { LanHub.get(this).hasActiveLanLink() }.getOrDefault(false)
+        if (!promoted || !stillNeeded) {
             onStartFailed()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        ensureChannel()
-        val notification = buildNotification()
-        val ok = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-            } else {
-                @Suppress("DEPRECATION")
-                startForeground(NOTIFICATION_ID, notification)
+            if (promoted) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
             }
-        }.isSuccess
-        if (!ok) {
-            onStartFailed()
             stopSelf()
-            return START_NOT_STICKY
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
+
+    /** 尽最大努力完成 startForeground；通知构建或前台类型异常时逐级降级，绝不跳过这一步。 */
+    private fun promoteToForeground(): Boolean {
+        ensureChannel()
+        val notification = runCatching { buildNotification() }.getOrNull() ?: minimalNotification() ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (runCatching {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            }.isSuccess) return true
+        }
+        return runCatching {
+            @Suppress("DEPRECATION")
+            startForeground(NOTIFICATION_ID, notification)
+        }.isSuccess
+    }
+
+    private fun minimalNotification(): Notification? = runCatching {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        builder.setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("红果TV 局域网互联")
+            .build()
+    }.getOrNull()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,10 +92,12 @@ class LanKeepAliveService : Service() {
         val launchIntent = Intent(this, ComposeActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val contentPending = PendingIntent.getActivity(
-            this, 0, launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val contentPending = runCatching {
+            PendingIntent.getActivity(
+                this, 0, launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }.getOrNull()
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -82,7 +108,7 @@ class LanKeepAliveService : Service() {
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("红果TV 局域网互联")
             .setContentText("与电视保持连接，切后台不掉线")
-            .setContentIntent(contentPending)
+            .apply { if (contentPending != null) setContentIntent(contentPending) }
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
@@ -119,8 +145,10 @@ class LanKeepAliveService : Service() {
         /** 由 LanHub 统一驱动，只需要在后台保持连接/传输时存活。 */
         fun sync(context: Context, need: Boolean) {
             if (need == active) return
-            active = need
             val app = context.applicationContext
+            // 拉起前复核活跃链路，避免「刚决定启动、业务已断开」造成服务起来即自停。
+            if (need && !runCatching { LanHub.get(app).hasActiveLanLink() }.getOrDefault(false)) return
+            active = need
             val intent = Intent(app, LanKeepAliveService::class.java)
             runCatching {
                 if (need) {

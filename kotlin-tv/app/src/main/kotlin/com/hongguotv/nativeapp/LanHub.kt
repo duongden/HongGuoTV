@@ -53,7 +53,12 @@ class LanHub private constructor(private val app: Context) {
         fun applyCommand(command: LanModels.Command)
         fun acceptHandoff(playback: LanModels.Playback)
         fun showRemoteDanmaku(danmaku: LanModels.Danmaku)
-        fun buildSyncPayload(): JSONObject
+        /** 本地资料库是否已异步加载完成；未就绪时不可读写收藏/历史。 */
+        fun isLibraryReady(): Boolean = true
+        /** 库就绪后执行（已就绪则立即执行，加载中则排队到加载完成回调）。 */
+        fun runWhenLibraryReady(block: () -> Unit) = block()
+        /** 构建本机同步包；库未就绪时返回 null，由 [LanHub] 等就绪后补发。 */
+        fun buildSyncPayload(): JSONObject?
         fun applySyncPayload(data: JSONObject): String
         /** 接收过程中的临时落盘目录（应用私有 cache），校验通过后由 [publishIncomingFile] 发布到公共下载目录。 */
         fun incomingTempDir(): File
@@ -125,6 +130,9 @@ class LanHub private constructor(private val app: Context) {
     private var lastRemotePlayStateAt = 0L
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
+    /** 同步发送失败后的静默重试任务，避免首包撞上握手窗口就长期挂「发送失败」。 */
+    @Volatile private var syncRetryRunnable: Runnable? = null
+    private var syncRetryAttempts = 0
     /** 手机端发出视频流转后在等的电视回执；收到 ACK 或超时才结算，杜绝「假成功」。 */
     private var pendingHandoff: PendingHandoff? = null
     private data class PendingHandoff(
@@ -196,6 +204,8 @@ class LanHub private constructor(private val app: Context) {
         private const val KEY_AUTO_FLOW_RECENT_LAST = "auto_flow_recent_last"
         /** 连上后等电视第一条心跳的最长时间；超时按「电视未播放」处理。 */
         private const val AUTO_FLOW_RECENT_SETTLE_MS = 1_800L
+        private const val SYNC_SEND_FAILED = "同步发送失败，请检查连接"
+        private const val SYNC_RETRY_MAX = 2
     }
 
     private fun defaultName(): String = when (role) {
@@ -216,7 +226,13 @@ class LanHub private constructor(private val app: Context) {
             currentPeer = alive
             if (cur?.id != alive.id) {
                 val wasNull = cur == null
-                update { it.copy(connected = alive, pairMessage = "") }
+                update { st ->
+                    st.copy(
+                        connected = alive,
+                        pairMessage = "",
+                        syncStatus = if (st.syncStatus == SYNC_SEND_FAILED) "" else st.syncStatus,
+                    )
+                }
                 logLan("reconcile -> connected id=${alive.id} name=${alive.name} (was=${cur?.id ?: "null"})")
                 if (wasNull) hooks?.toast("已连接 ${alive.name}")
             }
@@ -703,7 +719,15 @@ class LanHub private constructor(private val app: Context) {
         pendingHandoff = null
         clearTransferStatusRunnable?.let { main.removeCallbacks(it) }
         clearTransferStatusRunnable = null
-        update { st -> if (st.transferStatus.isNotBlank()) st.copy(transferStatus = "") else st }
+        syncRetryRunnable?.let { main.removeCallbacks(it) }
+        syncRetryRunnable = null
+        syncRetryAttempts = 0
+        update { st ->
+            var next = st
+            if (st.transferStatus.isNotBlank()) next = next.copy(transferStatus = "")
+            if (st.syncStatus == SYNC_SEND_FAILED) next = next.copy(syncStatus = "")
+            next
+        }
         cancelAutoFlowRecentFallback()
         lastRemotePlayStateAt = 0L
     }
@@ -786,12 +810,54 @@ class LanHub private constructor(private val app: Context) {
         if (!manual && now - lastSyncRequestAt < SYNC_MIN_INTERVAL_MS) return
         lastSyncRequestAt = now
         if (manual) lastAutoSyncAt = now
-        val payload = hooks?.buildSyncPayload() ?: return
+        syncRetryAttempts = 0
+        sendSync(peer, manual)
+    }
+
+    /** 同步发送成功后清掉旧的失败提示，避免错误文案长期挂在连接面板。 */
+    private fun clearSyncSendFailure() {
+        update { st -> if (st.syncStatus == SYNC_SEND_FAILED) st.copy(syncStatus = "") else st }
+    }
+
+    private fun scheduleSyncRetry(peer: LanProtocol.Device, manual: Boolean) {
+        if (syncRetryAttempts >= SYNC_RETRY_MAX || (!LanPrefs.autoSync && !manual)) return
+        syncRetryRunnable?.let { main.removeCallbacks(it) }
+        syncRetryAttempts++
+        val runnable = Runnable {
+            syncRetryRunnable = null
+            if (started && currentPeer?.id == peer.id && node?.hasReadyPeer(peer.id) == true) {
+                sendSync(peer, manual)
+            }
+        }
+        syncRetryRunnable = runnable
+        main.postDelayed(runnable, 1_500L * syncRetryAttempts)
+    }
+
+    private fun sendSync(peer: LanProtocol.Device, manual: Boolean) {
+        // 会话尚未完成加密握手或刚关闭时静默跳过，由重试/下一轮 tick 补发，
+        // 不再把建连瞬间误判成「同步发送失败，请检查连接」。
+        if (node?.hasReadyPeer(peer.id) != true) {
+            scheduleSyncRetry(peer, manual)
+            return
+        }
+        // Library 是异步加载的：冷启动期间连上电视时 index 可能为 null，
+        // 此时直接构建同步包会抛 "Load the local library before accessing it" 杀主线程。
+        // 库就绪后自动补发，既不崩溃也不丢首次同步。
+        val payload = runCatching { hooks?.buildSyncPayload() }.getOrNull()
+        if (payload == null) {
+            hooks?.runWhenLibraryReady {
+                if (started && currentPeer?.id == peer.id && node?.hasReadyPeer(peer.id) == true) {
+                    sendSync(peer, manual)
+                }
+            }
+            return
+        }
         // 单帧上限 512KB；收藏/历史/观看流水较多的设备整包会超限，必须按条目分片，
         // 否则连接成功后首次自动同步就会失败（旧实现还会把会话直接关掉）。
         val parts = com.hongguotv.core.LanSyncChunker.split(payload)
         val syncId = UUID.randomUUID().toString()
         var failed = false
+        var oversized = false
         if (parts.size == 1) {
             failed = node?.send(peer.id, LanProtocol.Type.SYNC_DATA, parts[0]) != true
         } else {
@@ -801,15 +867,26 @@ class LanHub private constructor(private val app: Context) {
                     .put("seq", index)
                     .put("total", parts.size)
                     .put("part", part)
+                if (wrapper.toString().toByteArray(Charsets.UTF_8).size > LanProtocol.MAX_JSON_BYTES) {
+                    oversized = true
+                    return@forEachIndexed
+                }
                 if (node?.send(peer.id, LanProtocol.Type.SYNC_DATA, wrapper) != true) failed = true
             }
         }
         if (parts.size > 1) {
             android.util.Log.i("LanHub", "sync split into ${parts.size} chunks")
         }
+        if (oversized) {
+            android.util.Log.w("LanHub", "sync chunk oversized, skip (peer=${peer.name})")
+            return
+        }
         if (failed) {
             android.util.Log.w("LanHub", "sync send failed (peer=${peer.name}, chunks=${parts.size})")
-            update { it.copy(syncStatus = "同步发送失败，请检查连接") }
+            update { it.copy(syncStatus = SYNC_SEND_FAILED) }
+            scheduleSyncRetry(peer, manual)
+        } else {
+            clearSyncSendFailure()
         }
     }
 
@@ -1107,16 +1184,27 @@ class LanHub private constructor(private val app: Context) {
 
     private fun applyRemoteSync(data: JSONObject) {
         // 合并可能涉及数千条收藏/历史/观看时长，放后台线程，避免卡 UI。
-        Thread({
-            val summary = runCatching { hooks?.applySyncPayload(data) }.getOrDefault(null)
-            lastSyncAt = System.currentTimeMillis()
-            if (!summary.isNullOrBlank()) {
-                main.post {
-                    update { st -> st.copy(syncStatus = summary.orEmpty()) }
-                    hooks?.toast(summary.orEmpty())
+        val run = {
+            Thread({
+                val summary = runCatching { hooks?.applySyncPayload(data) }.getOrDefault(null)
+                lastSyncAt = System.currentTimeMillis()
+                if (!summary.isNullOrBlank()) {
+                    main.post {
+                        update { st -> st.copy(syncStatus = summary.orEmpty()) }
+                        hooks?.toast(summary.orEmpty())
+                    }
                 }
+            }, "hongguotv-lan-sync").apply { isDaemon = true; start() }
+        }
+        // 库未加载时用空本地库合并会在加载完成后被磁盘快照覆盖，导致远端数据丢失；
+        // 等库就绪后再合并。
+        if (hooks?.isLibraryReady() == true) {
+            run()
+        } else {
+            main.post {
+                hooks?.runWhenLibraryReady { if (started) run() }
             }
-        }, "hongguotv-lan-sync").apply { isDaemon = true; start() }
+        }
     }
 
     private fun onFileChunk(chunk: LanProtocol.FileChunk, peer: LanProtocol.Device) {
@@ -1187,6 +1275,7 @@ class LanHub private constructor(private val app: Context) {
 
     private fun onStateChanged(connected: Boolean, peer: LanProtocol.Device?) {
         main.post {
+            try {
             val aliveList = node?.connectedPeers?.filter { it.role != role }?.map { it.id } ?: emptyList()
             logLan("onStateChanged connected=$connected peer=${peer?.id ?: "null"} alive=$aliveList stateConn=${stateFlow.value.connected?.id ?: "null"}")
             if (connected && peer != null) {
@@ -1195,7 +1284,13 @@ class LanHub private constructor(private val app: Context) {
                 currentPeer = peer
                 syncTransferLocks()
                 val wasConnected = !switched
-                update { it.copy(connected = peer, pairMessage = "") }
+                update { st ->
+                    st.copy(
+                        connected = peer,
+                        pairMessage = "",
+                        syncStatus = if (st.syncStatus == SYNC_SEND_FAILED) "" else st.syncStatus,
+                    )
+                }
                 if (!wasConnected) hooks?.toast("已连接 ${peer.name}")
                 // 连接建立瞬间立刻对齐播放状态：此前手机端 remotePlayback 只能等电视端
                 // 1.5s 周期心跳单向推送，若此刻电视会话尚未注册或状态包刚好错过，
@@ -1237,6 +1332,10 @@ class LanHub private constructor(private val app: Context) {
                     return@post
                 }
                 handlePeerLost(notify = true)
+            }
+            } catch (t: Throwable) {
+                // 业务 hooks（如异步加载中的本地库）偶发异常不得杀掉主线程。
+                logLan("onStateChanged error: ${t.javaClass.simpleName}: ${t.message}")
             }
         }
     }

@@ -2950,6 +2950,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 livePlayer().takeIf { activePlayerExplicit }?.let(::playbackOf)
 
             override fun recentPlayback(): com.hongguotv.core.LanModels.Playback? {
+                if (!library.isLoaded) return null
                 // 快照的剧若仍在历史里就优先用它（首页 feed 新写的记录不会顶掉它）；
                 // 若已被用户移出历史，再回退到实时历史第一条。
                 val snapshot = startupRecentPlayback
@@ -3031,7 +3032,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun acceptHandoff(playback: com.hongguotv.core.LanModels.Playback) {
-                val seed = library.favorites().firstOrNull { it.id == playback.seriesId }
+                val seed = (if (library.isLoaded) library.favorites().firstOrNull { it.id == playback.seriesId } else null)
                     ?: com.hongguotv.core.Series(
                         id = playback.seriesId,
                         title = playback.title.ifBlank { "正在投播的剧" },
@@ -3079,7 +3080,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
 
-            override fun buildSyncPayload(): JSONObject = JSONObject().apply {
+            override fun isLibraryReady(): Boolean = library.isLoaded
+
+            override fun runWhenLibraryReady(block: () -> Unit) {
+                if (library.isLoaded) block()
+                else runCatching { library.loadAsync(onReady = block) }
+            }
+
+            override fun buildSyncPayload(): JSONObject? {
+                // Library 异步加载完成前 index 为 null，直接读 favorites/history 会抛
+                // "Load the local library before accessing it"；返回 null 让 LanHub 等就绪后补发。
+                if (!library.isLoaded) return null
+                return JSONObject().apply {
                 val favorites = library.favorites()
                 val history = library.history().map { p ->
                     com.hongguotv.core.BackupProgress(
@@ -3117,6 +3129,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         titles.put(p.series.id, org.json.JSONArray().put(p.series.title).put(p.series.cover).put(p.series.contentType.storedValue))
                     }
                     put("titles", titles)
+                }
                 }
             }
 
@@ -3179,7 +3192,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) block()
                     else runBlocking(Dispatchers.Main) { block() }
                 }
+                var libraryReady = false
                 onMain {
+                    if (!library.isLoaded) return@onMain
+                    libraryReady = true
                     val mergedFav = com.hongguotv.core.LanModels.SyncMerge.favorites(library.favorites(), remoteFav)
                     val localHist = library.history().map { p ->
                         com.hongguotv.core.BackupProgress(
@@ -3200,6 +3216,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         syncWatchHistoryDeferred()
                     }
                 }
+                if (!libraryReady) return ""
                 val changes = listOfNotNull(
                     if (remoteFav.isNotEmpty()) "收藏 ${remoteFav.size} 部" else null,
                     if (remoteHist.isNotEmpty()) "历史 ${remoteHist.size} 条" else null,

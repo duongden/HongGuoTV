@@ -295,6 +295,9 @@ class LanNode(
         }
     }
 
+    /** 对端会话是否已完成加密握手且仍存活，可用于避免连接瞬间误判「发送失败」。 */
+    fun hasReadyPeer(peerId: String): Boolean = peers[peerId]?.isReady == true
+
     /** 向指定对端发送 JSON 控制消息。 */
     fun send(peerId: String, type: LanProtocol.Type, data: JSONObject = JSONObject()): Boolean =
         peers[peerId]?.send(type, data) ?: false
@@ -529,6 +532,7 @@ class LanNode(
         /** 握手完成后建立，负责本会话全部业务帧的 AES-256-GCM 加解密。 */
         @Volatile var cipher: LanFrameCipher? = null
         private val closed = AtomicBoolean(false)
+        val isReady: Boolean get() = !closed.get() && cipher != null
 
         fun send(type: LanProtocol.Type, data: JSONObject): Boolean {
             if (closed.get() || cipher == null) return false
