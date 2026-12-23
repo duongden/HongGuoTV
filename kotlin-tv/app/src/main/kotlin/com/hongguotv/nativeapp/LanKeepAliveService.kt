@@ -25,8 +25,9 @@ import com.hongguotv.nativeapp.ui.ComposeActivity
 class LanKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 系统重建服务时若已无连接/传输，立刻自停，避免空挂通知。
+        // 系统重建服务时若已无连接/传输，立刻自停并复位 active，避免空挂通知或卡死重试。
         if (!LanHub.get(this).hasActiveLanLink()) {
+            onStartFailed()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -41,6 +42,7 @@ class LanKeepAliveService : Service() {
             }
         }.isSuccess
         if (!ok) {
+            onStartFailed()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -105,6 +107,11 @@ class LanKeepAliveService : Service() {
         private const val NOTIFICATION_ID = 4802
 
         @Volatile private var active = false
+
+        /** 服务内部启动失败或自停时复位静态状态，允许后续连接/传输变化时重新拉起。 */
+        fun onStartFailed() {
+            active = false
+        }
 
         /** 由 LanHub 统一驱动，只需要在后台保持连接/传输时存活。 */
         fun sync(context: Context, need: Boolean) {

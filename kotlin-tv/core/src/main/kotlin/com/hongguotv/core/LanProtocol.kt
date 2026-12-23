@@ -27,9 +27,12 @@ import java.util.Locale
  */
 object LanProtocol {
     const val MAGIC = 0x48474C4E // "HGLN"
-    const val VERSION = 1
+    /** 协议版本 2：双向认证 + AES-256-GCM 帧加密，不与明文旧包互通。 */
+    const val VERSION = 2
     const val FLAG_JSON = 0
     const val FLAG_FILE_CHUNK = 1
+    /** 帧 flags 最高位置 1 表示 payload 为 AES-256-GCM 密文（nonce + ciphertext + tag）。 */
+    const val FLAG_ENCRYPTED = 0x80
     /** 控制消息最大 512 KB；文件块最大 64 KB（含 12 字节头）。 */
     const val MAX_JSON_BYTES = 512 * 1024
     const val MAX_CHUNK_BYTES = 64 * 1024
@@ -165,7 +168,10 @@ object LanProtocol {
 
     @Throws(IOException::class)
     fun writeFrame(out: OutputStream, flags: Int, payload: ByteArray) {
-        val max = if (flags == FLAG_JSON) MAX_JSON_BYTES else MAX_CHUNK_BYTES
+        val baseFlags = flags and FLAG_ENCRYPTED.inv()
+        val encrypted = (flags and FLAG_ENCRYPTED) != 0
+        val max = (if (baseFlags == FLAG_JSON) MAX_JSON_BYTES else MAX_CHUNK_BYTES) +
+            if (encrypted) LanCrypto.OVERHEAD else 0
         if (payload.size > max) throw IOException("帧过大: ${payload.size}")
         val header = ByteArrayOutputStream(9)
         DataOutputStream(header).use {
@@ -190,13 +196,22 @@ object LanProtocol {
         val magic = hdr.readInt()
         if (magic != MAGIC) throw IOException("非法帧魔数")
         val flags = hdr.readUnsignedByte()
-        if (flags != FLAG_JSON && flags != FLAG_FILE_CHUNK) throw IOException("非法帧类型")
+        val baseFlags = flags and FLAG_ENCRYPTED.inv()
+        val encrypted = (flags and FLAG_ENCRYPTED) != 0
+        if (baseFlags != FLAG_JSON && baseFlags != FLAG_FILE_CHUNK) throw IOException("非法帧类型")
         val length = hdr.readInt()
-        val max = if (flags == FLAG_JSON) MAX_JSON_BYTES else MAX_CHUNK_BYTES
+        val max = (if (baseFlags == FLAG_JSON) MAX_JSON_BYTES else MAX_CHUNK_BYTES) +
+            if (encrypted) LanCrypto.OVERHEAD else 0
         if (length <= 0 || length > max) throw IOException("非法帧长度: $length")
         val payload = ByteArray(length)
         data.readFully(payload)
         return flags to payload
+    }
+
+    /** 明文帧发送；握手完成后所有业务帧必须经 [LanFrameCipher] 加密。 */
+    @Throws(IOException::class)
+    fun sendPlainJson(out: OutputStream, type: Type, data: JSONObject) {
+        writeFrame(out, FLAG_JSON, envelope(type, data).toString().toByteArray(Charsets.UTF_8))
     }
 
     /** 构造文件块 payload：transferId(8) + seq(4) + data。 */
@@ -260,12 +275,6 @@ object LanProtocol {
                 )
             }
         }
-    }
-
-    /** 统一发送 JSON 控制消息（线程安全，写锁保护帧原子性）。 */
-    fun sendJson(out: OutputStream, type: Type, data: JSONObject) {
-        val payload = envelope(type, data).toString().toByteArray(Charsets.UTF_8)
-        writeFrame(out, FLAG_JSON, payload)
     }
 
     /** 把字节数组编码为小写十六进制（SHA-256 摘要）。 */

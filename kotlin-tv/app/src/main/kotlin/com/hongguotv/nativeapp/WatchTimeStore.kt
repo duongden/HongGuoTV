@@ -21,7 +21,8 @@ import java.time.ZoneId
 class WatchTimeStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("native-watch-time-v1", Context.MODE_PRIVATE)
-    private val zone: ZoneId = ZoneId.of("Asia/Shanghai")
+    /** 按设备当前时区划分自然日与小时分布，海外设备与当地时间一致。 */
+    private val zone: ZoneId = ZoneId.systemDefault()
     /** 仅由 [lock] 保护：load() 必须读到完整数据后才置 true。 */
     private var loaded = false
     /** 上次落盘的 elapsedRealtime；用于心跳高频累加时的写盘节流。 */

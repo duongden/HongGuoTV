@@ -27,7 +27,10 @@ import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import java.util.zip.CRC32
 
 /**
  * 正式 ADB 直连通道：面向「任意已开启无线调试/ADB 的 Android TV」。
@@ -187,7 +190,9 @@ object AdbLink {
                         runCatching {
                             Socket().use { socket ->
                                 socket.connect(InetSocketAddress(ip, 5555), 300)
-                                ip
+                                socket.soTimeout = 300
+                                // 仅 TCP 可连不代表是 ADB：发 CNXN 握手并校验对端回包，过滤误报。
+                                if (looksLikeAdb(socket)) ip else null
                             }
                         }.getOrNull()
                     }
@@ -195,6 +200,28 @@ object AdbLink {
             }.awaitAll().filterNotNull().sortedBy { it.substringAfterLast('.').toIntOrNull() ?: 0 }
         }
     }
+
+    /**
+     * 发送 ADB CNXN 握手包并校验对端回包命令；只有真正运行 adbd 的设备才列为候选。
+     * 这样不会把同网段恰好开放 5555 端口的其他服务误报成电视。
+     */
+    private fun looksLikeAdb(socket: Socket): Boolean = runCatching {
+        val payload = "host:1.0.0:hongguotv".toByteArray(Charsets.UTF_8)
+        val crc = CRC32().also { it.update(payload) }
+        val packet = ByteBuffer.allocate(24 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x4E584E43) // "CNXN" 小端
+            .putInt(0x01000000) // ADB version
+            .putInt(262_144)    // maxdata
+            .putInt(0)          // 0
+            .putInt(payload.size)
+            .putInt(crc.value.toInt())
+            .put(payload)
+        // 不能用 use 关闭输出流：关闭 Socket 输出流会连带关闭整个 socket，读不到回包。
+        socket.getOutputStream().apply { write(packet.array()); flush() }
+        val head = ByteArray(4)
+        java.io.DataInputStream(socket.getInputStream()).readFully(head)
+        head.contentEquals("CNXN".toByteArray(Charsets.UTF_8))
+    }.getOrDefault(false)
 
     /** 连接电视 ADB；Android 11+ 无线调试可先传配对端口与 6 位配对码。 */
     suspend fun connect(

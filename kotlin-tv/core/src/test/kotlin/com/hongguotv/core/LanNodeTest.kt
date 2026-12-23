@@ -13,8 +13,8 @@ class LanNodeTest {
     private val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
 
     @Test fun pairAndExchangeMessages() {
-        val tvMessages = mutableListOf<Pair<LanProtocol.Type, JSONObject>>()
-        val phoneMessages = mutableListOf<Pair<LanProtocol.Type, JSONObject>>()
+        val tvMessages = java.util.Collections.synchronizedList(mutableListOf<Pair<LanProtocol.Type, JSONObject>>())
+        val phoneMessages = java.util.Collections.synchronizedList(mutableListOf<Pair<LanProtocol.Type, JSONObject>>())
         val tvGotHandoff = CountDownLatch(1)
         val phoneGotState = CountDownLatch(1)
         val tvDevice = LanProtocol.Device("tv-1", "客厅电视", LanProtocol.Role.TV, 0, "127.0.0.1")
@@ -57,8 +57,8 @@ class LanNodeTest {
     }
 
     @Test fun allInteractionMessagesFlow() {
-        val tvSeen = mutableListOf<LanProtocol.Type>()
-        val phoneSeen = mutableListOf<LanProtocol.Type>()
+        val tvSeen = java.util.Collections.synchronizedList(mutableListOf<LanProtocol.Type>())
+        val phoneSeen = java.util.Collections.synchronizedList(mutableListOf<LanProtocol.Type>())
         val tvReady = CountDownLatch(4)
         val phoneReady = CountDownLatch(1)
         val tvDevice = LanProtocol.Device("tv-4", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
@@ -91,19 +91,38 @@ class LanNodeTest {
         }
     }
 
-    @Test fun knownDeviceWithValidTokenSkipsPin() {
+    @Test fun knownDeviceWithValidSecretSkipsPin() {
         val tvDevice = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
         val phoneDevice = LanProtocol.Device("phone-3", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        val secret = LanCrypto.randomHex()
         val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
-            allowLoopback = true, trustedTokens = mapOf("phone-3" to "client-token-3"), port = 0)
+            allowLoopback = true, trustedTokens = mapOf("phone-3" to secret), port = 0)
         val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
-            allowLoopback = true, selfToken = "client-token-3", port = 0)
+            allowLoopback = true, selfToken = secret, port = 0)
         try {
             val peer = LanProtocol.Device("tv-3", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
             assertTrue(phone.connectTo(peer))
             assertEquals(1, tv.connectedPeers.size)
         } finally {
             phone.close(); tv.close()
+        }
+    }
+
+    @Test fun phoneRejectsForgedTvAck() {
+        // 伪电视不知道真实 secret，无法构造能通过手机校验的加密 HELLO_ACK。
+        val secret = LanCrypto.randomHex()
+        val fakeTvDevice = LanProtocol.Device("tv-fake", "伪电视", LanProtocol.Role.TV, 0, "127.0.0.1")
+        val phoneDevice = LanProtocol.Device("phone-fake", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
+        val fakeTv = LanNode(loopback, fakeTvDevice, LanProtocol.Role.TV, { _, _, _ -> },
+            allowLoopback = true, trustedTokens = mapOf("phone-fake" to LanCrypto.randomHex()), port = 0)
+        val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
+            allowLoopback = true, selfToken = secret, port = 0)
+        try {
+            val peer = LanProtocol.Device("tv-fake", "伪电视", LanProtocol.Role.TV, fakeTv.tcpPort, "127.0.0.1")
+            assertFalse(phone.connectTo(peer))
+            assertTrue(phone.connectedPeers.isEmpty())
+        } finally {
+            phone.close(); fakeTv.close()
         }
     }
 
@@ -129,21 +148,25 @@ class LanNodeTest {
         }
     }
 
-    @Test fun firstPairBindsClientToken() {
+    @Test fun firstPairBindsSharedSecret() {
         val tvDevice = LanProtocol.Device("tv-5", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
         val phoneDevice = LanProtocol.Device("phone-5", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
         var boundId: String? = null
-        var boundToken: String? = null
+        var boundSecret: String? = null
+        var phoneSecret: String? = null
         val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
-            allowLoopback = true, onPairBound = { id, token -> boundId = id; boundToken = token }, port = 0)
+            allowLoopback = true, onPairBound = { id, secret -> boundId = id; boundSecret = secret }, port = 0)
         val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
-            allowLoopback = true, selfToken = "fresh-client-token", port = 0)
+            onPairResult = { ok, _, info -> if (ok) phoneSecret = info },
+            allowLoopback = true, port = 0)
         try {
             val pin = tv.issuePin()
             val peer = LanProtocol.Device("tv-5", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
             assertTrue(phone.connectTo(peer, pin = pin))
             assertEquals("phone-5", boundId)
-            assertEquals("fresh-client-token", boundToken)
+            assertNotNull(boundSecret)
+            assertEquals(64, boundSecret!!.length)
+            assertEquals(boundSecret, phoneSecret)
         } finally {
             phone.close(); tv.close()
         }
@@ -164,27 +187,32 @@ class LanNodeTest {
         }
     }
 
-    @Test fun rotatedClientTokenRequiresNewPin() {
-        // 模拟「删除信任设备」：手机为该电视轮换 clientToken 后，旧绑定失效，必须重新输配对码。
+    @Test fun rotatedSecretRequiresNewPin() {
+        // 模拟「删除信任设备」：手机轮换共享密钥后，旧绑定失效，必须重新输配对码。
         val tvDevice = LanProtocol.Device("tv-rot", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
         val phoneDevice = LanProtocol.Device("phone-rot", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
-        var boundToken: String? = null
+        var boundSecret: String? = null
         val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV, { _, _, _ -> },
-            allowLoopback = true, onPairBound = { _, token -> boundToken = token }, port = 0)
+            allowLoopback = true, onPairBound = { _, secret -> boundSecret = secret }, port = 0)
         val phone = LanNode(loopback, phoneDevice, LanProtocol.Role.PHONE, { _, _, _ -> },
-            allowLoopback = true, selfToken = "token-old", port = 0)
+            allowLoopback = true, port = 0)
         try {
             val peer = LanProtocol.Device("tv-rot", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
             assertTrue(phone.connectTo(peer, pin = tv.issuePin()))
-            assertEquals("token-old", boundToken)
+            val firstSecret = boundSecret
+            assertNotNull(firstSecret)
+            phone.setSelfToken(firstSecret!!)
             phone.disconnect("tv-rot")
-            // 删除信任后轮换为新 token：无配对码的免码连接必须被拒。
-            phone.setSelfToken("token-rotated")
+            assertTrue(phone.connectTo(peer))
+            phone.disconnect("tv-rot")
+            // 删除信任后换用新密钥：无配对码的免码连接必须被拒。
+            phone.setSelfToken(LanCrypto.randomHex())
             assertFalse(phone.connectTo(peer))
             assertTrue(tv.connectedPeers.isEmpty())
-            // 重新输电视上的 6 位码后绑定新 token，恢复免码。
+            // 重新输电视上的 6 位码后绑定新密钥，恢复免码。
             assertTrue(phone.connectTo(peer, pin = tv.issuePin()))
-            assertEquals("token-rotated", boundToken)
+            assertNotEquals(firstSecret, boundSecret)
+            phone.setSelfToken(boundSecret!!)
             phone.disconnect("tv-rot")
             assertTrue(phone.connectTo(peer))
         } finally {

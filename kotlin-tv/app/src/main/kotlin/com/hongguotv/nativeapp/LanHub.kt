@@ -80,13 +80,13 @@ class LanHub private constructor(private val app: Context) {
     }
     private var deviceName: String = prefs.getString("deviceName", null) ?: defaultName()
     /**
-     * 手机侧持久身份凭证：首次安装生成并落盘，随 HELLO 发给电视；电视据此校验，
-     * 而非仅凭可伪造的 deviceId。电视端不使用本字段。
+     * 手机侧本地设备标识（首次安装生成），不再作为认证凭证；
+     * 真正的免密认证使用首次配对时电视下发并按电视保存的 32B 共享密钥 [TrustedTv.token]。
      */
     private val clientToken: String = prefs.getString("clientToken", null) ?: randomHex(16).also {
         prefs.edit().putString("clientToken", it).apply()
     }
-    /** 电视端保存的已配对设备身份凭证（deviceId → clientToken）。 */
+    /** 电视端保存的已配对设备共享密钥（deviceId → secret），免码重连时以 HMAC 校验。 */
     private val trustedTokens = ConcurrentHashMap<String, String>().also { putAllTrustedTokens(it) }
 
     private var discovery: LanDiscovery? = null
@@ -144,7 +144,8 @@ class LanHub private constructor(private val app: Context) {
     /** 每台电视独立使用的手机侧 clientToken：仅在删除信任时轮换对应 id，不影响其它已信任电视。 */
     private val tvClientTokens: MutableMap<String, String> = readTvClientTokens()
     /** 本次建连实际发出的 clientToken（connectExecutor 单线程设置，握手线程读取）。 */
-    @Volatile private var activeClientToken: String = clientToken
+    /** 本次连接使用的目标电视共享密钥（首次配对成功后由电视下发）。 */
+    @Volatile private var activeSecret: String = ""
 
     init {
         LanPrefs.init(app)
@@ -467,8 +468,8 @@ class LanHub private constructor(private val app: Context) {
                 if (!started || node == null) return@execute
                 val ok = runCatching {
                     node?.let { n ->
-                        activeClientToken = clientTokenFor(device)
-                        n.setSelfToken(activeClientToken)
+                        activeSecret = clientTokenFor(device)
+                        n.setSelfToken(activeSecret)
                         n.connectTo(device, pin = pin, token = token)
                     }
                 }.getOrDefault(false) == true
@@ -949,7 +950,8 @@ class LanHub private constructor(private val app: Context) {
                     // 完整性校验：实际收块数、临时文件长度、发送端声明字节数、SHA-256 全部一致才算成功。
                     val sizeOk = temp != null && t.received == t.expectedSize &&
                         temp.length() == t.expectedSize && declaredBytes == t.expectedSize
-                    val shaOk = declaredSha == null || (temp != null && LanProtocol.sha256Hex(temp).equals(declaredSha, true))
+                    // 协议 v2 强制 SHA-256：缺摘要一律拒收，不再退化为仅校验长度。
+                    val shaOk = declaredSha != null && temp != null && LanProtocol.sha256Hex(temp).equals(declaredSha, true)
                     val readyFile = temp?.takeIf { sizeOk && shaOk }
                     if (readyFile != null) {
                         val published = runCatching { hooks?.publishIncomingFile(t.name, readyFile) }.getOrNull()
@@ -965,7 +967,9 @@ class LanHub private constructor(private val app: Context) {
                         }
                     } else {
                         temp?.delete()
-                        val reason = if (!sizeOk) "文件大小或字节数不符" else "SHA-256 校验失败"
+                        val reason = if (!sizeOk) "文件大小或字节数不符"
+                        else if (declaredSha == null) "缺少 SHA-256 摘要，拒绝接收"
+                        else "SHA-256 校验失败"
                         node?.send(peer.id, LanProtocol.Type.FILE_ERROR, JSONObject().put("transferId", id).put("reason", reason))
                         setTransferStatus("文件接收失败：$reason", autoClear = true)
                     }
@@ -1117,11 +1121,11 @@ class LanHub private constructor(private val app: Context) {
                     prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
                     update { it.copy(pairMessage = "已与 ${peer.name} 配对", pin = "") }
                 } else {
-                    val entry = TrustedTv(peer.id, peer.name, peer.address, peer.tcpPort, info, activeClientToken, System.currentTimeMillis())
+                    val entry = TrustedTv(peer.id, peer.name, peer.address, peer.tcpPort, info, info, System.currentTimeMillis())
                     trustedTvs = (trustedTvs.filter { it.id != peer.id && !(it.address == peer.address && it.port == peer.tcpPort) } + entry)
                         .sortedByDescending { it.lastConnectedAt }
                     saveTrustedTvs(trustedTvs)
-                    tvClientTokens[peer.id] = activeClientToken
+                    tvClientTokens[peer.id] = info
                     saveTvClientTokens()
                     persistLatestTv()
                     val latest = recentTv()
@@ -1237,8 +1241,9 @@ class LanHub private constructor(private val app: Context) {
         trustedTvs.firstOrNull { it.id == device.id }
             ?: trustedTvs.firstOrNull { it.address == device.address && it.port == device.tcpPort }
 
+    /** 取该电视在首次配对时下发的共享密钥；未配对时返回空串，由配对码流程生成新密钥。 */
     private fun clientTokenFor(device: LanProtocol.Device): String =
-        tvClientTokens[device.id] ?: findTrusted(device)?.clientToken ?: clientToken
+        findTrusted(device)?.token.orEmpty()
 
     /** 同步「最近一台」到旧字段，兼容旧版读取逻辑。 */
     private fun persistLatestTv() {
