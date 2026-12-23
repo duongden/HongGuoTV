@@ -12,6 +12,7 @@ import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -21,12 +22,14 @@ import java.util.concurrent.atomic.AtomicLong
  * - 两端都开 [ServerSocket]（端口写在发现广播里），但固定由 [LanProtocol.Role.PHONE]
  *   主动连 [LanProtocol.Role.TV]；TV 永远只接受入站连接，消息通过同一条连接双向流动。
  * - 握手（双向认证）：
- *   首次配对手机发 HELLO（含 6 位码与随机 nonceC），电视用 PBKDF2(码, nonceC) 加密
- *   HELLO_ACK 下发 32 字节长期共享密钥 [secret]；免密重连手机发 HMAC([secret], nonceC)，
- *   电视校验持有同一密钥后才回加密 HELLO_ACK（含自身 HMAC 证明），手机同样校验回执。
- *   任何一方的身份凭证都不再明文传输；角色也严格校验（电视只收手机入站）。
+ *   首次配对走 SPAKE2：手机发 HELLO（仅含设备信息与掩盖公钥 XA，绝不含配对码），
+ *   电视用当前 6 位码回 HELLO_CHALLENGE（含 YB 与 HMAC 证明），手机校验后发
+ *   HELLO_AUTH 证明双方持有同一码；电视再用 SPAKE2 派生密钥加密下发 32 字节
+ *   长期共享密钥 [secret]。监听者既看不到配对码，也无法离线字典破解。
+ *   免密重连手机发 HMAC([secret], nonceC)，电视校验持有同一密钥后才回加密 HELLO_ACK
+ *   （含自身 HMAC 证明），手机同样校验回执。角色也严格校验（电视只收手机入站）。
  * - 会话帧：握手后所有 JSON 与文件块均以 AES-256-GCM 加密，AAD 绑定帧类型，
- *   每方向独立密钥与递增 nonce 防重放。
+ *   每方向独立密钥与递增 nonce 防重放；加密与落盘写同一个串行任务，计数顺序即发送顺序。
  * - 心跳：周期 PING/PONG，超时自动断开，手机侧按退避重连。
  *
  * 仅接受 IPv4 站点本地地址（测试可开 allowLoopback），不建立任何公网连接。
@@ -59,13 +62,16 @@ class LanNode(
     /** 当前有效的 6 位配对码（电视端生成并在界面展示；手机端为空）。 */
     @Volatile private var currentPin: String? = null
     @Volatile private var pinExpiresAt = 0L
+    /** 单个配对码允许的在线失败校验次数，防在线暴力猜码。 */
+    private val pinFailures = AtomicInteger(0)
     private val seq = AtomicLong(0L)
     private val acceptThread: Thread
     private val tickThread: Thread
     /**
      * 统一写线程：Android 禁止主线程做网络 IO（BlockGuard 抛 NetworkOnMainThreadException）。
      * 状态回调/播控/同步都在主线程触发，直接写 socket 会抛异常并被 send 当作网络错误关掉会话，
-     * 表现为刚提示「已连接」就秒断。所有写帧投递到本线程串行执行，调用方不阻塞。
+     * 表现为刚提示「已连接」就秒断。所有帧的加密与写 socket 投递到本线程串行执行，
+     * 调用方不阻塞，且保证 nonce 计数器顺序与实际发送顺序严格一致。
      */
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "hongguotv-lan-write").apply { isDaemon = true }
@@ -122,12 +128,14 @@ class LanNode(
         val pin = buildString { repeat(digits) { append(random.nextInt(10)) } }
         currentPin = pin
         pinExpiresAt = System.currentTimeMillis() + LanProtocol.PIN_TTL_MS
+        pinFailures.set(0)
         return pin
     }
 
     fun clearPin() {
         currentPin = null
         pinExpiresAt = 0L
+        pinFailures.set(0)
     }
 
     /** 配对码是否已失效（无码或超过有效期）。电视端据此自动换新码，避免手机输到过期码。 */
@@ -136,7 +144,7 @@ class LanNode(
     /** 配对码剩余有效毫秒数（电视端用于展示倒计时）。 */
     fun pinRemainingMs(): Long = (pinExpiresAt - System.currentTimeMillis()).coerceAtLeast(0L)
 
-    /** 手机主动连接电视；pin 非空走首次配对，已配对设备用共享密钥 secret 免密认证。 */
+    /** 手机主动连接电视；pin 非空走 SPAKE2 首次配对，已配对设备用共享密钥 secret 免密认证。 */
     fun connectTo(device: LanProtocol.Device, pin: String? = null, token: String? = null): Boolean {
         if (role != LanProtocol.Role.PHONE || device.role != LanProtocol.Role.TV) return false
         if (device.id == self.id || peers.containsKey(device.id)) return true
@@ -151,52 +159,82 @@ class LanNode(
                 socket.close()
                 return false
             }
-            // 握手阶段用较短超时：电视不在线/不回应时最多卡 CONNECT_TIMEOUT_MS，
-            // 不能拿长连接的 SOCKET_TIMEOUT_MS(20s) 等握手帧。
-            socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
+            // 握手阶段覆盖 SPAKE2 大数运算与额外一轮往返；通过后切回长连接超时。
+            socket.soTimeout = (LanProtocol.CONNECT_TIMEOUT_MS * 2).toInt()
+            val input = socket.getInputStream()
+            val out = socket.getOutputStream()
             val freshPair = !pin.isNullOrBlank()
             val secret = (token?.takeIf { it.isNotBlank() } ?: selfToken.takeIf { it.isNotBlank() })
                 ?.takeIf { !freshPair }
             val nonceC = LanCrypto.randomHex(16)
+            val spake = if (freshPair) LanSpake2(pin.orEmpty(), nonceC) else null
             val hello = JSONObject()
                 .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                 .put("port", tcpPort).put("addr", address.hostAddress)
                 .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
                 .put("nc", nonceC)
             if (freshPair) {
-                hello.put("pin", pin)
+                // 首次配对仅交换 SPAKE2 掩盖公钥，绝不把配对码放进任何明文包。
+                hello.put("pair", 1).put("xa", spake!!.publicHex)
             } else if (secret != null) {
                 // HMAC 挑战应答：secret 与 token 都不明文上线，nonceC 保证每次挑战唯一。
                 hello.put("authC", LanCrypto.hmacHex(secret, "hello-c|$nonceC|${self.id}"))
             }
-            val out = socket.getOutputStream()
             LanProtocol.sendPlainJson(out, LanProtocol.Type.HELLO, hello)
-            val (flags, payload) = LanProtocol.readFrame(socket.getInputStream())
-            val baseFlags = flags and LanProtocol.FLAG_ENCRYPTED.inv()
-            val encryptedAck = (flags and LanProtocol.FLAG_ENCRYPTED) != 0
-            // 拒绝时仍为明文 HELLO_REJECT，取出具体原因反馈用户。
-            if (baseFlags == LanProtocol.FLAG_JSON && !encryptedAck) {
+            var (flags, payload) = LanProtocol.readFrame(input)
+            var baseFlags = flags and LanProtocol.FLAG_ENCRYPTED.inv()
+            var encryptedAck = (flags and LanProtocol.FLAG_ENCRYPTED) != 0
+            var ackKey: ByteArray? = null
+            var ackAad = LanCrypto.ackAad(nonceC)
+            var challengeNonceS = ""
+            // 拒绝与 SPAKE2 挑战均为明文帧；只有 HELLO_ACK 为加密帧。
+            while (baseFlags == LanProtocol.FLAG_JSON && !encryptedAck) {
                 val (type, data) = LanProtocol.decodeEnvelope(payload) ?: run { socket.close(); return false }
-                if (type != LanProtocol.Type.HELLO_ACK) {
+                if (type == LanProtocol.Type.HELLO_REJECT) {
                     val reason = data.optString("reason").ifBlank { "电视拒绝了配对" }
                     socket.close()
                     onPairResult(false, device, reason)
                     return false
                 }
+                if (type != LanProtocol.Type.HELLO_CHALLENGE || spake == null) {
+                    socket.close()
+                    onPairResult(false, device, "电视身份校验失败：未返回加密握手回执")
+                    return false
+                }
+                val nonceS = data.optString("ns")
+                val tvId = data.optString("id").ifBlank { device.id }
+                val sk = runCatching {
+                    if (nonceS.length == 32) spake.clientKey(data.optString("yb"), nonceS, self.id, tvId) else null
+                }.getOrNull()
+                val expectedProof = sk?.let { LanCrypto.hmacHex(it, "spake2-s-challenge|$nonceC|$nonceS") }
+                if (expectedProof == null || !LanCrypto.constantTimeEquals(expectedProof, data.optString("proofS"))) {
+                    socket.close()
+                    onPairResult(false, device, "配对码不正确或已过期，请在电视上重新获取")
+                    return false
+                }
+                LanProtocol.sendPlainJson(
+                    out, LanProtocol.Type.HELLO_AUTH,
+                    JSONObject().put("authC", LanCrypto.hmacHex(sk, "spake2-c-auth|$nonceC|$nonceS")),
+                )
+                val next = LanProtocol.readFrame(input)
+                flags = next.first
+                payload = next.second
+                baseFlags = flags and LanProtocol.FLAG_ENCRYPTED.inv()
+                encryptedAck = (flags and LanProtocol.FLAG_ENCRYPTED) != 0
+                ackKey = LanCrypto.hmac(sk, "spake2-ack-key")
+                ackAad = LanCrypto.ackAad("$nonceC|$nonceS")
+                challengeNonceS = nonceS
+                if (encryptedAck) break
+                // 否则继续读取并处理 HELLO_REJECT。
             }
             if (baseFlags != LanProtocol.FLAG_JSON || !encryptedAck) {
                 socket.close()
                 onPairResult(false, device, "电视身份校验失败：未返回加密握手回执")
                 return false
             }
-            // 配对密钥：首次用 6 位码 + nonceC 派生，仅此一次用于解密下发的长期共享密钥；
-            // 免密重连直接用已保存的 secret 解密 HELLO_ACK，从而验明电视身份。
-            val ackKey = if (secret != null) {
-                LanCrypto.unhex(secret) ?: throw IOException("共享密钥格式非法")
-            } else {
-                LanCrypto.derivePairKey(pin.orEmpty(), nonceC)
-            }
-            val ackBytes = LanCrypto.open(ackKey, payload, LanCrypto.ackAad(nonceC))
+            // 首次用 SPAKE2 派生密钥解密下发长期共享密钥；免密重连直接用已保存的 secret 验明电视身份。
+            val finalAckKey = ackKey ?: (LanCrypto.unhex(secret.orEmpty()) ?: run { socket.close(); return false })
+            val ackBytes = LanCrypto.open(finalAckKey, payload, ackAad)
             val (ackType, data) = LanProtocol.decodeEnvelope(ackBytes) ?: run { socket.close(); return false }
             if (ackType != LanProtocol.Type.HELLO_ACK) {
                 val reason = data.optString("reason").ifBlank { "电视拒绝了配对" }
@@ -205,14 +243,15 @@ class LanNode(
                 return false
             }
             val agreedSecret = if (secret != null) secret else data.optString("secret")
-            val nonceS = data.optString("ns")
+            val nonceS = challengeNonceS.ifBlank { data.optString("ns") }
             val authS = data.optString("authS")
-            if (agreedSecret.isBlank() || nonceS.length != 32 || LanCrypto.hmacHex(agreedSecret, "hello-s|$nonceC|$nonceS") != authS) {
+            if (agreedSecret.isBlank() || nonceS.length != 32 ||
+                !LanCrypto.constantTimeEquals(LanCrypto.hmacHex(agreedSecret, "hello-s|$nonceC|$nonceS"), authS)
+            ) {
                 socket.close()
                 onPairResult(false, device, "电视身份校验失败：回执签名不匹配")
                 return false
             }
-            // 握手通过后才切回长连接超时；此后由 PING/PONG 心跳保活。
             socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
             val peer = LanProtocol.Device(
                 id = data.optString("id").ifBlank { device.id },
@@ -306,6 +345,15 @@ class LanNode(
         }
     }
 
+    private fun rejectHandshake(session: Session, peer: LanProtocol.Device, reason: String) {
+        runCatching {
+            LanProtocol.sendPlainJson(
+                session.output, LanProtocol.Type.HELLO_REJECT, JSONObject().put("reason", reason),
+            )
+        }
+        onPairResult(false, peer, reason)
+    }
+
     /** 电视端校验入站 HELLO；双向认证通过并回加密 HELLO_ACK 后返回 true。 */
     private fun handshake(session: Session): Boolean {
         return try {
@@ -333,46 +381,80 @@ class LanNode(
                 appVersionCode = data.optLong("vcode"),
                 appVersionName = LanProtocol.safeText(data.optString("ver"), 32),
             )
+            val freshPair = data.optInt("pair") == 1
             // 免密重连：手机必须证明持有该 id 绑定的长期共享密钥（HMAC 挑战应答），
             // 仅凭可伪造的 deviceId 或明文 token 一律拒绝。
             val boundSecret = runtimeTrustedTokens[id] ?: trustedTokens[id]
             val expectedAuthC = boundSecret?.takeIf { it.isNotBlank() }
                 ?.let { LanCrypto.hmacHex(it, "hello-c|$nonceC|$id") }
-            val tokenOk = expectedAuthC != null && expectedAuthC == data.optString("authC")
-            val pin = currentPin.takeIf { !data.optString("pin").isNullOrBlank() }
-            val pinOk = pin != null && pin.isNotBlank() && System.currentTimeMillis() < pinExpiresAt && pin == data.optString("pin")
-            if (!tokenOk && !pinOk) {
+            val tokenOk = !freshPair && expectedAuthC != null &&
+                LanCrypto.constantTimeEquals(expectedAuthC, data.optString("authC"))
+            val secret: String
+            val ackKey: ByteArray
+            val ackAad: ByteArray
+            var nonceS = ""
+            if (freshPair) {
+                // 首次配对：SPAKE2 挑战应答，配对码只参与本地运算，绝不上线。
+                val pin = currentPin.takeIf { System.currentTimeMillis() < pinExpiresAt }
+                if (pin == null) {
+                    val reason = "配对码不正确或已过期，请在电视上重新获取"
+                    rejectHandshake(session, peer, reason)
+                    return false
+                }
+                nonceS = LanCrypto.randomHex(16)
+                val (yb, sk) = runCatching {
+                    LanSpake2.server(pin, nonceC, data.optString("xa"), nonceS, id, self.id)
+                }.getOrNull() ?: run {
+                    rejectHandshake(session, peer, "配对请求无效")
+                    return false
+                }
+                LanProtocol.sendPlainJson(
+                    session.output, LanProtocol.Type.HELLO_CHALLENGE,
+                    JSONObject()
+                        .put("id", self.id).put("name", self.name).put("role", self.role.wire)
+                        .put("port", tcpPort).put("addr", address.hostAddress)
+                        .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
+                        .put("ns", nonceS).put("yb", yb)
+                        .put("proofS", LanCrypto.hmacHex(sk, "spake2-s-challenge|$nonceC|$nonceS")),
+                )
+                val (authFlags, authPayload) = LanProtocol.readFrame(session.input)
+                if (authFlags != LanProtocol.FLAG_JSON) return false
+                val (authType, authData) = LanProtocol.decodeEnvelope(authPayload) ?: return false
+                if (authType != LanProtocol.Type.HELLO_AUTH) return false
+                val expectedAuth = LanCrypto.hmacHex(sk, "spake2-c-auth|$nonceC|$nonceS")
+                if (!LanCrypto.constantTimeEquals(expectedAuth, authData.optString("authC"))) {
+                    if (pinFailures.incrementAndGet() >= MAX_PIN_FAILURES) clearPin()
+                    val reason = "配对码不正确或已过期，请在电视上重新获取"
+                    rejectHandshake(session, peer, reason)
+                    return false
+                }
+                secret = LanCrypto.randomHex(LanCrypto.KEY_BYTES)
+                ackKey = LanCrypto.hmac(sk, "spake2-ack-key")
+                ackAad = LanCrypto.ackAad("$nonceC|$nonceS")
+            } else if (tokenOk) {
+                nonceS = LanCrypto.randomHex(16)
+                secret = boundSecret
+                ackKey = LanCrypto.unhex(secret) ?: return false
+                ackAad = LanCrypto.ackAad(nonceC)
+            } else {
                 val reason = if (boundSecret.isNullOrBlank()) "配对码不正确或已过期，请在电视上重新获取"
                 else "设备身份校验失败，请在电视上重新获取配对码"
-                LanProtocol.sendPlainJson(
-                    session.output,
-                    LanProtocol.Type.HELLO_REJECT,
-                    JSONObject().put("reason", reason),
-                )
-                onPairResult(false, peer, reason)
+                rejectHandshake(session, peer, reason)
                 return false
             }
             session.peer = peer
-            val secret = boundSecret?.takeIf { tokenOk } ?: LanCrypto.randomHex(LanCrypto.KEY_BYTES)
-            val nonceS = LanCrypto.randomHex(16)
             val ack = JSONObject()
                 .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                 .put("port", tcpPort).put("addr", address.hostAddress)
                 .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
                 .put("ns", nonceS)
                 .put("authS", LanCrypto.hmacHex(secret, "hello-s|$nonceC|$nonceS"))
-            // 首次配对用 6 位码派生的临时密钥加密下发长期共享密钥；
-            // 免密重连直接用该 secret 加密回执，手机能解开即证明电视持有同一密钥。
-            val ackKey = if (tokenOk) {
-                LanCrypto.unhex(secret) ?: return false
-            } else {
-                LanCrypto.derivePairKey(pin!!, nonceC)
-            }
-            if (!tokenOk) ack.put("secret", secret)
+            // 首次配对用 SPAKE2 派生密钥加密下发长期共享密钥；免密重连用该 secret 加密回执。
+            if (freshPair) ack.put("secret", secret)
             val sealed = LanCrypto.seal(
                 ackKey, LanCrypto.ackNonce(nonceC),
                 LanProtocol.envelope(LanProtocol.Type.HELLO_ACK, ack).toString().toByteArray(Charsets.UTF_8),
-                LanCrypto.ackAad(nonceC),
+                ackAad,
             )
             LanProtocol.writeFrame(session.output, LanProtocol.FLAG_ENCRYPTED or LanProtocol.FLAG_JSON, sealed)
             val (c2s, s2c) = LanCrypto.deriveSessionKeys(secret, nonceC, nonceS)
@@ -381,7 +463,7 @@ class LanNode(
                 sendPrefix = LanCrypto.unhex(nonceS)!!.copyOf(4),
                 recvPrefix = LanCrypto.unhex(nonceC)!!.copyOf(4),
             )
-            if (!tokenOk) {
+            if (freshPair) {
                 // 首次配对：把新生成的共享密钥绑定到该 id 并通知上层持久化。
                 runtimeTrustedTokens[id] = secret
                 onPairBound(id, secret)
@@ -436,32 +518,37 @@ class LanNode(
         private val closed = AtomicBoolean(false)
 
         fun send(type: LanProtocol.Type, data: JSONObject): Boolean {
-            if (closed.get()) return false
-            val frameCipher = cipher ?: return false
+            if (closed.get() || cipher == null) return false
             // 先编码再查上限：超限只丢弃这一条消息并返回 false，绝不关闭整条会话。
             // 之前 writeFrame 抛「帧过大」被 runCatching 当成网络异常直接 close()，
             // 连接成功后的首包同步一旦超单帧上限，就会把刚建立的连接瞬间掐断。
             val payload = runCatching {
                 LanProtocol.envelope(type, data).toString().toByteArray(Charsets.UTF_8)
             }.getOrNull() ?: return false
-            if (payload.isEmpty() || payload.size > LanProtocol.MAX_JSON_BYTES) return false
-            val sealed = runCatching { frameCipher.seal(LanProtocol.FLAG_JSON, payload) }.getOrNull() ?: return false
-            // 异步写：绝不把 socket 写放在调用线程（主线程写会触发 NetworkOnMainThreadException 并误关会话）。
-            return enqueueWrite(onFailure = { close() }) {
-                LanProtocol.writeFrame(output, LanProtocol.FLAG_ENCRYPTED or LanProtocol.FLAG_JSON, sealed)
-            }
+            return enqueueFrame(LanProtocol.FLAG_JSON, payload)
         }
 
         fun sendChunk(chunk: LanProtocol.FileChunk): Boolean {
-            if (closed.get()) return false
-            val frameCipher = cipher ?: return false
+            if (closed.get() || cipher == null) return false
             val payload = runCatching {
                 LanProtocol.chunkPayload(chunk.transferId, chunk.seq, chunk.data)
             }.getOrNull() ?: return false
-            if (payload.isEmpty() || payload.size > LanProtocol.MAX_CHUNK_BYTES) return false
-            val sealed = runCatching { frameCipher.seal(LanProtocol.FLAG_FILE_CHUNK, payload) }.getOrNull() ?: return false
+            return enqueueFrame(LanProtocol.FLAG_FILE_CHUNK, payload)
+        }
+
+        /**
+         * 加密与写 socket 必须在写线程内同一个任务里串行完成：
+         * 否则多线程各自先取 nonce 序号再竞争入队，实际发出顺序可能与序号顺序相反，
+         * 接收端会按重放/乱序帧直接掐断连接。
+         */
+        private fun enqueueFrame(baseFlags: Int, payload: ByteArray): Boolean {
+            if (payload.isEmpty()) return false
+            val limit = if (baseFlags == LanProtocol.FLAG_JSON) LanProtocol.MAX_JSON_BYTES else LanProtocol.MAX_CHUNK_BYTES
+            if (payload.size > limit) return false
             return enqueueWrite(onFailure = { close() }) {
-                LanProtocol.writeFrame(output, LanProtocol.FLAG_ENCRYPTED or LanProtocol.FLAG_FILE_CHUNK, sealed)
+                val frameCipher = cipher ?: return@enqueueWrite
+                val sealed = frameCipher.seal(baseFlags, payload)
+                LanProtocol.writeFrame(output, LanProtocol.FLAG_ENCRYPTED or baseFlags, sealed)
             }
         }
 
@@ -501,5 +588,9 @@ class LanNode(
         override fun close() {
             if (closed.compareAndSet(false, true)) runCatching { socket.close() }
         }
+    }
+
+    companion object {
+        private const val MAX_PIN_FAILURES = 8
     }
 }

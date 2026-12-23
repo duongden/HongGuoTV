@@ -7,14 +7,32 @@ import java.io.IOException
 
 class LanCryptoTest {
 
-    @Test fun pairKeyIsDeterministicAndPinBound() {
+    @Test fun spake2AgreesOnPinAndRejectsWrongPin() {
         val nonceC = LanCrypto.randomHex(16)
-        val a = LanCrypto.derivePairKey("123456", nonceC)
-        val b = LanCrypto.derivePairKey("123456", nonceC)
-        val c = LanCrypto.derivePairKey("654321", nonceC)
-        assertArrayEquals(a, b)
-        assertFalse(a.contentEquals(c))
-        assertEquals(32, a.size)
+        val nonceS = LanCrypto.randomHex(16)
+        val client = LanSpake2("123456", nonceC)
+        val (yb, serverKey) = LanSpake2.server("123456", nonceC, client.publicHex, nonceS, "phone-1", "tv-1")
+        val clientKey = client.clientKey(yb, nonceS, "phone-1", "tv-1")
+        assertArrayEquals(serverKey, clientKey)
+        assertEquals(32, clientKey.size)
+        assertEquals(512, client.publicHex.length)
+        assertEquals(512, yb.length)
+        assertFalse(client.publicHex.contains("123456"))
+        assertFalse(yb.contains("123456"))
+        // 错误 PIN / 不同 transcript 都得不到同一密钥。
+        val (_, wrongPinKey) = LanSpake2.server("654321", nonceC, client.publicHex, nonceS, "phone-1", "tv-1")
+        assertFalse(serverKey.contentEquals(wrongPinKey))
+        assertFalse(serverKey.contentEquals(client.clientKey(yb, nonceS, "phone-1", "tv-2")))
+        assertFalse(serverKey.contentEquals(client.clientKey(yb, nonceS, "phone-2", "tv-1")))
+        // 非法/小子群公开值必须拒绝。
+        assertThrows(IOException::class.java) { client.clientKey("00".repeat(256), nonceS, "phone-1", "tv-1") }
+        assertThrows(IOException::class.java) { LanSpake2.server("123456", nonceC, "zz", nonceS, "phone-1", "tv-1") }
+    }
+
+    @Test fun constantTimeEqualsComparesExactText() {
+        assertTrue(LanCrypto.constantTimeEquals("abcdef", "abcdef"))
+        assertFalse(LanCrypto.constantTimeEquals("abcdef", "abcdeg"))
+        assertFalse(LanCrypto.constantTimeEquals("abcdef", "abcde"))
     }
 
     @Test fun hmacRejectsWrongSecretAndNonce() {

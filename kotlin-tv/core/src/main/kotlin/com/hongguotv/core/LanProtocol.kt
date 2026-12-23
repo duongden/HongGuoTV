@@ -62,7 +62,8 @@ object LanProtocol {
     /** 消息类型。新增类型不影响旧端忽略未知消息。 */
     enum class Type(val wire: String) {
         BEACON("beacon"),
-        HELLO("hello"), HELLO_ACK("hello_ack"), HELLO_REJECT("hello_reject"),
+        HELLO("hello"), HELLO_CHALLENGE("hello_challenge"), HELLO_AUTH("hello_auth"),
+        HELLO_ACK("hello_ack"), HELLO_REJECT("hello_reject"),
         PING("ping"), PONG("pong"),
         PLAY_STATE("play_state"),
         /** 手机连上后主动向电视索取一次当前播放态，消除连接瞬间的「未播放」空窗。 */

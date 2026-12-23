@@ -240,4 +240,86 @@ class LanNodeTest {
             phone.close(); tv.close()
         }
     }
+
+    @Test fun pinNeverAppearsInPlainHandshake() {
+        val pin = "486920"
+        val server = java.net.ServerSocket(0, 8, loopback).apply { soTimeout = 3_000 }
+        val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val capture = Thread({
+            runCatching {
+                val socket = server.accept()
+                val (flags, payload) = LanProtocol.readFrame(socket.getInputStream())
+                assertEquals(LanProtocol.FLAG_JSON, flags)
+                seen += String(payload, Charsets.UTF_8)
+                socket.close()
+            }
+        }, "capture-hello").apply { isDaemon = true; start() }
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-cap", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val peer = LanProtocol.Device("tv-cap", "电视", LanProtocol.Role.TV, server.localPort, "127.0.0.1")
+            assertFalse(phone.connectTo(peer, pin = pin))
+            capture.join(3_000)
+            assertEquals(1, seen.size)
+            val hello = seen.first()
+            assertFalse("配对码不得出现在明文握手包", hello.contains(pin))
+            assertFalse("明文握手包不得含 pin 字段", hello.contains("\"pin\""))
+            assertTrue("应携带 SPAKE2 公钥 XA", hello.contains("\"xa\""))
+        } finally {
+            phone.close(); server.close()
+        }
+    }
+
+    @Test fun concurrentSendsKeepNonceOrder() {
+        val threads = 8
+        val perThread = 60
+        val chunkCount = 20
+        val total = threads * perThread
+        val received = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val chunks = java.util.Collections.synchronizedList(mutableListOf<LanProtocol.FileChunk>())
+        val allDone = CountDownLatch(total + chunkCount)
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-conc", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV,
+            onMessage = { t, d, _ ->
+                if (t == LanProtocol.Type.NOTICE) { received += d.optString("text"); allDone.countDown() }
+            },
+            onFileChunk = { c, _ -> chunks += c; allDone.countDown() },
+            allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-conc", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-conc", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+            try {
+                val futures = (0 until threads).map { t ->
+                    pool.submit {
+                        repeat(perThread) { i ->
+                            assertTrue(phone.send("tv-conc", LanProtocol.Type.NOTICE,
+                                JSONObject().put("text", "$t-$i")))
+                        }
+                    }
+                }
+                futures.forEach { it.get(10, TimeUnit.SECONDS) }
+                repeat(chunkCount) { i ->
+                    assertTrue(phone.sendChunk("tv-conc", LanProtocol.FileChunk(42L, i, ByteArray(1024) { i.toByte() })))
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+            assertTrue("应收齐全部并发帧，timeout received=${received.size} chunks=${chunks.size}",
+                allDone.await(10, TimeUnit.SECONDS))
+            assertEquals(total, received.size)
+            assertEquals(chunkCount, chunks.size)
+            assertTrue("会话不得因乱序帧被关闭", phone.connectedPeers.isNotEmpty())
+            assertTrue(tv.connectedPeers.isNotEmpty())
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
 }
