@@ -174,13 +174,15 @@ class WatchTimeStore(context: Context) {
     /**
      * 局域网资料同步：把对端的按天账本与会话流水合并进本机（同锁、同一次落盘）。
      *
-     * 与 [SyncMerge] 口径一致：按 (day, seriesId) 取较大秒数（两端都看不重复累加），
+     * 与 [SyncMerge] 口径一致：按 (day, seriesId) 取较大秒数（两端都看不重复累加）；
+     * 小时分布同样按 (day, seriesId, hour) 取较大值，避免「每天」柱状图与总时长脱节；
      * 会话流水按 (seriesId, startAt, seconds) 去重。返回是否有新增/更新。
      */
     fun mergeRemote(
         remoteDays: Map<String, Map<String, Long>>,
         remoteSessions: List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>,
         remoteTitles: Map<String, Triple<String, String, String>> = emptyMap(),
+        remoteHours: Map<String, Map<String, Map<Int, Long>>> = emptyMap(),
     ): Boolean {
         synchronized(lock) {
             load()
@@ -188,6 +190,7 @@ class WatchTimeStore(context: Context) {
             remoteDays.forEach { (day, bySeries) ->
                 runCatching { LocalDate.parse(day) }.getOrNull() ?: return@forEach
                 val inner = days.getOrPut(day) { HashMap() }
+                val dayHours = remoteHours[day]
                 bySeries.forEach { (sid, seconds) ->
                     if (seconds <= 0L) return@forEach
                     val entry = inner.getOrPut(sid) { Entry() }
@@ -199,6 +202,12 @@ class WatchTimeStore(context: Context) {
                             if (type.isNotBlank()) entry.type = type
                         }
                         changed = true
+                    }
+                    dayHours?.get(sid)?.forEach { (hour, sec) ->
+                        if (hour in 0..23 && sec > 0L && sec > (entry.hours[hour] ?: 0L)) {
+                            entry.hours[hour] = sec
+                            changed = true
+                        }
                     }
                 }
             }
@@ -222,17 +231,24 @@ class WatchTimeStore(context: Context) {
         }
     }
 
+    /** 同步包用的账本快照：按天秒数、小时分布、会话流水在同一次加锁内读取，保证口径一致。 */
+    data class Snapshot(
+        val days: Map<String, Map<String, Long>>,
+        val hours: Map<String, Map<String, Map<Int, Long>>>,
+        val sessions: List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>,
+    )
+
     /** 导出本机账本快照，供局域网同步打包。 */
-    fun snapshot(): Pair<Map<String, Map<String, Long>>, List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>> {
-        return synchronized(lock) {
-            // 与其他入口一致，load() 必须在同一把锁内，避免首次初始化与播放心跳并发读非线程安全的 days/sessions。
-            load()
-            val dayMap = days.mapValues { (_, inner) -> inner.mapValues { (_, e) -> e.seconds } }
-            val rows = sessions.map {
+    fun snapshot(): Snapshot = synchronized(lock) {
+        // 与其他入口一致，load() 必须在同一把锁内，避免首次初始化与播放心跳并发读非线程安全的 days/sessions。
+        load()
+        Snapshot(
+            days = days.mapValues { (_, inner) -> inner.mapValues { (_, e) -> e.seconds } },
+            hours = days.mapValues { (_, inner) -> inner.mapValues { (_, e) -> e.hours.filterValues { it > 0L } } },
+            sessions = sessions.map {
                 com.hongguotv.core.LanModels.SyncMerge.SessionRow(it.seriesId, it.title, it.type, it.startAt, it.endAt, it.seconds)
-            }
-            dayMap to rows
-        }
+            },
+        )
     }
 
     /** 仅供锁内调用：把 seconds 累加进 days 账本与当前小时桶，不落盘。 */

@@ -61,4 +61,32 @@ class LanSyncChunkerTest {
         assertEquals(1, parts.size)
         assertEquals(1, LanSyncChunker.merge(parts).getJSONArray("favorites").length())
     }
+
+    @Test fun watchHoursSurvivesChunking() {
+        val days = JSONObject()
+        val hours = JSONObject()
+        repeat(30) { d ->
+            val day = "2026-12-${(d % 28 + 1).toString().padStart(2, '0')}"
+            val bySeries = JSONObject()
+            val byHours = JSONObject()
+            repeat(20) { s ->
+                bySeries.put("s-$s", 3600L + d * 100 + s)
+                val h = JSONObject()
+                repeat(24) { hour -> h.put(hour.toString(), 100L + s + d) }
+                byHours.put("s-$s", h)
+            }
+            days.put(day, bySeries)
+            hours.put(day, byHours)
+        }
+        val payload = JSONObject().put("watchDays", days).put("watchHours", hours)
+        val parts = LanSyncChunker.split(payload, 32 * 1024)
+        assertTrue(parts.size > 1)
+        val merged = LanSyncChunker.merge(parts)
+        val mergedDays = merged.getJSONObject("watchDays")
+        val mergedHours = merged.getJSONObject("watchHours")
+        assertEquals(days.length(), mergedDays.length())
+        assertEquals(hours.length(), mergedHours.length())
+        assertEquals(3600L + 29 * 100 + 19, mergedDays.getJSONObject("2026-12-02").getLong("s-19"))
+        assertEquals(100L + 19 + 29, mergedHours.getJSONObject("2026-12-02").getJSONObject("s-19").getLong("23"))
+    }
 }

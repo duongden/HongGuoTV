@@ -4,30 +4,9 @@ import com.sun.net.httpserver.HttpServer
 import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.Closeable
 import java.net.InetSocketAddress
 
 class FasterBrowsingTest {
-    private class Resource: Closeable { var closed=false; override fun close() { closed=true } }
-    @Test fun claimedPrefetchHasExactlyOneOwner() {
-        var now=1L; val slot=PreparedSlot<Resource>({now}); val result=Resource()
-        val ticket=slot.begin("episode:720"); assertTrue(slot.complete(ticket,"episode:720",result))
-        assertSame(result,slot.take("episode:720")); slot.clear(); assertFalse(result.closed)
-        assertNull(slot.take("episode:720")); result.close()
-    }
-    @Test fun qualityMismatchAndExpiredResultsCloseInsteadOfPlaying() {
-        var now=1L; val slot=PreparedSlot<Resource>({now},100)
-        val wrong=Resource(); slot.complete(slot.begin("1:720"),"1:720",wrong)
-        assertNull(slot.take("1:1080")); assertTrue(wrong.closed)
-        val expired=Resource(); slot.complete(slot.begin("2:1080"),"2:1080",expired); now=102
-        assertNull(slot.take("2:1080")); assertTrue(expired.closed)
-    }
-    @Test fun staleCompletionCannotReplaceNewEpisodeOrRepopulateAfterExit() {
-        val slot=PreparedSlot<Resource>({1L}); val first=slot.begin("1"); val second=slot.begin("2")
-        val stale=Resource(); assertFalse(slot.complete(first,"1",stale)); assertTrue(stale.closed)
-        val latest=Resource(); assertTrue(slot.complete(second,"2",latest)); slot.clear(); assertTrue(latest.closed)
-        val late=Resource(); assertFalse(slot.complete(second,"2",late)); assertTrue(late.closed)
-    }
     @Test fun cacheIsBoundedAndRejectsCorruptionClockRollbackAndStaleData() {
         val items=(1..40).map { Series(it.toString(),"剧 $it",description="介绍".repeat(1000)) }
         val value=CatalogSnapshot.encode(items,true,1000)

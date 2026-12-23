@@ -109,7 +109,7 @@ fun CastScreen(
     onStop: () -> Unit,
     onDismissCandidates: () -> Unit,
     onPick: (Series) -> Unit,
-    /** 进入局域网互动页（手机直连甩屏/一起看/同步）。 */
+    /** 进入局域网互动页（手机直连视频流转/同步）。 */
     onOpenLan: () -> Unit = {},
     modifier: Modifier = Modifier,
     /** 屏幕顶部是否显示可点击的返回箭头；遥控器返回键始终可用，不受此开关影响。 */
@@ -232,7 +232,7 @@ internal fun CastCopy(
         AddressBar(state)
         Spacer(Modifier.height(d(18)))
         if (showLanEntry) {
-            // 局域网互动入口：与扫码投播并列，手机 App 直连（甩屏/一起看/同步），不经云端。
+            // 局域网互动入口：与扫码投播并列，手机 App 直连（视频流转/同步），不经云端。
             Row(
                 Modifier
                     .clip(RoundedCornerShape(d(14)))
@@ -246,7 +246,7 @@ internal fun CastCopy(
                 Spacer(Modifier.width(d(10)))
                 Column {
                     Text("手机直连 · 局域网互动", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
-                    Text("配对后甩屏、一起看、发弹幕、双向同步", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+                    Text("配对后视频流转、发弹幕、双向同步", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
                 }
                 Spacer(Modifier.width(d(10)))
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = Gold.Core, modifier = Modifier.size(d(18)))
@@ -380,10 +380,11 @@ private fun BreathingDot(color: Color, active: Boolean) {
 internal fun TicketQr(state: CastState, animate: Boolean = true) {
     val bitmap = rememberQrImage(state.url)
     val notch = Color(0xFF07080D)
-    Box {
+    // 外层 Box 固定票根宽度，内部 Column 与扫光都只贴合票根，避免任何情况下撑满全屏。
+    Box(Modifier.width(d(338))) {
         Column(
             Modifier
-                .width(d(338))
+                .fillMaxWidth()
                 .clip(RoundedCornerShape(d(24)))
                 .background(TicketPaper)
                 .border(d(1f), Gold.Core.copy(alpha = 0.55f), RoundedCornerShape(d(24)))
@@ -520,7 +521,10 @@ internal fun BoxScope.ScanSweep(active: Boolean) {
         animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
         label = "cast-sweep-progress",
     )
-    Canvas(Modifier.fillMaxSize()) {
+    // 必须用 matchParentSize 而不是 fillMaxSize：fillMaxSize 会参与父 Box 测量，
+    // 把只包着票根的 Box 撑到整屏，导致金色扫光铺满全屏、把左栏文字挤没。
+    // matchParentSize 不参与测量，只贴合票根自身尺寸；再裁到票根圆角内。
+    Canvas(Modifier.matchParentSize().clip(RoundedCornerShape(d(24)))) {
         val y = size.height * progress
         val band = size.height * 0.10f
         drawRect(

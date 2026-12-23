@@ -30,8 +30,8 @@ object LanProtocol {
     const val VERSION = 1
     const val FLAG_JSON = 0
     const val FLAG_FILE_CHUNK = 1
-    /** 控制消息最大 256 KB；文件块最大 64 KB（含 12 字节头）。 */
-    const val MAX_JSON_BYTES = 256 * 1024
+    /** 控制消息最大 512 KB；文件块最大 64 KB（含 12 字节头）。 */
+    const val MAX_JSON_BYTES = 512 * 1024
     const val MAX_CHUNK_BYTES = 64 * 1024
     const val CHUNK_HEADER_BYTES = 12 // transferId(8) + seq(4)
     const val MAX_CHUNK_DATA = MAX_CHUNK_BYTES - CHUNK_HEADER_BYTES
@@ -62,10 +62,11 @@ object LanProtocol {
         HELLO("hello"), HELLO_ACK("hello_ack"), HELLO_REJECT("hello_reject"),
         PING("ping"), PONG("pong"),
         PLAY_STATE("play_state"),
+        /** 手机连上后主动向电视索取一次当前播放态，消除连接瞬间的「未播放」空窗。 */
+        STATE_REQUEST("state_request"),
         COMMAND("command"),
         HANDOFF("handoff"), HANDOFF_ACK("handoff_ack"),
         DANMAKU("danmaku"),
-        WATCH_PARTY("watch_party"),
         SYNC_DATA("sync_data"),
         FILE_OFFER("file_offer"), FILE_ACCEPT("file_accept"), FILE_REJECT("file_reject"),
         FILE_DONE("file_done"), FILE_ACK("file_ack"), FILE_ERROR("file_error"),
@@ -81,6 +82,8 @@ object LanProtocol {
         SERIES("series"), STOP("stop"),
         /** 设置对端媒体音量（volume 为 0..100 百分比）。 */
         VOLUME("volume"),
+        /** 注入按键（keyCode 为 Android KeyEvent.KEYCODE_*，用于方向/确定/返回）。 */
+        KEY("key"),
         ;
         companion object { fun from(wire: String?): Action? = entries.firstOrNull { it.wire == wire } }
     }
@@ -232,10 +235,14 @@ object LanProtocol {
         val tcpPort: Int = 0,
         val address: String = "",
         val lastSeenMs: Long = 0L,
+        /** 本机应用版本（随 BEACON/HELLO 广播）；0 表示对端是尚未带版本字段的旧包。 */
+        val appVersionCode: Long = 0L,
+        val appVersionName: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("id", id).put("name", name).put("role", role.wire)
             .put("port", tcpPort).put("addr", address)
+            .put("vcode", appVersionCode).put("ver", appVersionName)
 
         companion object {
             fun fromJson(json: JSONObject, address: String = "", seenAt: Long = 0L): Device? {
@@ -248,6 +255,8 @@ object LanProtocol {
                     tcpPort = json.optInt("port"),
                     address = json.optString("addr").ifBlank { address },
                     lastSeenMs = if (seenAt > 0L) seenAt else json.optLong("ts"),
+                    appVersionCode = json.optLong("vcode"),
+                    appVersionName = json.optString("ver"),
                 )
             }
         }

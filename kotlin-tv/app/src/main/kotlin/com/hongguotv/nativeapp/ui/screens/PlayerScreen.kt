@@ -177,8 +177,6 @@ fun PlayerScreen(
     session: PlayerSession,
     settings: SettingsSnapshot,
     onBack: () -> Unit,
-    /** 用户主动暂停/继续时回调（一起看同步给对端）。 */
-    onPlaybackToggled: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     clock: String = "",
     /** 启动自动播放的候选剧；非空表示处于「选剧第一层」。手动点剧进来为空，行为与原来一致。 */
@@ -502,7 +500,6 @@ fun PlayerScreen(
             PlaybackExtras.REMOTE_PLAY_PAUSE -> {
                 val next = !session.playing
                 session.togglePlay()
-                onPlaybackToggled(next)
             }
             PlaybackExtras.REMOTE_EPISODES -> {
                 episodesOpen = true
@@ -844,10 +841,13 @@ fun PlayerScreen(
                 }
             }
         }
-        // key(needsTexture)：surface 类型变化时销毁旧 AndroidView（onRelease → detachPlayerView）
-        // 并新建（factory → buildVideoLayer → attachPlayerView），让 surface 真正切换。
-        // detachPlayerView 有 identity 检查（只清 === 当前 view 的槽位），重建时序安全。
-        key(needsTexture) {
+        // key(session, needsTexture)：surface 类型变化或 PlayerSession 被替换时，
+        // 销毁旧 AndroidView（onRelease → detachPlayerView）并新建（factory → buildVideoLayer →
+        // attachPlayerView），让新会话的播放器真正绑定到当前画面。
+        // 电视在播时手机流转不同剧/集会重建 Route.Player 的 remember(series.id, handoffNonce)
+        // 会话；若 key 只含 needsTexture，AndroidView 不会重建，新会话的 ExoPlayer 无 surface
+        // 可渲染，表现就是「黑屏但有声音」。detachPlayerView 有 identity 检查，重建时序安全。
+        key(session, needsTexture) {
             AndroidView(
                 factory = { ctx -> buildVideoLayer(ctx, 0) },
                 update = { view ->
@@ -904,7 +904,6 @@ fun PlayerScreen(
                                 session.play()
                                 seekHint = "播放"
                             }
-                            onPlaybackToggled(nextPlaying)
                             hintToken++
                         },
                     )
@@ -965,7 +964,7 @@ fun PlayerScreen(
         // 弹幕不再有独立开关：它属于播控的一部分，跟着播控总开关一起走。
         // DanmakuView 内部用 clipRect 只清/只画实际用到的轨道行，绘制范围可控。
         // 弹幕帧率已固定为标准档（隔帧），不再提供修改选项——避免内联改帧率时 View 重建失效。
-        // 决定性修复（v1.3.1 日志实证）：弹幕 AndroidView 必须随 needsTexture 一起确定性重建。
+        // 决定性修复（v1.3.1 日志实证）：弹幕 AndroidView 必须随 (session, needsTexture) 一起确定性重建。
         // 此前它在 key(needsTexture) 块外：旋转时视频层走 key 重建，弹幕层却因 compose slot
         // 重排被连带 dispose 而不 recreate，isAttachedToWindow 永久变 false（日志 attached=false、
         // 而 buffered=29/ticks=6/ticker=true 等内部状态全好）——View 脱离窗口后系统永不调
@@ -988,7 +987,7 @@ fun PlayerScreen(
         // startDanmaku() 在 danmakuView == null 时直接返回，既不拉弹幕数据也不逐帧绘制，
         // 把这部分开销完全留给第二层。按确定键进入第二层（introLayer=false）时才创建起播。
         if (!introLayer) {
-            key(needsTexture) {
+            key(session, needsTexture) {
                 val danmakuView: android.view.View = remember { DanmakuView(context) }
                 val danmakuRenderer = danmakuView as DanmakuRenderer
                 AndroidView(
@@ -1340,7 +1339,6 @@ fun PlayerScreen(
                                 onClick = {
                                     val next = !session.playing
                                     session.togglePlay()
-                                    onPlaybackToggled(next)
                                     poke()
                                 },
                             )

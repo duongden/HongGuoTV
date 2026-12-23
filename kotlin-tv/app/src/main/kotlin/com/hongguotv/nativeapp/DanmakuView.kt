@@ -990,10 +990,11 @@ class DanmakuView(
         val n = LanModels.danmakuRepeat(repeat)
         val tint = remoteColor(color, clean)
         val wall = SystemClock.uptimeMillis()
-        // 焦点升格完全跟随全局焦点弹幕设置：总开关关闭→不升格；彩蛋档→任意弹幕升格为焦点。
-        // 其余档位由官方弹幕按窗口峰值统计升格；单条跨端弹幕不参与统计，×N 只决定自身爬坡。
+        // 焦点升格由电视端全局焦点弹幕设置决定：总开关关闭→不升格；彩蛋档→任意弹幕升格；
+        // 其余档位→×N 达到「N 条」门槛即升格为焦点弹幕，未达门槛只做普通爬坡。
         val threshold = DanmakuPrefs.focusThreshold(focusThreshold)
-        if (focusEnabled && threshold == DanmakuPrefs.FOCUS_THRESHOLD_EGG) {
+        val promoted = focusEnabled && (threshold == DanmakuPrefs.FOCUS_THRESHOLD_EGG || n >= threshold)
+        if (promoted) {
             pushRemoteHot(clean, tint, n, wall)
             invalidate()
             return

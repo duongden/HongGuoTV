@@ -60,7 +60,7 @@ class LanNodeTest {
         val tvSeen = mutableListOf<LanProtocol.Type>()
         val phoneSeen = mutableListOf<LanProtocol.Type>()
         val tvReady = CountDownLatch(4)
-        val phoneReady = CountDownLatch(2)
+        val phoneReady = CountDownLatch(1)
         val tvDevice = LanProtocol.Device("tv-4", "电视", LanProtocol.Role.TV, 0, "127.0.0.1")
         val phoneDevice = LanProtocol.Device("phone-4", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1")
         val tv = LanNode(loopback, tvDevice, LanProtocol.Role.TV,
@@ -77,9 +77,8 @@ class LanNodeTest {
             phone.send("tv-4", LanProtocol.Type.COMMAND, LanModels.Command(LanProtocol.Action.PLAY).toJson())
             phone.send("tv-4", LanProtocol.Type.DANMAKU, LanModels.Danmaku("好看", null, "手机").toJson())
             phone.send("tv-4", LanProtocol.Type.SYNC_DATA, JSONObject().put("favorites", org.json.JSONArray()))
-            // 电视 → 手机：播放状态 + 一起看
+            // 电视 → 手机：播放状态
             tv.send("phone-4", LanProtocol.Type.PLAY_STATE, LanModels.Playback("s1", "剧").toJson())
-            tv.send("phone-4", LanProtocol.Type.WATCH_PARTY, LanModels.WatchParty(true, "s1").toJson())
             assertTrue("tv seen=$tvSeen", tvReady.await(3, TimeUnit.SECONDS))
             assertTrue("phone seen=$phoneSeen", phoneReady.await(3, TimeUnit.SECONDS))
             assertTrue(LanProtocol.Type.HANDOFF in tvSeen)
@@ -87,7 +86,6 @@ class LanNodeTest {
             assertTrue(LanProtocol.Type.DANMAKU in tvSeen)
             assertTrue(LanProtocol.Type.SYNC_DATA in tvSeen)
             assertTrue(LanProtocol.Type.PLAY_STATE in phoneSeen)
-            assertTrue(LanProtocol.Type.WATCH_PARTY in phoneSeen)
         } finally {
             phone.close(); tv.close()
         }
@@ -203,7 +201,7 @@ class LanNodeTest {
             val pin = tv.issuePin()
             val peer = LanProtocol.Device("tv-big", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1")
             assertTrue(phone.connectTo(peer, pin = pin))
-            // 超过 256KB 的单个 JSON 帧必须只发送失败，不能把已建立的会话关掉。
+            // 超过单帧上限的单个 JSON 帧必须只发送失败，不能把已建立的会话关掉。
             val huge = JSONObject().put("blob", "x".repeat(LanProtocol.MAX_JSON_BYTES + 1024))
             assertFalse(phone.send("tv-big", LanProtocol.Type.SYNC_DATA, huge))
             Thread.sleep(200)

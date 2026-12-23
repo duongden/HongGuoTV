@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.screens
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +40,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,7 +48,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,16 +62,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -76,6 +86,7 @@ import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.ScreenTopBar
 import com.hongguotv.nativeapp.ui.components.SmartImage
+import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.CastPhase
 import com.hongguotv.nativeapp.ui.data.CastState
@@ -91,11 +102,55 @@ import kotlinx.coroutines.delay
 
 private enum class ConnectTab { CAST, PHONE }
 
+private const val LAN_TV_ENTRY_TAG = "lanTvEntry"
+private const val LAN_TV_ENTRY_MARK = "[tv]"
+
+/** 手机「我的」页右上角那枚圆形电视入口，用内联图标直接画进说明文案，而非文字描述。 */
+@Composable
+private fun lanTvEntryInlineContent(tint: Color, size: Dp): Map<String, InlineTextContent> {
+    val placeholder = size.value.sp
+    return mapOf(
+        LAN_TV_ENTRY_TAG to InlineTextContent(
+            Placeholder(
+                width = placeholder,
+                height = placeholder,
+                placeholderVerticalAlign = PlaceholderVerticalAlign.Center,
+            ),
+        ) {
+            Box(
+                Modifier
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(tint.copy(alpha = 0.16f))
+                    .border(d(1f), tint.copy(alpha = 0.5f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.Tv,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size((size.value * 0.6f).dp),
+                )
+            }
+        },
+    )
+}
+
+/** 把提示串里的 [tv] 标记替换为内联电视图标，保留标记后方的全部文字（如收尾的「」」）。 */
+private fun annotateLanEntryHint(hint: String): AnnotatedString = buildAnnotatedString {
+    val parts = hint.split(LAN_TV_ENTRY_MARK, limit = 2)
+    append(parts[0])
+    if (parts.size > 1) {
+        appendInlineContent(LAN_TV_ENTRY_TAG, "[电视]")
+        append(parts[1])
+    }
+}
+
 /**
  * 电视端「互联」页：一个入口，两页可切换。
  *
  * - 「投播」：分享文案识别播放（扫码打开投播页 + 手机访问地址），与手机 App 配对无关；
- * - 「手机互动」：与手机互动（6 位配对码 + 已连手机 + 甩屏/播控/一起看/同步/互传），
+ * - 「手机互动」：与手机互动（6 位配对码 + 已连手机 + 视频流转/手机播控/数据同步/文件接收），
  *   与分享文案无关。
  *
  * 顶栏下方一条分段切换条，遥控器左右键直接切页；配对码 60 秒自动换新并显示倒计时，
@@ -115,35 +170,46 @@ fun ConnectScreen(
     modifier: Modifier = Modifier,
 ) {
     // 不在此处订阅 lan：局域网心跳/倒计时每 250ms 刷新一次，若顶层订阅会连带
-    // 重组整个投播页（含二维码票根）。把订阅下沉到真正用到 lan 的状态胶囊与手机互动页。
+    // 重组整个投播页（含二维码票根）。把订阅下沉到真正用到 lan 的小组件里。
     var tab by remember { mutableStateOf(ConnectTab.CAST) }
-    // 未切过去时页面完全不组合（静止零负载）；切过去先播一次轻量进场动画，
-    // 进场完成后才把 settled 置 true、启动扫光/倒计时等常驻动画，避免瞬间叠加掉帧。
-    var settled by remember { mutableStateOf(false) }
 
     val castTabFocus = remember { FocusRequester() }
     val phoneTabFocus = remember { FocusRequester() }
     val castContentFocus = remember { FocusRequester() }
     val phoneContentFocus = remember { FocusRequester() }
+    val context = LocalContext.current
+    // Android 9 及以下写公共 Download/红果TV 需要运行时存储权限，进「互联」页先申请；
+    // Android 10+ 走 MediaStore 免权限（Manifest 中该权限 maxSdkVersion=28）。
+    val storagePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) vm.toast("未授予存储权限，收到文件无法保存到 Download/红果TV")
+    }
 
     LaunchedEffect(Unit) {
         onStart()
         vm.lan.start()
         vm.lan.reconcile()
-        // 等首帧布局完成后把初始焦点落到分段切换条，遥控器立刻可用。
-        withFrameNanos { }
-        withFrameNanos { }
-        runCatching { castTabFocus.requestFocus() }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+        }
+        // 等首帧布局完成后把初始焦点落到分段切换条，遥控器立刻可用；未 attach 时逐帧重试。
+        repeat(20) {
+            if (castTabFocus.tryRequestFocus()) return@LaunchedEffect
+            withFrameNanos { }
+        }
     }
     DisposableEffect(Unit) {
         onDispose { onStop() }
     }
     // 切页后保证焦点稳定落在新选中项，避免遥控器焦点丢失到页面外。
     LaunchedEffect(tab) {
-        settled = false
-        withFrameNanos { }
-        runCatching {
-            (if (tab == ConnectTab.CAST) castTabFocus else phoneTabFocus).requestFocus()
+        val target = if (tab == ConnectTab.CAST) castTabFocus else phoneTabFocus
+        repeat(20) {
+            if (target.tryRequestFocus()) return@LaunchedEffect
+            withFrameNanos { }
         }
     }
 
@@ -171,24 +237,19 @@ fun ConnectScreen(
                 .padding(horizontal = ui.gutter, vertical = d(14)),
             contentAlignment = Alignment.Center,
         ) {
-            // key(tab)：每次切页重新组合一个只播一次的进场容器（0→1 淡入 + 轻微上浮），
-            // 进场结束后回调 onEntered 启动该页的常驻动画。未选中的页不在此组合 = 静止。
-            key(tab) {
-                ConnectPageEnter(onEntered = { settled = true }) {
-                    when (tab) {
-                        ConnectTab.CAST -> CastPage(
-                            state = state,
-                            focusRequester = castContentFocus,
-                            onRestart = onRestart,
-                            animate = settled,
-                        )
-                        ConnectTab.PHONE -> PhonePage(
-                            vm = vm,
-                            focusRequester = phoneContentFocus,
-                            animate = settled,
-                        )
-                    }
-                }
+            // 直接换页：不对整页套 graphicsLayer 淡入/位移。
+            // 电视上整页离屏合成会让「投播 ↔ 手机互动」切换瞬间严重掉帧，
+            // 还容易残留左半边登机牌的旧画面；未选中的页不组合 = 静止零负载。
+            when (tab) {
+                ConnectTab.CAST -> CastPage(
+                    state = state,
+                    focusRequester = castContentFocus,
+                    onRestart = onRestart,
+                )
+                ConnectTab.PHONE -> PhonePage(
+                    vm = vm,
+                    focusRequester = phoneContentFocus,
+                )
             }
         }
     }
@@ -276,18 +337,22 @@ private fun ConnectSegmentItem(
                 if (active) Gold.Core else Color.Transparent,
                 RoundedCornerShape(d(999)),
             )
-            .focusRequester(focusRequester)
-            .focusable(interactionSource = interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onSelect)
-            // 遥控器左右键直接在两页之间切换，不必退回主页再选入口。
+            // onKeyEvent 必须在 focusable / clickable 之前：这样它包住焦点节点，
+            // 方向键先到这里被消费，不会被 Compose 焦点系统当成「在两枚分段按钮间移动焦点」。
+            // 原先放在 focusable 之后，左右键只移动了焦点、没有切页，需要再按确定才切。
             .onKeyEvent { e ->
-                if (e.type == KeyEventType.KeyDown && e.key == switchKey) {
-                    onSwitch()
+                val confirm = e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter
+                if (e.key == switchKey || confirm) {
+                    if (e.type == KeyEventType.KeyDown) onSwitch()
+                    // KeyDown 与 KeyUp 都消费，避免 clickable 在 KeyUp 再触发 onSelect 把页切回去。
                     true
                 } else {
                     false
                 }
             }
+            .focusRequester(focusRequester)
+            .focusable(interactionSource = interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onSelect)
             .padding(vertical = d(11)),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
@@ -308,36 +373,6 @@ private fun ConnectSegmentItem(
     }
 }
 
-// ------------------------------------------------------------------ 切页进场动画
-
-/**
- * 单次进场动画：透明度 0→1 + 12dp 轻微上浮，260ms 完成。
- * 只在切到本页时由 key(tab) 触发一次；结束后回调 onEntered，由父级启动常驻动画。
- * 进场期间不跑任何无限动画，避免切页瞬间掉帧。
- */
-@Composable
-private fun ConnectPageEnter(
-    onEntered: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    val enter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        enter.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
-        onEntered()
-    }
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                alpha = enter.value
-                translationY = (1f - enter.value) * 12.dp.toPx()
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        content()
-    }
-}
-
 // ------------------------------------------------------------------ 页一：投播（分享文案识别播放）
 
 @Composable
@@ -345,7 +380,6 @@ private fun CastPage(
     state: CastState,
     focusRequester: FocusRequester,
     onRestart: () -> Unit,
-    animate: Boolean = true,
 ) {
     // 「登机牌」大气横构图：左边大字与状态、右边可撕的二维码票根，底部四步流程。
     // 复用旧 CastScreen 的成熟版式，只把重复的「局域网互动」入口换成通道重启键。
@@ -361,7 +395,7 @@ private fun CastPage(
                 onRestart = onRestart,
                 restartFocus = focusRequester,
             )
-            TicketQr(state, animate = animate)
+            TicketQr(state)
         }
         Spacer(Modifier.height(d(20)))
         StepStrip(state)
@@ -374,33 +408,31 @@ private fun CastPage(
 private fun PhonePage(
     vm: AppViewModel,
     focusRequester: FocusRequester,
-    animate: Boolean = true,
 ) {
     // 与投播页完全同构的「登机牌」横构图：左栏大字与状态，右栏可撕的 6 位配对码票根，
-    // 底部四步流程条。倒计时只在票根内的最小组件里秒级刷新，不触发整页重组。
-    val lan by vm.lan.state.collectAsStateWithLifecycle()
+    // 底部四步流程条。lan 心跳订阅下沉到各状态小组件，整页静态部分不随心跳重组。
     Column(Modifier.widthIn(max = d(1180)).fillMaxWidth()) {
         Row(
             Modifier.weight(1f, fill = false),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PhoneCopy(
-                lan = lan,
+                vm = vm,
                 modifier = Modifier.weight(1f).padding(end = d(44)),
-                onSync = { vm.lan.syncNow() },
+                onSync = { vm.lan.syncNow(manual = true) },
                 actionFocus = focusRequester,
             )
-            PinTicket(lan = lan, vm = vm, animate = animate)
+            PinTicket(vm = vm)
         }
         Spacer(Modifier.height(d(20)))
-        PhoneStepStrip(lan = lan)
+        PhoneStepStrip(vm = vm)
     }
 }
 
 /** 左栏：与投播页 CastCopy 同样的远看大字 + 状态块 + 访问/操作条。 */
 @Composable
 private fun PhoneCopy(
-    lan: LanState,
+    vm: AppViewModel,
     modifier: Modifier = Modifier,
     onSync: () -> Unit,
     actionFocus: FocusRequester? = null,
@@ -430,7 +462,7 @@ private fun PhoneCopy(
             letterSpacing = (-0.4).sp,
         )
         Text(
-            "甩屏与同看",
+            "视频流转与互动",
             style = MaterialTheme.typography.displaySmall,
             color = Gold.Core,
             fontWeight = FontWeight.Bold,
@@ -438,14 +470,31 @@ private fun PhoneCopy(
         )
         Spacer(Modifier.height(d(16)))
         Text(
-            "手机打开红果 App，进入「我的 → 连接电视」\n输入 6 位配对码即可直连，甩屏、播控、一起看与同步",
+            buildAnnotatedString {
+                append("手机打开红果TV，进入「我的 → ")
+                appendInlineContent(LAN_TV_ENTRY_TAG, "[电视]")
+                append("」\n输入 6 位配对码即可直连，视频流转、手机播控、数据同步与文件接收")
+            },
+            inlineContent = lanTvEntryInlineContent(Gold.Core, d(26)),
             style = MaterialTheme.typography.bodyLarge,
             color = Paper.Secondary,
             modifier = Modifier.widthIn(max = d(560)),
         )
         Spacer(Modifier.height(d(26)))
+        PhoneLinkStatus(vm = vm, onSync = onSync, actionFocus = actionFocus)
+    }
+}
 
-        val peer = lan.connected
+/** 左栏动态状态块：单独订阅 250ms 心跳，不连累上方静态标题与内联图标。 */
+@Composable
+private fun PhoneLinkStatus(
+    vm: AppViewModel,
+    onSync: () -> Unit,
+    actionFocus: FocusRequester? = null,
+) {
+    val lan by vm.lan.state.collectAsStateWithLifecycle()
+    val peer = lan.connected
+    Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ConnectDot(if (peer != null) Gold.Core else if (lan.available) Gold.Core else Rouge.Bright)
             Spacer(Modifier.width(d(12)))
@@ -458,7 +507,7 @@ private fun PhoneCopy(
                 if (peer != null) {
                     Spacer(Modifier.height(d(3)))
                     Text(
-                        "一起看：${if (lan.watchParty) "进行中" else "未开启"} · 同步：${lan.syncStatus.ifBlank { "已就绪" }}",
+                        "同步：${lan.syncStatus.ifBlank { "已就绪" }}",
                         style = MaterialTheme.typography.bodySmall,
                         color = Paper.Tertiary,
                     )
@@ -488,7 +537,7 @@ private fun PhoneCopy(
             }
             if (peer != null) {
                 Spacer(Modifier.width(d(12)))
-                ConnectAction("同步资料", Icons.Rounded.CloudSync, actionFocus, onSync)
+                ConnectAction("数据同步", Icons.Rounded.CloudSync, actionFocus, onSync)
             }
         }
     }
@@ -496,13 +545,14 @@ private fun PhoneCopy(
 
 /** 右栏：与投播票根同款的暖白「配对票根」——6 位配对码 + 60 秒倒计时环。 */
 @Composable
-private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) {
+private fun PinTicket(vm: AppViewModel) {
+    val lan by vm.lan.state.collectAsStateWithLifecycle()
     val notch = Color(0xFF07080D)
     val connected = lan.connected != null
-    Box {
+    Box(Modifier.width(d(338))) {
         Column(
             Modifier
-                .width(d(338))
+                .fillMaxWidth()
                 .clip(RoundedCornerShape(d(24)))
                 .background(TicketPaper)
                 .border(d(1f), Gold.Core.copy(alpha = 0.55f), RoundedCornerShape(d(24)))
@@ -560,7 +610,7 @@ private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) 
             Spacer(Modifier.height(d(16)))
             // 倒计时隔离在独立组件里：每秒最多一次状态变化，只重组这个小圆环。
             if (!connected) {
-                PinCountdown(lan = lan, vm = vm, animate = animate)
+                PinCountdown(lan = lan, vm = vm)
             } else {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -570,7 +620,7 @@ private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) 
                     ConnectDot(Gold.Core)
                     Spacer(Modifier.width(d(10)))
                     Text(
-                        "已连接 · ${lan.connected.name}",
+                        "已连接 · ${lan.connected?.name.orEmpty()}",
                         style = MaterialTheme.typography.titleSmall,
                         color = QrInk.copy(alpha = 0.8f),
                         fontWeight = FontWeight.SemiBold,
@@ -580,7 +630,12 @@ private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) 
 
             Spacer(Modifier.height(d(14)))
             Text(
-                "手机「我的 → 连接电视」输入配对码",
+                buildAnnotatedString {
+                    append("手机「我的 → ")
+                    appendInlineContent(LAN_TV_ENTRY_TAG, "[电视]")
+                    append("」输入配对码")
+                },
+                inlineContent = lanTvEntryInlineContent(QrInk.copy(alpha = 0.82f), d(20)),
                 style = MaterialTheme.typography.titleSmall,
                 color = QrInk.copy(alpha = 0.82f),
                 fontWeight = FontWeight.SemiBold,
@@ -615,7 +670,7 @@ private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) 
 
         TicketNotch(notch, Alignment.TopStart, Modifier.offset(x = -d(8), y = d(39)))
         TicketNotch(notch, Alignment.TopEnd, Modifier.offset(x = d(8), y = d(39)))
-        ScanSweep(active = animate && !connected && lan.pin.isNotBlank())
+        ScanSweep(active = !connected && lan.pin.isNotBlank())
     }
 }
 
@@ -624,15 +679,13 @@ private fun PinTicket(lan: LanState, vm: AppViewModel, animate: Boolean = true) 
  * 避免每 250ms 重组整页。归零时主动换新，与 LanHub 心跳上的过期换新互为兜底。
  */
 @Composable
-private fun PinCountdown(lan: LanState, vm: AppViewModel, animate: Boolean = true) {
+private fun PinCountdown(lan: LanState, vm: AppViewModel) {
     val pin = lan.pin
     val connected = lan.connected != null
-    // 进场动画完成前静默显示当前真实剩余秒数，不启动 250ms 循环、不触发任何重组。
     var remainSec by remember(pin) {
         mutableStateOf(((vm.lan.pinRemainingMs() + 999) / 1000).coerceIn(0L, 60L))
     }
-    LaunchedEffect(pin, connected, animate) {
-        if (!animate) return@LaunchedEffect
+    LaunchedEffect(pin, connected) {
         while (true) {
             val left = vm.lan.pinRemainingMs()
             val sec = ((left + 999) / 1000).coerceIn(0L, 60L)
@@ -686,12 +739,13 @@ private fun PinCountdown(lan: LanState, vm: AppViewModel, animate: Boolean = tru
 
 /** 底部四步流程条：与投播页 StepStrip 同款视觉，随连接进度点亮。 */
 @Composable
-private fun PhoneStepStrip(lan: LanState, modifier: Modifier = Modifier) {
+private fun PhoneStepStrip(vm: AppViewModel, modifier: Modifier = Modifier) {
+    val lan by vm.lan.state.collectAsStateWithLifecycle()
     val steps = listOf(
         "连同一 Wi-Fi" to "手机与电视在同一网络",
-        "输入配对码" to "手机「我的 → 连接电视」",
+        "输入配对码" to "手机「我的 → $LAN_TV_ENTRY_MARK」",
         "配对直连" to "6 位码 · 60 秒自动换新",
-        "甩屏与同看" to "接力 · 播控 · 同步",
+        "视频流转与互动" to "视频流转 · 手机播控 · 数据同步 · 文件接收",
     )
     val active = when {
         lan.connected != null -> 3
@@ -734,7 +788,8 @@ private fun PhoneStepStrip(lan: LanState, modifier: Modifier = Modifier) {
                     )
                     Spacer(Modifier.height(d(2)))
                     Text(
-                        hint,
+                        if (hint.contains(LAN_TV_ENTRY_MARK)) annotateLanEntryHint(hint) else AnnotatedString(hint),
+                        inlineContent = lanTvEntryInlineContent(Paper.Tertiary, d(14)),
                         style = MaterialTheme.typography.labelSmall,
                         color = Paper.Tertiary,
                         maxLines = 1,

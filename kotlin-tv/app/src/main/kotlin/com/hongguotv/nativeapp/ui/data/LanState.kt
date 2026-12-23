@@ -31,15 +31,8 @@ data class LanState(
     val pin: String = "",
     /** 手机端配对状态文案。 */
     val pairMessage: String = "",
-    /** 对端最近一次上报的播放状态（手机副屏 / 回家续播 / 同看）。 */
+    /** 对端最近一次上报的播放状态（手机副屏 / 回家续播）。 */
     val remotePlayback: LanModels.Playback? = null,
-    /** 双屏同看是否开启（电视为唯一 host，手机跟随）。 */
-    val watchParty: Boolean = false,
-    val watchPartyHost: Boolean = false,
-    /** 手机端：已发出一起看邀请、正在等电视同意；此期间手机暂停且禁止播放。 */
-    val partyPendingApproval: Boolean = false,
-    /** 电视端：收到的待处理一起看邀请（弹同意/拒绝弹窗）。 */
-    val partyInvite: LanModels.Playback? = null,
     /** 最近一次资料同步结果文案。 */
     val syncStatus: String = "",
     /** 文件传输进度文案。 */

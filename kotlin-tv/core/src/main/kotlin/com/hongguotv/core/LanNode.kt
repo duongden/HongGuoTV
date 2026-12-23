@@ -71,6 +71,15 @@ class LanNode(
     val tcpPort: Int get() = listener.localPort
     val connectedPeers: List<LanProtocol.Device> get() = peers.values.mapNotNull { it.peer }
 
+    /**
+     * PONG 超时可按前后台动态调整：前台保持 15s 快速发现真断联，
+     * 手机切后台时放宽到 45s，避免短暂系统调度/网络抖动被误判为掉线。
+     */
+    @Volatile private var pongTimeoutMs: Long = LanProtocol.PONG_TIMEOUT_MS
+    fun setPongTimeoutMs(timeoutMs: Long) {
+        pongTimeoutMs = timeoutMs.coerceAtLeast(LanProtocol.PONG_TIMEOUT_MS)
+    }
+
     init {
         require(LanProtocol.isLanAddress(address, allowLoopback)) { "局域网节点必须绑定局域网 IPv4" }
         // 通配监听：多网卡（Wi-Fi / 网线）时广播可能从任意网卡发出，手机会连广播包里的真实源 IP；
@@ -145,6 +154,7 @@ class LanNode(
             val hello = JSONObject()
                 .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                 .put("port", tcpPort).put("addr", address.hostAddress)
+                .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
             if (!pin.isNullOrBlank()) hello.put("pin", pin)
             if (!token.isNullOrBlank()) hello.put("token", token)
             // 手机侧持久身份凭证：电视端据此校验，而非仅凭可伪造的 deviceId。
@@ -172,6 +182,8 @@ class LanNode(
                 tcpPort = data.optInt("port", device.tcpPort),
                 address = device.address,
                 lastSeenMs = System.currentTimeMillis(),
+                appVersionCode = data.optLong("vcode").takeIf { it > 0L } ?: device.appVersionCode,
+                appVersionName = data.optString("ver").ifBlank { device.appVersionName },
             )
             val session = Session(socket, peer)
             peers[peer.id] = session
@@ -271,6 +283,8 @@ class LanNode(
                 tcpPort = remotePort,
                 address = data.optString("addr").ifBlank { session.socket.inetAddress.hostAddress },
                 lastSeenMs = System.currentTimeMillis(),
+                appVersionCode = data.optLong("vcode"),
+                appVersionName = LanProtocol.safeText(data.optString("ver"), 32),
             )
             val clientToken = data.optString("clientToken")
             // 真正的认证：必须持有该 id 绑定的 clientToken，或用有效的 6 位配对码首次绑定。
@@ -298,6 +312,7 @@ class LanNode(
                 JSONObject()
                     .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                     .put("port", tcpPort).put("addr", address.hostAddress)
+                    .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
                     .put("token", serverToken),
             )
             if (!tokenOk) {
@@ -332,7 +347,7 @@ class LanNode(
             Thread.sleep(LanProtocol.PING_INTERVAL_MS)
             val now = System.currentTimeMillis()
             peers.values.forEach { session ->
-                if (now - session.lastPongAt > LanProtocol.PONG_TIMEOUT_MS) {
+                if (now - session.lastPongAt > pongTimeoutMs) {
                     session.close()
                     val peer = session.peer
                     if (peer != null && peers.remove(peer.id, session)) {
@@ -358,7 +373,7 @@ class LanNode(
             if (closed.get()) return false
             // 先编码再查上限：超限只丢弃这一条消息并返回 false，绝不关闭整条会话。
             // 之前 writeFrame 抛「帧过大」被 runCatching 当成网络异常直接 close()，
-            // 连接成功后的首包同步一旦超 256KB，就会把刚建立的连接瞬间掐断。
+            // 连接成功后的首包同步一旦超单帧上限，就会把刚建立的连接瞬间掐断。
             val payload = runCatching {
                 LanProtocol.envelope(type, data).toString().toByteArray(Charsets.UTF_8)
             }.getOrNull() ?: return false

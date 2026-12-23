@@ -278,7 +278,7 @@ private fun MobileAppContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // 局域网互传的文件选择器：选中的文件复制到应用缓存目录后交给 LanHub 发送。
+    // 局域网传送文件的选择器：选中的文件复制到应用缓存目录后交给 LanHub 发送。
     val lanFileLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
     ) { uri ->
@@ -308,6 +308,18 @@ private fun MobileAppContent(
     // 避免「返回首页后会话刚建好就被 release，首页退化成自建试看、进全屏又另起一个」。
     val sharedPlayer = FeedPlaybackHolder.session
     val hostActivity = remember(context) { context.findActivity() }
+    // 局域网「传送文件」收到 APK：自动申请「安装未知应用」权限并拉起系统安装器。
+    LaunchedEffect(Unit) {
+        vm.incomingApk.collect { path ->
+            val activity = hostActivity ?: return@collect
+            vm.consumeIncomingApk()
+            runCatching { AppUpdateInstaller.installApk(activity, java.io.File(path)) }
+                .onSuccess { launched ->
+                    if (!launched) vm.toast("已打开安装权限页，允许后返回将自动继续安装")
+                }
+                .onFailure { vm.toast(it.message ?: "无法启动安装，请在文件管理中打开安装包") }
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             // 仅在 Activity 真正结束时释放；配置重建/组合重组保留同一个会话。
@@ -319,10 +331,13 @@ private fun MobileAppContent(
     LaunchedEffect(themeStyle) {
         if (themeStyle != MobileThemeStyle.IMMERSIVE) FeedPlaybackHolder.release()
     }
-    // 局域网：非播放页（首页沉浸 feed）时把共享播放器登记为活跃会话，任意场景都能甩屏/同步进度。
-    // 第二层播放页由 MobilePlayerScreen 自己登记，这里不插手，避免两层互相覆盖。
+    // 局域网：非播放页（首页沉浸 feed）时把共享播放器登记为活跃会话，任意场景都能视频流转/同步进度。
+    // 第二层播放页由 MobilePlayerScreen 自己登记，这里不插手，避免两层互相覆盖；
+    // 已释放的共享会话也不登记，防止 activePlayer 指向死会话导致误报「手机未播放」。
     LaunchedEffect(sharedPlayer, route) {
-        if (route !is MobileRoute.Player) vm.setActivePlayer(sharedPlayer)
+        if (route !is MobileRoute.Player) {
+            sharedPlayer?.takeIf { !it.isReleased }?.let { vm.setActivePlayer(it) }
+        }
     }
     // 停住页切剧：由 feed 的 LaunchedEffect 驱动（series.episodes 自带，零 detail 请求）。
     fun activateFeedSeries(session: PlayerSession, series: Series) {
@@ -459,17 +474,20 @@ private fun MobileAppContent(
         route = if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex) else MobileRoute.Main
     }
 
-    // 局域网甩屏接力 / 回家续播：一次性开播请求，消费后立即清空。
+    // 局域网视频流转 / 回家续播：一次性开播请求，消费后立即清空。
     LaunchedEffect(state.lanOpen) {
         val open = state.lanOpen ?: return@LaunchedEffect
         vm.consumeLanOpen()
-        navigate(MobileRoute.Player(open.series, open.episodes, open.episodeIndex, open.positionMs))
+        // 同剧同集已在播放页时直接复用会话 seek+play；否则按 nonce 重建会话按新进度起播。
+        if (!vm.applyHandoffToActivePlayer(open.series.id, open.episodeIndex, open.positionMs)) {
+            navigate(
+                MobileRoute.Player(
+                    open.series, open.episodes, open.episodeIndex, open.positionMs,
+                    handoffNonce = open.nonce,
+                ),
+            )
+        }
     }
-    // 一起看对端退出播放：本端也从播放页退回。
-    LaunchedEffect(state.lanExitPlaybackSeq) {
-        if (state.lanExitPlaybackSeq > 0 && route is MobileRoute.Player) goBack()
-    }
-
     fun selectTab(next: MobileTab) {
         tab = next
         backStack.clear()
@@ -723,6 +741,21 @@ private fun MobileAppContent(
         )
     }
 
+    // 系统返回分层（由深到浅，弹层/覆盖层各自的 BackHandler 后注册、优先级更高）：
+    //   弹层/详情覆盖层 → 二级路由回退 → 非首页 tab 回首页 → 首页双击退出。
+    // 首页必须常驻一层 BackHandler：否则停在首页时所有处理器都 disabled，系统返回会落到
+    // Activity 默认行为直接退出 app，表现为「有时页面返回、有时突然退出」。
+    var lastHomeBackAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(route, tab) { lastHomeBackAt = 0L }
+    BackHandler(enabled = route == MobileRoute.Main && tab == MobileTab.HOME && !detailOverlayOpen) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastHomeBackAt < 2_000L) {
+            context.findActivity()?.finish()
+        } else {
+            lastHomeBackAt = now
+            vm.toast("再按一次退出应用")
+        }
+    }
     // 二级页面的系统返回：交给页面栈回退（播放页与底部面板各有自己的更内层返回处理）。
     // 播放页详情覆盖层打开时让位给覆盖层自己的 BackHandler（关闭覆盖层、原样续播）。
     BackHandler(enabled = route != MobileRoute.Main && !detailOverlayOpen) { goBack() }
@@ -1078,12 +1111,6 @@ private fun MobileAppContent(
                     seed = seed,
                     onBack = { playerDetailOverlay = null },
                     onPlay = { series, episodes, index, position ->
-                        // 一起看由电视端唯一控制剧/集：手机详情覆盖层里的「立即播放」会切剧/切集，
-                        // 一律拦截，只提示，避免把手机自己切走再被电视心跳拉回。
-                        if (vm.lan.state.value.watchParty) {
-                            vm.toast("一起看由电视控制选集，可在电视上切换")
-                            return@MobileDetailScreen
-                        }
                         // 覆盖层里主动选了剧集：关掉覆盖层并正式切到该集播放（新建会话）。
                         // 先把第一层共享会话彻底停掉（覆盖层的静默暂停可能因关闭时序被恢复），
                         // 否则新的全屏会话起播后，旧会话还在后面出声。

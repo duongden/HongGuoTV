@@ -91,6 +91,8 @@ dependencies {
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 正式 ADB 直连通道（未装红果TV 的 Android TV 遥控与安装），纯 Kotlin 无 native，minSdk 23。
+    implementation("com.flyfishxu:kadb:2.1.1")
     implementation(project(":core")) { exclude(group = "org.json") }
     implementation(project(":playback-js"))
     implementation(project(":playback-api"))

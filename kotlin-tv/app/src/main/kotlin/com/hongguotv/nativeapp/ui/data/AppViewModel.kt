@@ -139,6 +139,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val lan = com.hongguotv.nativeapp.LanHub.get(app)
     /** 当前前台活跃的播放会话，由两端播放页注册/注销；LanHub 只读它的状态与播控。 */
     @Volatile private var activePlayer: com.hongguotv.nativeapp.ui.player.PlayerSession? = null
+    /** 最近一次有效注册的会话：Compose 注销时序交错时兜底，只要它未释放就说明仍在播。 */
+    @Volatile private var lastPlayerSession: com.hongguotv.nativeapp.ui.player.PlayerSession? = null
+    /** 活跃会话是否由第二层主动播放页注册（首页第一层视频流为 false）。 */
+    @Volatile private var activePlayerExplicit = false
+    /** 打开 App 前的历史最近一条快照，避免首页第一层视频流写历史后顶掉「在外看的那条」。 */
+    @Volatile private var startupRecentPlayback: com.hongguotv.core.LanModels.Playback? = null
     /** 手机端离线缓存管理器（进程单例），供缓存页、下载设置与播放页加入缓存共用。 */
     val downloadManager = MobileDownloadManager.get(app)
     private val prefs = app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
@@ -310,8 +316,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 首页视频流「记入观看历史」策略。手机端主题样式页可改，持久化到 prefs。
-     * 播放器通过 [feedHistoryPolicy] 实时读取；TV 端完全不读这个值（走 LEGACY 原行为）。
+     * 首页视频流「记入观看历史」策略。设置页可改，持久化到 prefs。
+     * 手机与电视端第一层播放器均通过 [feedHistoryPolicy] 实时读取；第二层自建 session 不读。
      * 默认「播完第一集」：看完整第一集才记，避免刷一屏就堆一堆只看开头的新剧。
      */
     private val _feedHistoryPolicy = MutableStateFlow(
@@ -506,6 +512,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sleepFire = MutableSharedFlow<SleepAction>(extraBufferCapacity = 1)
     val sleepFire: SharedFlow<SleepAction> = _sleepFire.asSharedFlow()
     private var sleepJob: Job? = null
+
+    /** 局域网收到 APK 后，通知 UI 申请「安装未知应用」权限并拉起系统安装器（绝对路径）。 */
+    private val _incomingApk = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val incomingApk: SharedFlow<String> = _incomingApk.asSharedFlow()
+    @Volatile private var pendingIncomingApk = ""
+    fun consumeIncomingApk() { pendingIncomingApk = "" }
 
     /**
      * 启动自动播放的切剧池。冷启动只等第 1 页（1 次运行时 + 网络）即起播，
@@ -819,6 +831,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast("本地数据读取失败：$message", NoticeKind.ERROR)
             },
             onReady = {
+                // 本地历史刚加载完、首页视频流尚未起播写历史，此刻快照「在外看过的最近一条」。
+                startupRecentPlayback = library.history().firstOrNull()?.let(::buildRecentPlayback)
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }
                 refreshLibraryState()
                 // 启动页为「推荐放映」时 feed 绝对优先：门控阶段不预加载首页，
@@ -2794,6 +2808,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** App 回到前台：只在正停在展示云端数据的页面时补拉；切后台期间云端可能已变。 */
     fun onAppForeground() {
         appInForeground = true
+        lan.setBackground(false)
         lan.start()
         if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
         // 后台期间可能断网或进程被冻结，攒下的动作在这里先补掉。
@@ -2801,12 +2816,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 停在设置页/播放页时不必拉：等用户切到首页/追剧/账户，由 syncIfStale 接手。
         if (cloudSyncVisible && !playerVisible) syncIfStale(0)
         startAutoSync()
+        // 从「允许安装未知应用」设置页返回时，若权限已授予则自动继续拉起局域网收到的 APK 安装器。
+        val pending = pendingIncomingApk
+        if (pending.isNotBlank() && com.hongguotv.nativeapp.AppUpdateInstaller.canInstall(getApplication<Application>())) {
+            _incomingApk.tryEmit(pending)
+        }
     }
 
-    /** App 切后台：停掉轮询省电，避免后台空跑 JS runtime。 */
+    /** App 切后台：停掉云端轮询省电，但局域网通道必须常驻，否则切后台传文件/收文件/同步会秒断。 */
     fun onAppBackground() {
         appInForeground = false
-        lan.stop()
+        // 刻意不调用 lan.stop()：此前切后台即关闭 UDP 发现、TCP 长连接与在途文件流，
+        // 用户一按 Home 就断连，文件根本传不完。后台空闲时由 setBackground 释放多播锁省电，
+        // 有连接或在途传输时仍保持 LAN 与传输锁常驻。
+        lan.setBackground(true)
         stopAutoSync()
         // 切后台前把队列里没推成的动作再试一次：用户很可能就是去官方 App 看记录，
         // 这一轮成功与否直接决定「那边能不能马上看到」。失败也会落盘，下次回前台再补。
@@ -2815,44 +2838,147 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 局域网互动（TV ↔ 手机，仅局域网）
 
-    /** 播放页注册/注销当前活跃会话，供 LanHub 读取状态与执行远端播控。 */
-    fun setActivePlayer(session: com.hongguotv.nativeapp.ui.player.PlayerSession?) {
-        activePlayer = session
+    /**
+     * 播放页注册/注销当前活跃会话，供 LanHub 读取状态与执行远端播控。
+     *
+     * 优先级保护：手机端「连接页」会把首页共享会话以 explicit=false 登记，
+     * 而「第二层播放页」以 explicit=true 登记；若播放页会话仍有效，
+     * 低优先级的共享会话与通用清空都不得覆盖它，否则在播放页点「流转」
+     * 会误判成「手机当前未播放」，或把首页 feed 的剧当成正在播的内容。
+     */
+    fun setActivePlayer(session: com.hongguotv.nativeapp.ui.player.PlayerSession?, explicit: Boolean = false) {
+        if (session != null) {
+            lastPlayerSession = session
+            if (!explicit && activePlayerExplicit && activePlayer?.takeIf { !it.isReleased } != null) return
+            activePlayer = session
+            activePlayerExplicit = explicit
+            return
+        }
+        if (activePlayerExplicit && activePlayer?.takeIf { !it.isReleased } != null) return
+        activePlayer = null
+        activePlayerExplicit = false
     }
+
+    /** 仅当当前活跃会话就是 [session] 时才清空，避免旧播放页 dispose 误清掉新会话。 */
+    fun clearActivePlayer(session: com.hongguotv.nativeapp.ui.player.PlayerSession?) {
+        if (session == null || activePlayer === session) {
+            activePlayer = null
+            activePlayerExplicit = false
+        }
+    }
+
+    /** 实际可用的播放会话：优先活跃会话，失效时回退到仍未释放的最近会话。 */
+    private fun livePlayer(): com.hongguotv.nativeapp.ui.player.PlayerSession? =
+        activePlayer?.takeIf { !it.isReleased }
+            ?: lastPlayerSession?.takeIf { !it.isReleased }
+
+    private fun playbackOf(s: com.hongguotv.nativeapp.ui.player.PlayerSession?): com.hongguotv.core.LanModels.Playback? {
+        val session = s ?: return null
+        if (session.isReleased) return null
+        val local = lan.state.value
+        return com.hongguotv.core.LanModels.Playback(
+            seriesId = session.series.id,
+            title = session.series.title,
+            cover = session.series.cover,
+            episodeId = session.currentEpisodeId,
+            episodeIndex = session.index,
+            episodeCount = session.episodes.size,
+            episodeLabel = "第${session.index + 1}集",
+            positionMs = session.position,
+            durationMs = session.duration,
+            playing = session.playing,
+            episodes = session.episodes,
+            senderName = local.deviceName,
+            volume = runCatching {
+                val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+                if (max > 0) am!!.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) * 100 / max else -1
+            }.getOrDefault(-1),
+        )
+    }
+
+    /** 播放页直接拿本页会话发起视频流转：不依赖全局活跃会话的注册/释放时序，避免误报「手机当前未在播放」。 */
+    fun handoffFromPlayer(session: com.hongguotv.nativeapp.ui.player.PlayerSession) {
+        lan.handoff(playbackOf(session))
+    }
+
+    private fun buildRecentPlayback(p: com.hongguotv.core.BackupProgress): com.hongguotv.core.LanModels.Playback =
+        com.hongguotv.core.LanModels.Playback(
+            seriesId = p.series.id,
+            title = p.series.title,
+            cover = p.series.cover,
+            episodeId = p.episodeId,
+            episodeIndex = p.episodeIndex,
+            episodeCount = p.episodeCount.coerceAtLeast(p.series.episodes.size),
+            episodeLabel = "第${p.episodeIndex + 1}集",
+            positionMs = p.position,
+            durationMs = p.duration,
+            playing = false,
+            episodes = p.series.episodes,
+            senderName = lan.state.value.deviceName,
+        )
 
     fun consumeLanOpen() {
         _state.update { it.copy(lanOpen = null) }
     }
 
+    /** 每次局域网流转开播自增，用于同剧再次流转时强制重建播放会话。 */
+    private val lanOpenSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * 已在播放页且同剧同集时直接复用现有会话，按对端进度 seek 并起播：
+     * 「从电视接回手机、再手动流转回电视」时电视仍停在同一部剧的播放页（暂停态），
+     * 若只重设 Route.Player，两端 remember(series.id) 都不会重建会话，表现为流转不动。
+     * 返回 false 时由调用方走重建路由（同剧不同集等场景）。
+     */
+    fun applyHandoffToActivePlayer(seriesId: String, episodeIndex: Int, positionMs: Long): Boolean {
+        val s = livePlayer() ?: return false
+        // 必须同时校验剧 ID：只比对集号时，本机正在播 A 剧第 3 集、对端流转 B 剧第 3 集
+        // 会误复用 A 剧会话 seek+play，表现为「流转了 B 剧却还在播 A 剧」。
+        if (s.series.id != seriesId || s.index != episodeIndex) return false
+        activePlayer = s
+        s.seekTo(positionMs)
+        s.play()
+        return true
+    }
+
     private fun installLanHooks() {
         lan.hooks = object : com.hongguotv.nativeapp.LanHub.Hooks {
-            override fun currentPlayback(): com.hongguotv.core.LanModels.Playback? {
-                val s = activePlayer ?: return null
-                if (s.isReleased) return null
-                val local = lan.state.value
-                return com.hongguotv.core.LanModels.Playback(
-                    seriesId = s.series.id,
-                    title = s.series.title,
-                    cover = s.series.cover,
-                    episodeId = s.currentEpisodeId,
-                    episodeIndex = s.index,
-                    episodeCount = s.episodes.size,
-                    episodeLabel = "第${s.index + 1}集",
-                    positionMs = s.position,
-                    durationMs = s.duration,
-                    playing = s.playing,
-                    episodes = s.episodes,
-                    senderName = local.deviceName,
-                    volume = runCatching {
-                        val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-                        val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
-                        if (max > 0) am!!.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) * 100 / max else -1
-                    }.getOrDefault(-1),
-                )
+            override fun currentPlayback(): com.hongguotv.core.LanModels.Playback? = playbackOf(livePlayer())
+
+            override fun explicitPlayback(): com.hongguotv.core.LanModels.Playback? =
+                livePlayer().takeIf { activePlayerExplicit }?.let(::playbackOf)
+
+            override fun recentPlayback(): com.hongguotv.core.LanModels.Playback? {
+                // 快照的剧若仍在历史里就优先用它（首页 feed 新写的记录不会顶掉它）；
+                // 若已被用户移出历史，再回退到实时历史第一条。
+                val snapshot = startupRecentPlayback
+                if (snapshot != null && snapshot.seriesId.isNotBlank() &&
+                    library.history().any { it.series.id == snapshot.seriesId }
+                ) return snapshot
+                val p = library.history().firstOrNull() ?: return null
+                if (p.series.id.isBlank()) return null
+                return buildRecentPlayback(p)
             }
 
             override fun applyCommand(command: com.hongguotv.core.LanModels.Command) {
-                val s = activePlayer ?: return
+                if (command.action == com.hongguotv.core.LanProtocol.Action.KEY) {
+                    // 注入到当前 Activity：首页、菜单、播放页都能导航，不依赖 activePlayer。
+                    val code = command.keyCode
+                    if (code != 0) {
+                        viewModelScope.launch {
+                            val activity = com.hongguotv.nativeapp.ui.LanRemoteActivityHolder.current ?: return@launch
+                            val down = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code)
+                            val up = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code)
+                            runCatching {
+                                activity.dispatchKeyEvent(down)
+                                activity.dispatchKeyEvent(up)
+                            }
+                        }
+                    }
+                    return
+                }
+                val s = livePlayer() ?: return
                 if (s.isReleased) return
                 when (command.action) {
                     com.hongguotv.core.LanProtocol.Action.PLAY -> s.play()
@@ -2865,10 +2991,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     com.hongguotv.core.LanProtocol.Action.PREV -> s.previous()
                     com.hongguotv.core.LanProtocol.Action.STOP -> {
                         s.pauseAndSave()
-                        // 一起看对端退出播放：本端也退出播放页，而不是只暂停留在播放页。
-                        if (lan.state.value.watchParty) {
-                            _state.update { st -> st.copy(lanExitPlaybackSeq = st.lanExitPlaybackSeq + 1) }
-                        }
                     }
                     com.hongguotv.core.LanProtocol.Action.SERIES -> {
                         val targetId = command.seriesId
@@ -2903,11 +3025,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                     }
+                    // 已在上面提前注入 KeyEvent，不依赖 activePlayer
+                    com.hongguotv.core.LanProtocol.Action.KEY -> Unit
                 }
-            }
-
-            override fun pauseForPartyApproval() {
-                activePlayer?.takeIf { !it.isReleased }?.pauseAndSave()
             }
 
             override fun acceptHandoff(playback: com.hongguotv.core.LanModels.Playback) {
@@ -2920,7 +3040,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 val episodes = playback.episodes.ifEmpty { seed.episodes }
                 if (episodes.isEmpty()) {
-                    // 分集列表随甩屏一起发，正常不会为空；空时尝试拉详情兜底。
+                    // 分集列表随视频流转一起发，正常不会为空；空时尝试拉详情兜底。
                     viewModelScope.launch {
                         val detail = runCatching { repository.detail(playback.seriesId) }.getOrNull()
                         val resolved = detail ?: com.hongguotv.core.Detail(seed, emptyList())
@@ -2930,6 +3050,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     resolved.series, resolved.episodes,
                                     playback.episodeIndex.coerceIn(0, (resolved.episodes.size - 1).coerceAtLeast(0)),
                                     playback.positionMs,
+                                    nonce = lanOpenSeq.incrementAndGet(),
                                 ),
                             )
                         }
@@ -2942,37 +3063,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 episodes,
                                 playback.episodeIndex.coerceIn(0, episodes.lastIndex),
                                 playback.positionMs,
+                                nonce = lanOpenSeq.incrementAndGet(),
                             ),
                         )
                     }
                 }
             }
 
-            override fun applyWatchParty(party: com.hongguotv.core.LanModels.WatchParty) {
-                // 进度/播放态由 PLAY_STATE 跟随逻辑统一处理，这里只做一次开播对齐。
-                if (party.enabled && party.seriesId.isNotBlank()) {
-                    val local = activePlayer
-                    if (local == null || local.isReleased || local.series.id != party.seriesId) {
-                        viewModelScope.launch {
-                            val detail = runCatching { repository.detail(party.seriesId) }.getOrNull()
-                            if (detail != null && detail.episodes.isNotEmpty()) {
-                                _state.update {
-                                    it.copy(
-                                        lanOpen = LanOpen(
-                                            detail.series, detail.episodes,
-                                            party.episodeIndex.coerceIn(0, detail.episodes.lastIndex),
-                                            party.positionMs,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             override fun showRemoteDanmaku(danmaku: com.hongguotv.core.LanModels.Danmaku) {
-                activePlayer?.takeIf { !it.isReleased }?.showRemoteDanmaku(
+                livePlayer()?.showRemoteDanmaku(
                     text = danmaku.text,
                     color = danmaku.color,
                     position = danmaku.position,
@@ -2990,54 +3089,90 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 put("favorites", com.hongguotv.nativeapp.LanSyncCodec.favoritesJson(favorites))
                 put("history", com.hongguotv.nativeapp.LanSyncCodec.historyJson(history))
-                val (days, rows) = library.watchTime.snapshot()
-                val dayObj = JSONObject()
-                days.forEach { (day, bySeries) ->
-                    dayObj.put(day, JSONObject().also { inner -> bySeries.forEach { (sid, sec) -> inner.put(sid, sec) } })
+                // 观看统计由「同步观看统计」开关控制：关闭时统计不带进同步包，各端独立记录。
+                if (com.hongguotv.nativeapp.LanPrefs.syncWatchStats) {
+                    val snapshot = library.watchTime.snapshot()
+                    val dayObj = JSONObject()
+                    snapshot.days.forEach { (day, bySeries) ->
+                        dayObj.put(day, JSONObject().also { inner -> bySeries.forEach { (sid, sec) -> inner.put(sid, sec) } })
+                    }
+                    put("watchDays", dayObj)
+                    // 小时分布同批发送，接收端按 (day, seriesId, hour) 取较大值合并，仍保持幂等。
+                    val hoursObj = JSONObject()
+                    snapshot.hours.forEach { (day, bySeries) ->
+                        val inner = JSONObject()
+                        bySeries.forEach { (sid, hours) ->
+                            if (hours.isEmpty()) return@forEach
+                            inner.put(sid, JSONObject().also { h -> hours.forEach { (hour, sec) -> h.put(hour.toString(), sec) } })
+                        }
+                        if (inner.length() > 0) hoursObj.put(day, inner)
+                    }
+                    put("watchHours", hoursObj)
+                    put("watchSessions", JSONArray(snapshot.sessions.map { r ->
+                        JSONObject().put("id", r.seriesId).put("t", r.title).put("ty", r.type)
+                            .put("sa", r.startAt).put("ea", r.endAt).put("s", r.seconds)
+                    }))
+                    val titles = JSONObject()
+                    history.forEach { p ->
+                        titles.put(p.series.id, org.json.JSONArray().put(p.series.title).put(p.series.cover).put(p.series.contentType.storedValue))
+                    }
+                    put("titles", titles)
                 }
-                put("watchDays", dayObj)
-                put("watchSessions", JSONArray(rows.map { r ->
-                    JSONObject().put("id", r.seriesId).put("t", r.title).put("ty", r.type)
-                        .put("sa", r.startAt).put("ea", r.endAt).put("s", r.seconds)
-                }))
-                val titles = JSONObject()
-                history.forEach { p ->
-                    titles.put(p.series.id, org.json.JSONArray().put(p.series.title).put(p.series.cover).put(p.series.contentType.storedValue))
-                }
-                put("titles", titles)
             }
 
             override fun applySyncPayload(data: JSONObject): String {
                 // 本回调运行在 LanHub 的后台同步线程：JSON 解析与纯计算留在后台避免卡 UI，
                 // 但 LibraryIndex 是主线程独占的无锁结构，所有库读写与写回必须切回主线程，
                 // 与 UI 刷新同线程，避免与播放主链路/云同步产生数据结构竞态。
+                val syncWatchStats = com.hongguotv.nativeapp.LanPrefs.syncWatchStats
                 val remoteFav = com.hongguotv.nativeapp.LanSyncCodec.favorites(data)
                 val remoteHist = com.hongguotv.nativeapp.LanSyncCodec.history(data)
                 val remoteDays = HashMap<String, Map<String, Long>>()
-                data.optJSONObject("watchDays")?.let { root ->
-                    root.keys().forEach { day ->
-                        val bySeries = HashMap<String, Long>()
-                        root.optJSONObject(day)?.let { inner ->
-                            inner.keys().forEach { sid -> runCatching { bySeries[sid] = inner.optLong(sid) } }
-                        }
-                        if (bySeries.isNotEmpty()) remoteDays[day] = bySeries
-                    }
-                }
+                val remoteHours = HashMap<String, Map<String, Map<Int, Long>>>()
                 val remoteTitles = HashMap<String, Triple<String, String, String>>()
-                data.optJSONObject("titles")?.let { root ->
-                    root.keys().forEach { sid ->
-                        val arr = root.optJSONArray(sid) ?: return@forEach
-                        remoteTitles[sid] = Triple(arr.optString(0), arr.optString(1), arr.optString(2))
-                    }
-                }
                 val remoteSessions = ArrayList<com.hongguotv.core.LanModels.SyncMerge.SessionRow>()
-                data.optJSONArray("watchSessions")?.let { arr ->
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        remoteSessions += com.hongguotv.core.LanModels.SyncMerge.SessionRow(
-                            o.optString("id"), o.optString("t"), o.optString("ty"),
-                            o.optLong("sa"), o.optLong("ea"), o.optLong("s"),
-                        )
+                // 开关关闭时连对端发来的统计也忽略，避免旧端或已开启的对端改写本机统计。
+                if (syncWatchStats) {
+                    data.optJSONObject("watchDays")?.let { root ->
+                        root.keys().forEach { day ->
+                            val bySeries = HashMap<String, Long>()
+                            root.optJSONObject(day)?.let { inner ->
+                                inner.keys().forEach { sid -> runCatching { bySeries[sid] = inner.optLong(sid) } }
+                            }
+                            if (bySeries.isNotEmpty()) remoteDays[day] = bySeries
+                        }
+                    }
+                    data.optJSONObject("watchHours")?.let { root ->
+                        root.keys().forEach { day ->
+                            val bySeries = HashMap<String, Map<Int, Long>>()
+                            root.optJSONObject(day)?.let { inner ->
+                                inner.keys().forEach { sid ->
+                                    val hours = HashMap<Int, Long>()
+                                    inner.optJSONObject(sid)?.let { h ->
+                                        h.keys().forEach { key ->
+                                            runCatching { hours[key.toInt()] = h.optLong(key) }
+                                        }
+                                    }
+                                    if (hours.isNotEmpty()) bySeries[sid] = hours
+                                }
+                            }
+                            if (bySeries.isNotEmpty()) remoteHours[day] = bySeries
+                        }
+                    }
+                    data.optJSONObject("titles")?.let { root ->
+                        root.keys().forEach { sid ->
+                            val arr = root.optJSONArray(sid) ?: return@forEach
+                            remoteTitles[sid] = Triple(arr.optString(0), arr.optString(1), arr.optString(2))
+                        }
+                    }
+                    data.optJSONArray("watchSessions")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            remoteSessions += com.hongguotv.core.LanModels.SyncMerge.SessionRow(
+                                o.optString("id"), o.optString("t"), o.optString("ty"),
+                                o.optLong("sa"), o.optLong("ea"), o.optLong("s"),
+                            )
+                        }
                     }
                 }
                 val onMain: (() -> Unit) -> Unit = { block ->
@@ -3055,7 +3190,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val mergedHist = com.hongguotv.core.LanModels.SyncMerge.history(localHist, remoteHist)
                     val favChanged = library.replaceFavoritesMerged(mergedFav)
                     val histChanged = library.replaceHistoryMerged(mergedHist)
-                    val watchChanged = library.watchTime.mergeRemote(remoteDays, remoteSessions, remoteTitles)
+                    val watchChanged = if (syncWatchStats) {
+                        library.watchTime.mergeRemote(remoteDays, remoteSessions, remoteTitles, remoteHours)
+                    } else false
                     if (favChanged || histChanged) {
                         refreshLibraryState()
                         syncWatchHistoryDeferred()
@@ -3066,15 +3203,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val changes = listOfNotNull(
                     if (remoteFav.isNotEmpty()) "收藏 ${remoteFav.size} 部" else null,
                     if (remoteHist.isNotEmpty()) "历史 ${remoteHist.size} 条" else null,
-                    if (remoteDays.isNotEmpty()) "观看时长" else null,
+                    if (syncWatchStats && remoteDays.isNotEmpty()) "观看时长" else null,
                 )
                 return if (changes.isEmpty()) "局域网资料已是最新" else "已与对端同步：${changes.joinToString("、")}"
             }
 
-            override fun incomingDir(): java.io.File {
-                val dir = java.io.File(getApplication<Application>().getExternalFilesDir(null), "lan-incoming")
+            override fun incomingTempDir(): java.io.File {
+                val dir = java.io.File(getApplication<Application>().cacheDir, "lan-incoming-tmp")
                 if (!dir.exists()) dir.mkdirs()
                 return dir
+            }
+
+            override fun publishIncomingFile(name: String, temp: java.io.File): String? =
+                com.hongguotv.nativeapp.LanIncomingFiles.publish(getApplication<Application>(), name, temp)
+
+            override fun onIncomingApk(path: String) {
+                val display = path.removePrefix(com.hongguotv.nativeapp.LanIncomingFiles.DISPLAY_DIR + "/")
+                val apk = java.io.File(
+                    android.os.Environment.getExternalStorageDirectory(),
+                    "${com.hongguotv.nativeapp.LanIncomingFiles.DISPLAY_DIR}/$display",
+                )
+                if (!apk.isFile) return
+                pendingIncomingApk = apk.absolutePath
+                // 后台收包时不弹安装器，等回到前台再自动拉起，避免打断用户当前操作。
+                if (appInForeground) _incomingApk.tryEmit(apk.absolutePath)
             }
 
             override fun toast(message: String) = this@AppViewModel.toast(message)

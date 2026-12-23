@@ -45,6 +45,15 @@ class LanModelsTest {
         assertEquals(cmd, LanModels.Command.fromJson(JSONObject(cmd.toJson().toString())))
     }
 
+    @Test fun remoteKeyCommandRoundTrip() {
+        assertEquals(LanProtocol.Action.KEY, LanProtocol.Action.from("key"))
+        val cmd = LanModels.Command(LanProtocol.Action.KEY, keyCode = 19) // KEYCODE_DPAD_UP
+        assertEquals(cmd, LanModels.Command.fromJson(JSONObject(cmd.toJson().toString())))
+        // 旧端报文缺 keyCode 时回退到 0
+        val legacy = LanModels.Command.fromJson(JSONObject().put("action", "key"))
+        assertEquals(0, legacy?.keyCode)
+    }
+
     @Test fun handoffAckAndFallbackPacket() {
         val pb = LanModels.Playback("s1", "剧A", episodes = listOf("e1", "e2"), positionMs = 5_000L)
         val full = LanModels.handoffJson(pb, 42L)
@@ -57,22 +66,6 @@ class LanModelsTest {
         val ack = LanModels.HandoffAck(42L, true, "剧A")
         assertEquals(ack, LanModels.HandoffAck.fromJson(JSONObject(ack.toJson().toString())))
         assertEquals(LanProtocol.Type.HANDOFF_ACK, LanProtocol.Type.from("handoff_ack"))
-    }
-
-    @Test fun watchPartyInviteAcceptRoundTrip() {
-        val invite = LanModels.WatchParty(
-            enabled = true, seriesId = "s1", title = "剧A",
-            episodeIndex = 3, episodeLabel = "第4集", positionMs = 12_000L,
-            hostId = "phone-1", isHost = false, stage = LanModels.WatchParty.STAGE_INVITE,
-        )
-        assertEquals(invite, LanModels.WatchParty.fromJson(JSONObject(invite.toJson().toString())))
-        val accept = LanModels.WatchParty(
-            enabled = true, seriesId = "s1", title = "剧A",
-            hostId = "tv-1", isHost = true, stage = LanModels.WatchParty.STAGE_ACCEPT,
-        )
-        assertEquals(LanModels.WatchParty.STAGE_ACCEPT, LanModels.WatchParty.fromJson(JSONObject(accept.toJson().toString())).stage)
-        // 旧端报文无 stage 默认 sync，兼容解析
-        assertEquals(LanModels.WatchParty.STAGE_SYNC, LanModels.WatchParty.fromJson(JSONObject().put("enabled", true)).stage)
     }
 
     @Test fun syncMergeFavoritesAndHistory() {

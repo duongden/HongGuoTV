@@ -26,10 +26,14 @@ object DanmakuAssWriter {
     )
 
     private const val TRAVEL_MS = 9_000L
+    /** 不足此展示时长的贴边弹幕直接丢弃，避免跨集边界闪现。 */
+    private const val MIN_VISIBLE_MS = 1_000L
     /** ARGB 默认不透明白；ASS 的 AA 是透明度（00 不透明），由 assColor 转换。 */
     private const val DEFAULT_COLOR = 0xFFFFFFFF.toInt()
     private const val MAX_COMMENTS_PER_EPISODE = 3_000
     private const val MAX_TOTAL_COMMENTS = 20_000
+
+    private data class Placed(val startMs: Long, val endLimitMs: Long, val comment: Danmaku)
 
     /** 由 MP4 文件名推导同目录同名 `.ass` 文件名。 */
     fun assFileName(mp4FileName: String): String {
@@ -68,34 +72,52 @@ object DanmakuAssWriter {
         sb.append("[Events]\n")
         sb.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-        var emitted = 0
-        val sorted = ArrayList<Pair<Long, Danmaku>>()
+        // 每集与全局都按时间均匀抽样而非直接截断：超长合集也能保留每一集的弹幕，
+        // 不会只留前若干集、后面整段空白。
+        val collected = ArrayList<Placed>()
         for (ep in episodes) {
-            val limit = ep.comments.size.coerceAtMost(MAX_COMMENTS_PER_EPISODE)
-            for (i in 0 until limit) {
-                val c = ep.comments[i]
+            val count = ep.comments.size
+            if (count == 0) continue
+            val take = count.coerceAtMost(MAX_COMMENTS_PER_EPISODE)
+            val step = count.toDouble() / take
+            var taken = 0
+            while (taken < take) {
+                val idx = (taken * step).toInt().coerceAtMost(count - 1)
+                val c = ep.comments[idx]
                 val start = ep.startOffsetMs + c.offsetMs
-                if (start < 0L || start >= ep.endOffsetMs) continue
-                sorted += start to c
+                if (start >= 0L && start < ep.endOffsetMs) collected += Placed(start, ep.endOffsetMs, c)
+                taken++
             }
         }
-        sorted.sortBy { it.first }
+        val sorted = if (collected.size > MAX_TOTAL_COMMENTS) {
+            collected.sortBy { it.startMs }
+            val step = collected.size.toDouble() / MAX_TOTAL_COMMENTS
+            ArrayList<Placed>(MAX_TOTAL_COMMENTS).also { sampled ->
+                for (i in 0 until MAX_TOTAL_COMMENTS) {
+                    sampled += collected[(i * step).toInt().coerceAtMost(collected.lastIndex)]
+                }
+            }
+        } else collected
+        sorted.sortBy { it.startMs }
 
-        for ((start, comment) in sorted) {
-            if (emitted >= MAX_TOTAL_COMMENTS) break
-            val text = sanitize(comment.text)
+        var emitted = 0
+        for (placed in sorted) {
+            val start = placed.startMs
+            val text = sanitize(placed.comment.text)
             if (text.isEmpty()) continue
+            // 弹幕结束时间裁到本集在合并产物中的边界，避免上一集尾部弹幕串到下一集开头。
+            val end = minOf(start + TRAVEL_MS, placed.endLimitMs)
+            if (end - start < MIN_VISIBLE_MS) continue
             val lane = pickLane(laneFreeAt, start)
             val y = topMargin + lane * lineHeight
             val textWidth = estimateWidth(text, fontSize)
-            val end = start + TRAVEL_MS
             // 该轨道的占用时间：从弹幕头进入右边缘到其尾部完全进入屏幕、右侧空出可供下一条进入，
             // 与 App 内 DanmakuView 的 clearance 同口径：travelMs * (L + gap) / (W + L)。
             val gap = (fontSize * 0.4).toInt()
             val clearance = ceil(TRAVEL_MS * (textWidth + gap).toDouble() / (width + textWidth)).toLong()
                 .coerceAtLeast(2_000L)
-            laneFreeAt[lane] = start + clearance
-            val color = assColor(comment.color)
+            laneFreeAt[lane] = minOf(start + clearance, end)
+            val color = assColor(placed.comment.color)
             val move = "\\an7\\move($width,$y,${-textWidth},$y)\\c$color\\fs$fontSize"
             sb.append("Dialogue: 0,")
                 .append(formatTime(start)).append(',')

@@ -51,10 +51,20 @@ internal object AppUpdateInstaller {
         }
     }
 
+    /** 版本更新包：先校验签名/版本，再走通用安装流程。 */
+    fun install(activity: Activity, apk: File, update: AppUpdate): Boolean {
+        validate(context = activity, apk = apk, update = update)
+        return installApk(activity, apk)
+    }
+
     /**
+     * 通用 APK 安装（版本更新 / 局域网「传送文件」收到的 APK 共用）：
+     * 自动检查并申请「安装未知应用」权限，再拉起系统安装器（由用户点确认，不会静默安装）。
+     *
      * @return true 表示已经拉起系统安装器；false 表示先跳到了「允许安装未知应用」页面。
      */
-    fun install(activity: Activity, apk: File, update: AppUpdate): Boolean {
+    fun installApk(activity: Activity, apk: File): Boolean {
+        if (!apk.isFile) throw IOException("安装包不存在，请重新传输")
         // canRequestPackageInstalls() 是 API 26 才有的「安装未知应用」权限检查；
         // Android 6/7（API 23-25）无此限制，直接跳过。
         if (Build.VERSION.SDK_INT >= 26 && !activity.packageManager.canRequestPackageInstalls()) {
@@ -76,8 +86,8 @@ internal object AppUpdateInstaller {
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .apply { clipData = ClipData.newRawUri("红果TV ${update.versionName} 安装包", uri) }
-        }.getOrNull() ?: throw IOException("安装包无法读取，请重新下载后再试")
+                .apply { clipData = ClipData.newRawUri("红果TV 安装包", uri) }
+        }.getOrNull() ?: throw IOException("安装包无法读取，请重新传输后再试")
 
         // 探测 + 启动都兜住，任何失败都转成人话，不把系统英文异常抛给界面。
         val ok = installIntent.resolveActivity(activity.packageManager) != null &&
@@ -85,4 +95,8 @@ internal object AppUpdateInstaller {
         if (!ok) throw IOException("这台设备没有可用的安装程序，请在系统设置中允许本应用安装未知应用后重试")
         return true
     }
+
+    /** 应用是否已获得「安装未知应用」权限（API 26 以下天然具备）。 */
+    fun canInstall(context: Context): Boolean =
+        Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
 }

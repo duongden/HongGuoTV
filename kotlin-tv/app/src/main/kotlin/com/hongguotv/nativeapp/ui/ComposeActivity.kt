@@ -215,6 +215,7 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        LanRemoteActivityHolder.current = this
         // 手机和 TV 都要弹：放在 isTvDevice 早退之前。
         showCrashReportIfAny()
         if (!isTvDevice) return
@@ -265,6 +266,7 @@ class ComposeActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (LanRemoteActivityHolder.current === this) LanRemoteActivityHolder.current = null
         super.onStop()
         if (!isTvDevice) return
         idleTicking = false
@@ -458,4 +460,10 @@ class ComposeActivity : ComponentActivity() {
         /** 变暗唤醒时吞掉按键的时间窗：覆盖一次按下+抬起，超时自动失效，避免永久吞键。 */
         const val WAKE_SWALLOW_MS = 800L
     }
+}
+
+/** 局域网遥控注入 KeyEvent 时取当前前台 Activity；不依赖 activePlayer，首页/菜单/播放页都能导航。 */
+internal object LanRemoteActivityHolder {
+    @Volatile
+    var current: ComposeActivity? = null
 }

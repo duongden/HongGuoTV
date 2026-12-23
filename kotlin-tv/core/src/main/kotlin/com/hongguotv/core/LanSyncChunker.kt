@@ -7,21 +7,22 @@ import org.json.JSONObject
 /**
  * 局域网资料同步负载分片/合并（纯 JVM）。
  *
- * 单帧 JSON 上限 [LanProtocol.MAX_JSON_BYTES]（256 KB）；收藏/历史/观看记录较多的设备
+ * 单帧 JSON 上限 [LanProtocol.MAX_JSON_BYTES]（512 KB）；收藏/历史/观看记录较多的设备
  * 拼出的同步负载很容易超过上限。这里按条目贪心切成若干小负载，每片都远低于帧上限，
  * 接收端按序合并后再走原有的一次性合并逻辑，语义与单包完全一致。
  *
  * 负载约定字段：
  * - 数组：favorites / history / watchSessions
- * - 对象：watchDays / titles
+ * - 对象：watchDays / watchHours / titles
  */
 object LanSyncChunker {
-    /** 单分片内层负载目标上限：给信封、分片包装和字段名留出充足余量（< 256 KB 帧上限）。 */
-    const val MAX_CHUNK_BYTES = 110 * 1024
+    /** 单分片内层负载目标上限：给信封、分片包装和字段名留出充足余量（< 512 KB 帧上限）。 */
+    const val MAX_CHUNK_BYTES = 220 * 1024
 
     private const val KEY_FAVORITES = "favorites"
     private const val KEY_HISTORY = "history"
     private const val KEY_WATCH_DAYS = "watchDays"
+    private const val KEY_WATCH_HOURS = "watchHours"
     private const val KEY_WATCH_SESSIONS = "watchSessions"
     private const val KEY_TITLES = "titles"
 
@@ -85,6 +86,16 @@ object LanSyncChunker {
                 )
             }
         }
+        payload.optJSONObject(KEY_WATCH_HOURS)?.let { obj ->
+            obj.keys().forEach { key ->
+                val value = obj.opt(key) ?: return@forEach
+                addItem(
+                    value,
+                    add = { it.watchHours[key] = value },
+                    undo = { it.watchHours.remove(key) },
+                )
+            }
+        }
         payload.optJSONArray(KEY_WATCH_SESSIONS)?.let { arr ->
             for (i in 0 until arr.length()) {
                 val value = arr.opt(i) ?: continue
@@ -107,7 +118,7 @@ object LanSyncChunker {
         }
         // 未知字段（向前兼容）：整块挂到最后一片，不丢数据。
         val known = setOf(
-            KEY_FAVORITES, KEY_HISTORY, KEY_WATCH_DAYS, KEY_WATCH_SESSIONS, KEY_TITLES,
+            KEY_FAVORITES, KEY_HISTORY, KEY_WATCH_DAYS, KEY_WATCH_HOURS, KEY_WATCH_SESSIONS, KEY_TITLES,
         )
         payload.keys().forEach { key ->
             if (key !in known) {
@@ -136,6 +147,7 @@ object LanSyncChunker {
         val history = JSONArray()
         val watchSessions = JSONArray()
         val watchDays = JSONObject()
+        val watchHours = JSONObject()
         val titles = JSONObject()
         val extra = JSONObject()
         parts.forEach { part ->
@@ -151,11 +163,14 @@ object LanSyncChunker {
             part.optJSONObject(KEY_WATCH_DAYS)?.let { obj ->
                 obj.keys().forEach { key -> obj.opt(key)?.let { watchDays.put(key, it) } }
             }
+            part.optJSONObject(KEY_WATCH_HOURS)?.let { obj ->
+                obj.keys().forEach { key -> obj.opt(key)?.let { watchHours.put(key, it) } }
+            }
             part.optJSONObject(KEY_TITLES)?.let { obj ->
                 obj.keys().forEach { key -> obj.opt(key)?.let { titles.put(key, it) } }
             }
             part.keys().forEach { key ->
-                if (key !in setOf(KEY_FAVORITES, KEY_HISTORY, KEY_WATCH_DAYS, KEY_WATCH_SESSIONS, KEY_TITLES)) {
+                if (key !in setOf(KEY_FAVORITES, KEY_HISTORY, KEY_WATCH_DAYS, KEY_WATCH_HOURS, KEY_WATCH_SESSIONS, KEY_TITLES)) {
                     part.opt(key)?.let { extra.put(key, it) }
                 }
             }
@@ -164,6 +179,7 @@ object LanSyncChunker {
         if (favorites.length() > 0) out.put(KEY_FAVORITES, favorites)
         if (history.length() > 0) out.put(KEY_HISTORY, history)
         if (watchDays.length() > 0) out.put(KEY_WATCH_DAYS, watchDays)
+        if (watchHours.length() > 0) out.put(KEY_WATCH_HOURS, watchHours)
         if (watchSessions.length() > 0) out.put(KEY_WATCH_SESSIONS, watchSessions)
         if (titles.length() > 0) out.put(KEY_TITLES, titles)
         extra.keys().forEach { key -> extra.opt(key)?.let { out.put(key, it) } }
@@ -174,13 +190,15 @@ object LanSyncChunker {
         val favorites = ArrayList<Any?>()
         val history = ArrayList<Any?>()
         val watchDays = LinkedHashMap<String, Any?>()
+        val watchHours = LinkedHashMap<String, Any?>()
         val watchSessions = ArrayList<Any?>()
         val titles = LinkedHashMap<String, Any?>()
         val extra = LinkedHashMap<String, Any?>()
         var bytes: Int = 0
 
         fun count(): Int =
-            favorites.size + history.size + watchDays.size + watchSessions.size + titles.size + extra.size
+            favorites.size + history.size + watchDays.size + watchHours.size +
+                watchSessions.size + titles.size + extra.size
 
         fun isEmpty(): Boolean = count() == 0
 
@@ -194,6 +212,11 @@ object LanSyncChunker {
                 val obj = JSONObject()
                 watchDays.forEach { (k, v) -> obj.put(k, v) }
                 out.put(KEY_WATCH_DAYS, obj)
+            }
+            if (watchHours.isNotEmpty()) {
+                val obj = JSONObject()
+                watchHours.forEach { (k, v) -> obj.put(k, v) }
+                out.put(KEY_WATCH_HOURS, obj)
             }
             if (watchSessions.isNotEmpty()) out.put(KEY_WATCH_SESSIONS, JSONArray(watchSessions))
             if (titles.isNotEmpty()) {

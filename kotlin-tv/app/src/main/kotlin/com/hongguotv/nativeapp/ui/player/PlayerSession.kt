@@ -112,8 +112,8 @@ internal fun formatRate(bitsPerSec: Float): String {
 
 @androidx.annotation.OptIn(UnstableApi::class)
 /**
- * 首页视频流（第一层沉浸刷剧）「记入观看历史」的触发策略。
- * 只作用于手机端第一层视频流；TV 端与第一层以外的播放完全不受影响。
+ * 首页视频流（第一层推荐放映 / 沉浸刷剧）「记入观看历史」的触发策略。
+ * 手机与电视端第一层均实时读取该设置；第一层以外的播放（第二层点播）不受影响。
  *
  * - [ALL]：任意播放（开始起播即记）。
  * - [FIRST_EPISODE]：当前剧播完整整第一集才记。
@@ -175,8 +175,8 @@ class PlayerSession(
      */
     private val singleViewMode: Boolean = false,
     /**
-     * 首页视频流历史策略的运行时读取器。手机端第一层 sharedPlayer 注入 VM/UI 状态读取，
-     * 用户改设置后立即生效；TV 端与第二层自建 session 不注入 → 默认 LEGACY，行为不变。
+     * 首页视频流历史策略的运行时读取器。手机与电视端第一层 session 均注入 VM/UI 状态读取，
+     * 用户改设置后立即生效；第二层自建 session 不注入 → 默认 LEGACY，行为不变。
      */
     private val feedHistoryPolicyProvider: () -> FeedHistoryPolicy = { FeedHistoryPolicy.LEGACY },
     /**
@@ -188,21 +188,6 @@ class PlayerSession(
 ) : PlaybackCoordinator.Owner {
     // 跨季连播会在同一会话内把剧集整体换成下一季，因此 series/episodes 必须可观察，
     // 让 PlayerScreen 的季标题、集数、选集列表随之重组。
-    /**
-     * 双屏同看·手机跟随态：手机端加入一起看后由电视端唯一控制剧/集，
-     * 本会话禁止自行自动连播、自动跨季（否则手机先跳一集又被电视心跳拉回，来回切屏）。
-     * 注意只锁「自动推进」：电视通过 COMMAND 下发 EPISODE/SERIES 时仍走 selectEpisode/selectSeason 正常跟随。
-     */
-    var followHostOnly: Boolean = false
-        private set
-
-    /** 进入一起看跟随态时摘掉已追加的下一集预载队列，避免 Media3 自行过渡到下一集。 */
-    fun setFollowHostOnly(enabled: Boolean) {
-        if (followHostOnly == enabled) return
-        followHostOnly = enabled
-        if (enabled) discardQueue()
-    }
-
     var series by mutableStateOf(initialSeries)
         private set
     var episodes by mutableStateOf(initialEpisodes)
@@ -933,7 +918,7 @@ class PlayerSession(
                     // 极端情况下播放器报告 ENDED 时 playlist 的下一项仍在队列但未自动推进：
                     // 直接消费已预载 MediaItem，避免重新取流破坏无感连播。
                     val nextMediaIndex = owner.currentMediaItemIndex + 1
-                    if (library.autoNext && !followHostOnly && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
+                    if (library.autoNext && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
                         owner.getMediaItemAt(nextMediaIndex).mediaId == episodes.getOrNull(index + 1)
                     ) {
                         save(completed = true, report = true)
@@ -946,10 +931,10 @@ class PlayerSession(
                     completedIndex = index
                     playing = false
                     // playlist 已包含下一集时由 Media3 自己过渡，不能再手动 prepare(index+1)。
-                    if (library.autoNext && !followHostOnly && !queuedAppended && index < episodes.lastIndex) {
+                    if (library.autoNext && !queuedAppended && index < episodes.lastIndex) {
                         noticeAutoAdvanced()
                         prepare(index + 1, 0L)
-                    } else if (library.autoNext && !followHostOnly && library.autoSeason && index == episodes.lastIndex) {
+                    } else if (library.autoNext && library.autoSeason && index == episodes.lastIndex) {
                         // 本季最后一集播完且开启跨季连播：异步取下一季，在同一会话内接着播。
                         switchToNextSeason(expectedSeriesId = series.id, expectedIndex = index)
                     }
@@ -2127,7 +2112,7 @@ class PlayerSession(
                 queuedAppended = false
             // 自动连播开启才加入 playlist。关闭自动连播时仅缓存 RemoteVideo，
             // 手动按「下一集」仍可直接复用预载，但播放器不会自己跳集。
-            if (library.autoNext && !followHostOnly) {
+            if (library.autoNext) {
                 runCatching { exo.removeMediaItems(0, exo.currentMediaItemIndex) }
                 if (force) runCatching {
                     exo.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(PLAYLIST_PRELOAD_US))
@@ -4009,9 +3994,9 @@ class PlayerSession(
             runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
         }
         // 放映刷剧模式的历史写入策略：
-        //  - 未注入策略（TV 端 / 第二层自建 session / 用户未设置）：LEGACY，保持原行为——
+        //  - 未注入策略（第二层自建 session / 用户未设置）：LEGACY，保持原行为——
         //    只记播完的集，划走的半集跳过，避免刷一屏就在「接着看」堆一堆只看开头的新剧。
-        //  - 手机端第一层视频流注入策略后按策略判定（全部 / 播完第一集 / 进全屏 / 满 N 秒）。
+        //  - 手机与电视端第一层视频流注入策略后按策略判定（全部 / 播完第一集 / 进全屏 / 满 N 秒）。
         //  - handoff 到第二层全屏后 inVideoFlow=false，跳过策略、按点播行为写（看一半退出也记），
         //    这正是「进入全屏观看」策略想要的效果。
         if (startupMode && inVideoFlow) {

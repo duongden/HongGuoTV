@@ -7,7 +7,7 @@ import org.json.JSONObject
 /**
  * 局域网互动的业务数据结构与编解码（纯 JVM）。
  *
- * 覆盖：播放状态上报、甩屏接力、播控指令、跨端弹幕、双屏同看、资料同步、离线片源互传。
+ * 覆盖：播放状态上报、视频流转、播控指令、跨端弹幕、资料同步、离线片源互传。
  * 所有字符串字段经 [LanProtocol.safeText] 截断，JSON 解析容错，任何异常报文都不应影响播放。
  */
 object LanModels {
@@ -16,7 +16,7 @@ object LanModels {
     /** ×N 归一化：1..999。 */
     fun danmakuRepeat(value: Int) = value.coerceIn(1, 999)
 
-    /** 一端当前播放状态；供手机副屏、回家续播、双屏同看使用。 */
+    /** 一端当前播放状态；供手机副屏与回家续播使用。 */
     data class Playback(
         val seriesId: String = "",
         val title: String = "",
@@ -65,12 +65,12 @@ object LanModels {
         }
     }
 
-    /** 甩屏接力：与 [Playback] 同构，额外带一次请求 id，便于回执匹配。 */
+    /** 视频流转：与 [Playback] 同构，额外带一次请求 id，便于回执匹配。 */
     fun handoffJson(playback: Playback, requestId: Long, includeEpisodes: Boolean = true): JSONObject =
         if (includeEpisodes) playback.toJson().put("requestId", requestId)
         else playback.copy(episodes = emptyList()).toJson().put("requestId", requestId)
 
-    /** 甩屏接力回执：接收端确认已接住并开始播放，手机端据此提示，避免「假成功」。 */
+    /** 视频流转回执：接收端确认已接住并开始播放，手机端据此提示，避免「假成功」。 */
     data class HandoffAck(
         val requestId: Long = 0L,
         val ok: Boolean = false,
@@ -100,11 +100,14 @@ object LanModels {
         val volume: Int = -1,
         /** 目标季剧 id；仅 [LanProtocol.Action.SERIES] 用于切季。 */
         val seriesId: String = "",
+        /** Android KeyEvent.KEYCODE_*；仅 [LanProtocol.Action.KEY] 使用。 */
+        val keyCode: Int = 0,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("action", action.wire).put("positionMs", positionMs)
             .put("deltaMs", deltaMs).put("episodeIndex", episodeIndex)
             .put("volume", volume).put("seriesId", seriesId)
+            .put("keyCode", keyCode)
 
         companion object {
             fun fromJson(json: JSONObject): Command? {
@@ -116,6 +119,7 @@ object LanModels {
                     episodeIndex = json.optInt("episodeIndex", -1),
                     volume = json.optInt("volume", -1),
                     seriesId = LanProtocol.safeText(json.optString("seriesId"), 120),
+                    keyCode = json.optInt("keyCode", 0),
                 )
             }
         }
@@ -155,56 +159,6 @@ object LanModels {
                     repeat = danmakuRepeat(json.optInt("rep", 1)),
                 )
             }
-        }
-    }
-
-    /** 双屏同看状态。 */
-    data class WatchParty(
-        val enabled: Boolean = false,
-        val seriesId: String = "",
-        val title: String = "",
-        val episodeId: String = "",
-        val episodeIndex: Int = 0,
-        val episodeLabel: String = "",
-        val positionMs: Long = 0L,
-        val playing: Boolean = false,
-        val hostId: String = "",
-        /** 进度校正是否由 host 主导（guest 只跟随，避免两端互相拉扯）。 */
-        val isHost: Boolean = false,
-        /**
-         * 一起看握手阶段：
-         * [STAGE_INVITE] 手机邀请电视；[STAGE_ACCEPT] 电视同意（电视为唯一 host）；
-         * [STAGE_REJECT] 电视拒绝；[STAGE_LEAVE] 任一方退出；[STAGE_SYNC] 进度心跳（默认，兼容旧端）。
-         */
-        val stage: String = STAGE_SYNC,
-    ) {
-        fun toJson(): JSONObject = JSONObject()
-            .put("enabled", enabled).put("seriesId", seriesId).put("title", title)
-            .put("episodeId", episodeId).put("episodeIndex", episodeIndex)
-            .put("episodeLabel", episodeLabel).put("positionMs", positionMs)
-            .put("playing", playing).put("hostId", hostId).put("isHost", isHost)
-            .put("stage", stage)
-
-        companion object {
-            const val STAGE_INVITE = "invite"
-            const val STAGE_ACCEPT = "accept"
-            const val STAGE_REJECT = "reject"
-            const val STAGE_LEAVE = "leave"
-            const val STAGE_SYNC = "sync"
-
-            fun fromJson(json: JSONObject): WatchParty = WatchParty(
-                enabled = json.optBoolean("enabled"),
-                seriesId = LanProtocol.safeText(json.optString("seriesId"), 120),
-                title = LanProtocol.safeText(json.optString("title"), 120),
-                episodeId = LanProtocol.safeText(json.optString("episodeId"), 120),
-                episodeIndex = json.optInt("episodeIndex"),
-                episodeLabel = LanProtocol.safeText(json.optString("episodeLabel"), 60),
-                positionMs = json.optLong("positionMs").coerceAtLeast(0L),
-                playing = json.optBoolean("playing"),
-                hostId = LanProtocol.safeText(json.optString("hostId"), 120),
-                isHost = json.optBoolean("isHost"),
-                stage = LanProtocol.safeText(json.optString("stage", STAGE_SYNC), 20).ifBlank { STAGE_SYNC },
-            )
         }
     }
 

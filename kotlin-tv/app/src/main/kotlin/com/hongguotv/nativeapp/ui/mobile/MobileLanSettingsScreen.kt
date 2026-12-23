@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.mobile
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,12 +12,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -46,7 +41,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * 手机端「连接电视设置」：三个自动化开关 + 设备信任列表。
+ * 手机端「连接电视设置」：五个自动化开关 + 弹幕位置 + 设备信任列表。
  *
  * 从「连接电视」顶栏右侧齿轮进入，设置即时生效并持久化（[LanPrefs]），仅作用于局域网互动。
  */
@@ -70,23 +65,35 @@ fun MobileLanSettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            LanToggleRow(
+            MobileSwitchRow(
                 title = "自动连接电视",
-                desc = "回到同一 Wi-Fi 自动重连上次电视，免输配对码",
+                subtitle = "回到同一 Wi-Fi 自动重连上次电视，免输配对码",
                 checked = LanPrefs.autoConnect,
                 onCheckedChange = { LanPrefs.setAutoConnect(context, it) },
             )
-            LanToggleRow(
+            MobileSwitchRow(
                 title = "自动同步数据",
-                desc = "连接后自动同步收藏、历史、预约与观看进度",
+                subtitle = "连接后自动同步收藏、历史、预约与观看进度",
                 checked = LanPrefs.autoSync,
                 onCheckedChange = { LanPrefs.setAutoSync(context, it) },
             )
-            LanToggleRow(
-                title = "自动甩屏接力",
-                desc = "手机看剧时把当前进度自动接力到电视继续播",
+            MobileSwitchRow(
+                title = "自动流转在看视频",
+                subtitle = "进入全屏观看时自动把当前进度流转到电视继续播",
                 checked = LanPrefs.autoHandoff,
                 onCheckedChange = { LanPrefs.setAutoHandoff(context, it) },
+            )
+            MobileSwitchRow(
+                title = "自动流转最近观看",
+                subtitle = "连上电视且电视未在播时，把手机历史里最近观看的一条流转到电视；电视在播不打断",
+                checked = LanPrefs.autoFlowRecent,
+                onCheckedChange = { LanPrefs.setAutoFlowRecent(context, it) },
+            )
+            MobileSwitchRow(
+                title = "同步观看统计",
+                subtitle = "同步观看时长与时段；关闭后两端统计各自独立，互不影响",
+                checked = LanPrefs.syncWatchStats,
+                onCheckedChange = { LanPrefs.setSyncWatchStats(context, it) },
             )
             LanDanmakuPositionRow(
                 selected = LanPrefs.danmakuPosition,
@@ -253,69 +260,5 @@ private fun LanTrustedDeviceRow(
             Spacer(Modifier.width(4.dp))
             Text("删除", color = MobileColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         }
-    }
-}
-
-@Composable
-private fun LanToggleRow(
-    title: String,
-    desc: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MobileColors.Card)
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text(desc, color = MobileColors.Muted, fontSize = 12.sp, lineHeight = 17.sp)
-        }
-        Spacer(Modifier.width(12.dp))
-        LanSlideSwitch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-/** 中间一个圆球左右滑动的开关：轨道色随开关过渡，球以弹簧位移动画滑到对应侧。 */
-@Composable
-private fun LanSlideSwitch(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val trackW = 48.dp
-    val trackH = 28.dp
-    val thumb = 22.dp
-    val travelPx = with(androidx.compose.ui.platform.LocalDensity.current) { (trackW - thumb - 3.dp).toPx() }
-    val offset by animateFloatAsState(
-        targetValue = if (checked) travelPx else 0f,
-        animationSpec = tween(durationMillis = 220, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-        label = "lan-switch-thumb",
-    )
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) MobileColors.Accent else MobileColors.Line,
-        animationSpec = tween(220),
-        label = "lan-switch-track",
-    )
-    Box(
-        Modifier
-            .size(trackW, trackH)
-            .clip(CircleShape)
-            .background(trackColor)
-            .clickable { onCheckedChange(!checked) }
-            .padding(1.5.dp),
-    ) {
-        Box(
-            Modifier
-                .size(thumb)
-                .clip(CircleShape)
-                .background(Color.White)
-                .offset { androidx.compose.ui.unit.IntOffset(offset.toInt(), 0) },
-        )
     }
 }

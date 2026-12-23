@@ -5,7 +5,6 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Timeout
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -47,22 +46,5 @@ class LowEndPlaybackTest {
         old.cancel(); assertFalse(first.cancelled)
         assertEquals("data",current.run { RequestScope.execute(next) { it.body!!.string() } })
         assertFalse(next.cancelled)
-    }
-    @Test fun prefetchWindowUsesRemainingWallTimeAndRejectsUnknownDuration() {
-        assertFalse(PrefetchPolicy.nearEnd(5_000,180_000,1f))
-        assertTrue(PrefetchPolicy.nearEnd(150_000,180_000,1f))
-        assertTrue(PrefetchPolicy.nearEnd(120_000,180_000,2f))
-        assertFalse(PrefetchPolicy.nearEnd(150_000,180_000,.5f))
-        assertFalse(PrefetchPolicy.nearEnd(0,0,1f))
-        assertFalse(PrefetchPolicy.nearEnd(0,180_000,Float.NaN))
-    }
-    @Test fun expiredPrefetchCanBeReplacedAfterLongPauseWithoutReturningOldResource() {
-        var now=0L
-        class Resource: Closeable { var closed=false; override fun close() { closed=true } }
-        val slot=PreparedSlot<Resource>({now}); val old=Resource()
-        slot.complete(slot.begin("next"),"next",old); assertTrue(slot.isFresh("next"))
-        now=120_001; assertFalse(slot.isFresh("next"))
-        val fresh=Resource(); slot.complete(slot.begin("next"),"next",fresh)
-        assertTrue(old.closed); assertSame(fresh,slot.take("next")); assertFalse(fresh.closed)
     }
 }

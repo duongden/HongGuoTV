@@ -30,6 +30,8 @@ sealed interface MobileRoute {
         val episodes: List<String>,
         val episodeIndex: Int,
         val positionMs: Long = 0L,
+        /** 局域网流转打开的序号：同剧再次流转时改变它，迫使播放页重建会话。 */
+        val handoffNonce: Long = 0L,
     ) : MobileRoute
     data object Settings : MobileRoute
     /** 「我的」页顶栏「观看统计」入口：仿 iOS 屏幕使用时间，按天+剧展示真实观看时长。 */
@@ -45,7 +47,7 @@ sealed interface MobileRoute {
     data object Reserve : MobileRoute
     /** 「我的」页左上角「识别」：粘贴分享文案，复用 TV 投播的识别与匹配。 */
     data object Identify : MobileRoute
-    /** 手机端「连接电视」：局域网发现、配对、甩屏、副屏播控与同步。 */
+    /** 手机端「连接电视」：局域网发现、配对、视频流转、副屏播控与同步。 */
     data object Lan : MobileRoute
 }
 

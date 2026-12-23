@@ -10,6 +10,7 @@
     <!-- 手机端后台播放（息屏听剧）：前台媒体服务 + 通知栏播控 + 息屏唤醒锁 + 画中画 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- 侧载 TV 应用：「导航直达」需要枚举设备上全部可启动应用（含仅声明 LEANBACK 入口者），
@@ -36,5 +37,7 @@
         </activity>
         <!-- 手机端后台播放（息屏听剧）前台服务。 -->
         <service android:name=".ui.player.BackgroundPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
+        <!-- 手机切后台后仍连着电视 / 传文件时保活局域网，防止系统冻结进程与 Wi-Fi 导致掉线。 -->
+        <service android:name=".LanKeepAliveService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
     </application>
 </manifest>

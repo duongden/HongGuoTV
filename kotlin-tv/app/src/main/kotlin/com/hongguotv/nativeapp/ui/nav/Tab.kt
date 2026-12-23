@@ -18,7 +18,7 @@ sealed interface Route {
     data object Search : Route
     /** 投播：扫码把手机里的分享文案推到电视播放。 */
     data object Cast : Route
-    /** 局域网互动：配对码 + 手机直连甩屏/一起看/同步。 */
+    /** 局域网互动：配对码 + 手机直连视频流转/同步。 */
     data object Lan : Route
     data class Detail(
         val seriesId: String,
@@ -39,6 +39,8 @@ sealed interface Route {
          */
         val startupCandidates: List<com.hongguotv.core.Series> = emptyList(),
         val startupIndex: Int = 0,
+        /** 局域网流转打开的序号：同剧再次流转时改变它，迫使 PlayerRoute 重建会话。 */
+        val handoffNonce: Long = 0L,
     ) : Route
     data class Collection(val kind: CollectionKind) : Route
 

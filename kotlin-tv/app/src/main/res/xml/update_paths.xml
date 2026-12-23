@@ -1,3 +1,5 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="updates" path="updates/"/>
+    <!-- 局域网「传送文件」收到的 APK 落盘在公共 Download/红果TV/，安装器需要能读取它 -->
+    <external-path name="lan_downloads" path="Download/红果TV/"/>
 </paths>

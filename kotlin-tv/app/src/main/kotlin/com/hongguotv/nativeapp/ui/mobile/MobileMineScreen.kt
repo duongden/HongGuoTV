@@ -102,7 +102,7 @@ fun MobileMineScreen(
     dark: Boolean,
     onToggleDark: () -> Unit,
     onOpenIdentify: () -> Unit,
-    /** 「连接电视」：局域网直连甩屏/一起看/同步。 */
+    /** 「连接电视」：局域网直连视频流转/同步。 */
     onOpenLan: () -> Unit,
     onOpenWatchStats: () -> Unit,
     onOpenSettings: () -> Unit,

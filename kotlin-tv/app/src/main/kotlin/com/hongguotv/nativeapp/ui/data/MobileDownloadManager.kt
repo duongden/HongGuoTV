@@ -745,6 +745,19 @@ class MobileDownloadManager private constructor(private val app: Context) {
         return null
     }
 
+    /** 同名 .ass 是否已存在（兼容 MediaStore content:// 与私有/legacy 文件）。 */
+    private fun assExistsBeside(mp4Path: String?): Boolean {
+        if (mp4Path.isNullOrBlank()) return false
+        return runCatching {
+            if (mp4Path.startsWith("content://")) {
+                val uri = assContentUriOf(Uri.parse(mp4Path)) ?: return false
+                if (uri.scheme == "file") File(uri.path ?: return false).isFile else true
+            } else {
+                assFileOf(File(mp4Path)).isFile
+            }
+        }.getOrDefault(false)
+    }
+
     private fun queryMediaColumn(uri: Uri, column: String): String? = runCatching {
         app.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
@@ -835,15 +848,22 @@ class MobileDownloadManager private constructor(private val app: Context) {
 
     /**
      * 合并产物弹幕：按各集在产物内的时间轴偏移预热并写同名 .ass。
-     * 单集下载时已预热过，这里多命中本地缓存，几乎不额外占 JS runtime。
+     * 复用 [warmupScope] 的单并发调度并**同步等待落盘**，合并完成提示发出时 .ass 已就位；
+     * [onlyIfMissing] 只在同名 .ass 缺失时补写，不覆盖已有文件。
      */
-    private fun warmupMergedAss(products: List<MergedFile>) {
+    private suspend fun warmupMergedAss(products: List<MergedFile>, onlyIfMissing: Boolean = false) {
         if (products.isEmpty()) return
-        warmupScope.launch {
-            val wait = DanmakuCache.warmupDelayUntilMs - System.currentTimeMillis()
-            if (wait > 0L) kotlinx.coroutines.delay(wait)
+        withContext(warmupScope.coroutineContext.minusKey(Job)) {
+            val ctx = currentCoroutineContext()
+            var waited = false
             for (product in products) {
-                if (!warmupScope.isActive) return@launch
+                if (!ctx.isActive) return@withContext
+                if (onlyIfMissing && assExistsBeside(product.path)) continue
+                if (!waited) {
+                    val wait = DanmakuCache.warmupDelayUntilMs - System.currentTimeMillis()
+                    if (wait > 0L) kotlinx.coroutines.delay(wait)
+                    waited = true
+                }
                 val aligned = product.episodeVideoIds.size == product.episodeStartUs.size &&
                     product.episodeVideoIds.size == product.episodeEndUs.size
                 if (!aligned) continue
@@ -855,7 +875,7 @@ class MobileDownloadManager private constructor(private val app: Context) {
                     if (vid.isBlank() || startUs < 0L || endUs <= startUs) continue
                     val startMs = startUs / 1000L
                     val endMs = endUs / 1000L
-                    DanmakuCache.warmEpisode(app, product.seriesId, vid, endMs - startMs) { !warmupScope.isActive }
+                    DanmakuCache.warmEpisode(app, product.seriesId, vid, endMs - startMs) { !ctx.isActive }
                     segments += DanmakuCacheWarmup.Segment(vid, startMs, endMs)
                 }
                 val ass = DanmakuCacheWarmup.assForMerged(
@@ -1234,6 +1254,8 @@ class MobileDownloadManager private constructor(private val app: Context) {
         // 原分集已全部删除时没有新的输入可比对；否则要求分集集合指纹与产物记录一致。
         val stampsMatch = completed.isEmpty() || oldProducts.all { it.sourceStamp == sourceStamp }
         if (oldProductsReady && completedCoveredByOld && stampsMatch) {
+            // 复用已有产物时也要保证同名 .ass 不缺（曾预热失败或被删掉的情况）。
+            warmupMergedAss(oldProducts, onlyIfMissing = true)
             if (!auto) emitMergeEvent(MergeEvent("合并结果已是最新，无需重复合并", ok = true))
             return
         }
@@ -1373,15 +1395,19 @@ class MobileDownloadManager private constructor(private val app: Context) {
             if (created.isEmpty()) {
                 if (reusedOld.isNotEmpty()) {
                     refreshReusedMerges(reusedOld, sourceStamp, seriesCover, seriesEpisodeCount)
+                    setMergeState(seriesId, 1f, "正在生成弹幕")
+                    warmupMergedAss(reusedOld, onlyIfMissing = true)
                 }
                 if (!auto && reusedCount > 0) emitMergeEvent(MergeEvent("合并结果已是最新，无需重复生成", ok = true))
                 return
             }
             commitMergeRecords(seriesId, oldProducts, created, consumedOld)
-            warmupMergedAss(created)
             if (reusedOld.isNotEmpty()) {
                 refreshReusedMerges(reusedOld, sourceStamp, seriesCover, seriesEpisodeCount)
             }
+            setMergeState(seriesId, 1f, "正在生成弹幕")
+            warmupMergedAss(created)
+            if (reusedOld.isNotEmpty()) warmupMergedAss(reusedOld, onlyIfMissing = true)
             // 删除原文件：所有成功进入产物的原分集统一删除（含单集产物对应的那 1 集）；
             // 读取/合并失败、未生成产物的集才保留原文件。
             val deleteSources = mutableSettings.value.mergeDeleteSource
