@@ -98,6 +98,8 @@ class LanHub private constructor(private val app: Context) {
     private var transferWifiLock: WifiManager.WifiLock? = null
     /** App 是否在后台：驱动锁、心跳超时与 LAN 前台保活服务。 */
     @Volatile private var backgroundIdle = false
+    /** 切后台瞬间的自动重连保护窗口：即使当时无连接，也让前台服务维持短时存活完成重连。 */
+    @Volatile private var backgroundReconnectUntil = 0L
     @Volatile private var lastFallbackReconnectAt = 0L
     /** 传输终态提示的自动收起任务，避免「文件传输完成」常驻页面。 */
     @Volatile private var clearTransferStatusRunnable: Runnable? = null
@@ -119,6 +121,8 @@ class LanHub private constructor(private val app: Context) {
     @Volatile private var currentPeer: LanProtocol.Device? = null
     private var lastSyncAt = 0L
     private var lastSyncRequestAt = 0L
+    /** 手机侧最近一次收到电视 PLAY_STATE 的时刻，用于心跳偶发丢失时主动拉取。 */
+    private var lastRemotePlayStateAt = 0L
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
     /** 手机端发出视频流转后在等的电视回执；收到 ACK 或超时才结算，杜绝「假成功」。 */
@@ -167,13 +171,15 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-23-v8"
+        private const val APP_LAN_VERSION = "lan-2026-12-24-v10"
         private const val REPORT_INTERVAL_MS = 1_500L
         private const val RECONNECT_INTERVAL_MS = 1_500L
         /** 手机切后台时的心跳容忍窗口；配合前台保活服务，避免短暂调度抖动被误判掉线。 */
         private const val BACKGROUND_PONG_TIMEOUT_MS = 45_000L
         /** 后台广播丢失导致设备表为空时，用已信任电视地址直连兜底的最小间隔。 */
-        private const val FALLBACK_RECONNECT_INTERVAL_MS = 10_000L
+        private const val FALLBACK_RECONNECT_INTERVAL_MS = 3_000L
+        /** 切后台时无连接但已配对电视时的短时前台保活窗口，避免进程在重连前被冻结。 */
+        private const val BACKGROUND_RECONNECT_WINDOW_MS = 20_000L
         private const val SYNC_INTERVAL_MS = 60_000L
         /** 同一轮资料同步的最小发送间隔，防止建连与心跳叠加发双份。 */
         private const val SYNC_MIN_INTERVAL_MS = 3_000L
@@ -296,8 +302,13 @@ class LanHub private constructor(private val app: Context) {
         }
     }
 
-    /** 当前是否有需要后台保活的活跃连接或在途传输（供前台服务被系统重建时自检）。 */
-    fun hasActiveLanLink(): Boolean = started && (currentPeer != null || transfers.isNotEmpty())
+    private fun backgroundReconnectWindowActive(): Boolean =
+        backgroundIdle && role == LanProtocol.Role.PHONE && LanPrefs.autoConnect &&
+            recentTv() != null && System.currentTimeMillis() < backgroundReconnectUntil
+
+    /** 当前是否有需要后台保活的活跃连接、在途传输或重连窗口（供前台服务被系统重建时自检）。 */
+    fun hasActiveLanLink(): Boolean = started &&
+        (currentPeer != null || transfers.isNotEmpty() || backgroundReconnectWindowActive())
 
     /**
      * App 前后台切换：
@@ -306,8 +317,19 @@ class LanHub private constructor(private val app: Context) {
      */
     fun setBackground(background: Boolean) {
         backgroundIdle = background
+        if (background && currentPeer == null && role == LanProtocol.Role.PHONE &&
+            LanPrefs.autoConnect && recentTv() != null
+        ) {
+            // 切后台瞬间恰好断连时，给前台服务一个短时重连窗口，防止进程在自动重连前被冻结。
+            backgroundReconnectUntil = System.currentTimeMillis() + BACKGROUND_RECONNECT_WINDOW_MS
+        } else if (!background) {
+            backgroundReconnectUntil = 0L
+        }
         node?.setPongTimeoutMs(if (background) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
         syncTransferLocks()
+        logLan("setBackground=$background connected=${currentPeer?.id ?: "null"} activeLink=${hasActiveLanLink()}")
+        // 回前台立刻以真实 TCP 对端校准连接态，不让后台期间的僵死连接多留一拍。
+        if (!background) main.post { reconcile() }
     }
 
     /**
@@ -365,7 +387,8 @@ class LanHub private constructor(private val app: Context) {
         }
         // 只在手机端需要；服务启停不放在 transferLock 内，避免与系统回调互等。
         val needForeground = role == LanProtocol.Role.PHONE &&
-            started && backgroundIdle && (currentPeer != null || transfers.isNotEmpty())
+            started && backgroundIdle &&
+            (currentPeer != null || transfers.isNotEmpty() || backgroundReconnectWindowActive())
         LanKeepAliveService.sync(app, needForeground)
     }
 
@@ -373,6 +396,7 @@ class LanHub private constructor(private val app: Context) {
     fun stop() {
         if (started) logLan("stop connected=${stateFlow.value.connected?.id ?: "null"}")
         started = false
+        backgroundReconnectUntil = 0L
         main.removeCallbacks(reportTick)
         main.removeCallbacks(reconnectTick)
         main.removeCallbacks(syncTick)
@@ -461,7 +485,8 @@ class LanHub private constructor(private val app: Context) {
      */
     private fun scheduleConnect(device: LanProtocol.Device, pin: String? = null, token: String? = null) {
         if (!started) return
-        val key = "${device.id}|${device.address}"
+        // 带上端口：电视重启换端口后，旧端口兜底与新端口 BEACON 可各自尝试，互不挡路。
+        val key = "${device.id}|${device.address}|${device.tcpPort}"
         if (!connectingTargets.add(key)) return
         connectExecutor.execute {
             try {
@@ -680,6 +705,7 @@ class LanHub private constructor(private val app: Context) {
         clearTransferStatusRunnable = null
         update { st -> if (st.transferStatus.isNotBlank()) st.copy(transferStatus = "") else st }
         cancelAutoFlowRecentFallback()
+        lastRemotePlayStateAt = 0L
     }
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
@@ -688,6 +714,16 @@ class LanHub private constructor(private val app: Context) {
         update { it.copy(connected = null, remotePlayback = null, homeResume = null) }
         syncTransferLocks()
         if (notify && role == LanProtocol.Role.PHONE) hooks?.toast("已与电视断开")
+        // 断连后立刻复位直连兜底节流并补一次自动重连，不必等下一轮 tick 或手动点扫描。
+        // 后台断连时开短时前台保活窗口，避免服务刚停、进程被冻结而重连任务根本没机会跑。
+        if (role == LanProtocol.Role.PHONE && LanPrefs.autoConnect) {
+            lastFallbackReconnectAt = 0L
+            if (backgroundIdle && recentTv() != null) {
+                backgroundReconnectUntil = System.currentTimeMillis() + BACKGROUND_RECONNECT_WINDOW_MS
+                syncTransferLocks()
+            }
+            main.postDelayed({ tryAutoReconnectNow() }, 400L)
+        }
     }
 
     /** 手机副屏发播控指令。 */
@@ -816,6 +852,7 @@ class LanHub private constructor(private val app: Context) {
             when (type) {
                 LanProtocol.Type.PLAY_STATE -> {
                     val pb = LanModels.Playback.fromJson(data)
+                    lastRemotePlayStateAt = System.currentTimeMillis()
                     update { it.copy(remotePlayback = pb, homeResume = if (role == LanProtocol.Role.PHONE) pb else it.homeResume) }
                     if (role == LanProtocol.Role.PHONE) autoFlowRecentIfEnabled(pb)
                 }
@@ -1237,6 +1274,9 @@ class LanHub private constructor(private val app: Context) {
 
     private fun recentTv(): TrustedTv? = trustedTvs.maxByOrNull { it.lastConnectedAt }
 
+    /** 最近一次配对电视的局域网 IP，供 ADB 扫描优先探测。 */
+    fun lastKnownTvAddress(): String = recentTv()?.address.orEmpty()
+
     private fun findTrusted(device: LanProtocol.Device): TrustedTv? =
         trustedTvs.firstOrNull { it.id == device.id }
             ?: trustedTvs.firstOrNull { it.address == device.address && it.port == device.tcpPort }
@@ -1384,31 +1424,48 @@ class LanHub private constructor(private val app: Context) {
 
     /**
      * 后台 UDP 广播被系统丢弃、设备表暂时为空时的免密重连兜底：
-     * 用已信任电视的 IP + 上次端口直连，10 秒节流避免反复空转耗电。
-     * 电视重启换了端口时仍以 BEACON 实时端口为准，这里只是把恢复时间从「回前台」缩短到秒级。
+     * 用已信任电视的 IP + 上次端口与默认 9899 直连，3 秒节流避免空转耗电。
+     * 电视重启换了端口时仍以 BEACON 实时端口为准，这里负责把恢复时间压到秒级。
      */
-    private fun fallbackReconnectTarget(): LanProtocol.Device? {
-        if (role != LanProtocol.Role.PHONE || !LanPrefs.autoConnect) return null
+    private fun fallbackReconnectTargets(): List<LanProtocol.Device> {
+        if (role != LanProtocol.Role.PHONE || !LanPrefs.autoConnect) return emptyList()
         val now = System.currentTimeMillis()
-        if (now - lastFallbackReconnectAt < FALLBACK_RECONNECT_INTERVAL_MS) return null
-        val recent = recentTv() ?: return null
-        if (LanProtocol.parseLanIpv4(recent.address) == null) return null
-        val port = recent.port.takeIf { it in 1..65535 } ?: return null
+        if (now - lastFallbackReconnectAt < FALLBACK_RECONNECT_INTERVAL_MS) return emptyList()
+        val recent = recentTv() ?: return emptyList()
+        if (LanProtocol.parseLanIpv4(recent.address) == null) return emptyList()
         lastFallbackReconnectAt = now
-        return LanProtocol.Device(
-            id = recent.id,
-            name = recent.name,
-            role = LanProtocol.Role.TV,
-            tcpPort = port,
-            address = recent.address,
-        )
+        val ports = linkedSetOf<Int>().apply {
+            recent.port.takeIf { it in 1..65535 }?.let { add(it) }
+            add(LanProtocol.DEFAULT_TCP_PORT)
+        }
+        return ports.map { port ->
+            LanProtocol.Device(
+                id = recent.id,
+                name = recent.name,
+                role = LanProtocol.Role.TV,
+                tcpPort = port,
+                address = recent.address,
+            )
+        }
     }
 
-    private fun maybeAutoReconnect(devices: List<LanProtocol.Device>) {
-        if (currentPeer != null) return
-        val found = findAutoReconnectTarget(devices) ?: return
-        scheduleConnect(found, token = recentTv()?.token)
+    /** 自动重连统一入口：实时读取发现表，避免用过期快照导致「必须点扫描才连上」。 */
+    private fun tryAutoReconnectNow(snapshot: List<LanProtocol.Device>? = null) {
+        if (!started || role != LanProtocol.Role.PHONE || currentPeer != null || !LanPrefs.autoConnect) return
+        val live = (snapshot ?: discovery?.devices().orEmpty()).filter { it.role != role }
+        if (live.isNotEmpty() && live != stateFlow.value.devices) {
+            update { it.copy(devices = live) }
+        }
+        val token = recentTv()?.token
+        val found = findAutoReconnectTarget(live)
+        if (found != null) {
+            scheduleConnect(found, token = token)
+            return
+        }
+        fallbackReconnectTargets().forEach { scheduleConnect(it, token = token) }
     }
+
+    private fun maybeAutoReconnect(devices: List<LanProtocol.Device>) = tryAutoReconnectNow(devices)
 
     /** 向对端上报本机当前播放态；无活跃播放会话时不发，保持旧端「未播放」语义。 */
     private fun reportPlayState(peer: LanProtocol.Device) {
@@ -1416,39 +1473,67 @@ class LanHub private constructor(private val app: Context) {
         node?.send(peer.id, LanProtocol.Type.PLAY_STATE, pb.toJson())
     }
 
+    /**
+     * 周期任务的调度必须放在 finally 里：任何一次回调异常（toast / 状态更新 / 同步包）
+     * 都不能让心跳或自动重连永久停摆——此前表现为进度条冻结、断连后必须手动点扫描。
+     */
     private val reportTick = object : Runnable {
         override fun run() {
             if (!started) return
-            // 每次心跳顺便以真实 TCP 对端校准连接态：任何回调丢失/乱序都能在 1.5s 内自愈。
-            reconcile()
-            // 电视端配对码 60 秒过期后自动换新：屏幕上始终显示有效码，
-            // 手机端不会输到过期码而被迫让电视手动刷新。
-            if (role == LanProtocol.Role.TV && currentPeer == null && node?.pinExpired() == true) {
-                refreshPin()
+            try {
+                // 每次心跳顺便以真实 TCP 对端校准连接态：任何回调丢失/乱序都能在 1.5s 内自愈。
+                reconcile()
+                // 后台周期幂等复检前台服务与 CPU/Wi-Fi/多播锁：
+                // 若服务曾被系统回收或首次拉起被 ROM 拦截，1.5s 内自动补起，避免后台被冻结断联。
+                if (backgroundIdle) syncTransferLocks()
+                // 电视端配对码 60 秒过期后自动换新：屏幕上始终显示有效码，
+                // 手机端不会输到过期码而被迫让电视手动刷新。
+                if (role == LanProtocol.Role.TV && currentPeer == null && node?.pinExpired() == true) {
+                    refreshPin()
+                }
+                currentPeer?.let(::reportPlayState)
+                // 手机侧播放态心跳超过 3 拍没到（电视在播但偶发丢包/调度停顿），
+                // 主动索取一次，避免连接面板进度条冻结在旧锚点。
+                val peer = currentPeer
+                if (role == LanProtocol.Role.PHONE && peer != null &&
+                    lastRemotePlayStateAt > 0L && System.currentTimeMillis() - lastRemotePlayStateAt >= 4_500L
+                ) {
+                    logLan("playState heartbeat stale ${System.currentTimeMillis() - lastRemotePlayStateAt}ms, request state")
+                    node?.send(peer.id, LanProtocol.Type.STATE_REQUEST)
+                }
+            } catch (t: Throwable) {
+                logLan("reportTick error: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                if (started) main.postDelayed(this, REPORT_INTERVAL_MS)
             }
-            currentPeer?.let(::reportPlayState)
-            main.postDelayed(this, REPORT_INTERVAL_MS)
         }
     }
 
     private val reconnectTick = object : Runnable {
         override fun run() {
             if (!started) return
-            reconcile()
-            // 「自动连接电视」关闭时不做免码重连：仍可手动在连接页输码/点已配对电视连接。
-            if (role == LanProtocol.Role.PHONE && currentPeer == null) {
-                val found = findAutoReconnectTarget(stateFlow.value.devices) ?: fallbackReconnectTarget()
-                found?.let { scheduleConnect(it, token = recentTv()?.token) }
+            try {
+                reconcile()
+                // 「自动连接电视」关闭时不做免码重连：仍可手动在连接页输码/点已配对电视连接。
+                if (role == LanProtocol.Role.PHONE && currentPeer == null) tryAutoReconnectNow()
+            } catch (t: Throwable) {
+                logLan("reconnectTick error: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                if (started) main.postDelayed(this, RECONNECT_INTERVAL_MS)
             }
-            main.postDelayed(this, RECONNECT_INTERVAL_MS)
         }
     }
 
     private val syncTick = object : Runnable {
         override fun run() {
             if (!started) return
-            if (LanPrefs.autoSync && currentPeer != null && System.currentTimeMillis() - lastSyncAt >= SYNC_INTERVAL_MS) autoSyncIfDue()
-            main.postDelayed(this, SYNC_INTERVAL_MS)
+            try {
+                if (LanPrefs.autoSync && currentPeer != null && System.currentTimeMillis() - lastSyncAt >= SYNC_INTERVAL_MS) autoSyncIfDue()
+            } catch (t: Throwable) {
+                logLan("syncTick error: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                if (started) main.postDelayed(this, SYNC_INTERVAL_MS)
+            }
         }
     }
 

@@ -23,9 +23,7 @@ import okio.Source
 import okio.Timeout
 import okio.source
 import java.io.File
-import java.net.Inet4Address
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -75,6 +73,9 @@ object AdbLink {
     private const val REMOTE_DIR = "/sdcard/Download/红果TV"
     /** ADB sync DATA 文件权限 0644，与 Kadb 内部 pmInstall 一致。 */
     private const val REMOTE_FILE_MODE = 420
+    private const val PREFS_NAME = "hongguotv_adb"
+    private const val KEY_LAST_HOST = "last_host"
+    private const val KEY_LAST_PORT = "last_port"
 
     private val mutex = Mutex()
     private var kadb: Kadb? = null
@@ -148,8 +149,31 @@ object AdbLink {
         override fun close() = delegate.close()
     }
 
-    /** 取本机局域网 IPv4：Wi-Fi 优先，以太网/热点用网卡兜底。 */
-    private fun localIpv4(context: Context): String? {
+    /** 记住上次输入的电视地址与端口，跨页面/进程重启自动回填。 */
+    fun rememberTarget(context: Context, host: String, port: Int) {
+        val clean = host.trim()
+        if (clean.isBlank()) return
+        runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_HOST, clean)
+                .putInt(KEY_LAST_PORT, port)
+                .apply()
+        }
+    }
+
+    /** 上次输入的电视地址与端口；无记录时默认 5555。 */
+    fun lastTarget(context: Context): Pair<String, Int> {
+        val prefs = runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull() ?: return "" to 5555
+        val port = prefs.getInt(KEY_LAST_PORT, 5555).takeIf { it in 1..65535 } ?: 5555
+        return prefs.getString(KEY_LAST_HOST, "").orEmpty() to port
+    }
+
+    /** 取本机全部局域网 IPv4：Wi-Fi 优先，以太网/热点用网卡兜底。 */
+    private fun localIpv4s(context: Context): List<String> {
+        val out = LinkedHashSet<String>()
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         @Suppress("DEPRECATION")
         val wifiIp = wm?.connectionInfo?.ipAddress ?: 0
@@ -158,52 +182,60 @@ object AdbLink {
                 Locale.US, "%d.%d.%d.%d",
                 wifiIp and 0xFF, (wifiIp shr 8) and 0xFF, (wifiIp shr 16) and 0xFF, (wifiIp shr 24) and 0xFF,
             )
-            if (ip != "0.0.0.0" && ip != "127.0.0.1") return ip
+            if (ip != "0.0.0.0" && ip != "127.0.0.1") out += ip
         }
-        return runCatching {
-            NetworkInterface.getNetworkInterfaces()?.asSequence()
-                ?.filter { it.isUp && !it.isLoopback && !it.isVirtual }
-                ?.flatMap { it.inetAddresses.asSequence() }
-                ?.filterIsInstance<Inet4Address>()
-                ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
-                ?.hostAddress
-        }.getOrNull()
+        LanProtocol.localLanAddresses().forEach { addr -> addr.hostAddress?.let { out += it } }
+        return out.filter { LanProtocol.parseLanIpv4(it) != null && it != "0.0.0.0" }
     }
 
     /**
      * 自动扫描同一局域网内开启 ADB 5555 端口的设备 IP：
-     * 按本机 /24 网段并发 TCP 探测 1..254，成功握手即视为候选（ADB 服务端会接受连接再等授权）。
-     * Android 11+ 无线调试端口随机，本扫描只覆盖经典 5555，扫不到时仍可手动填端口。
+     * - 覆盖本机所有局域网网卡的 /24 网段，并额外探测上次地址、当前连接地址与 LAN 已配对电视；
+     * - 握手接受 CNXN 或 AUTH 回包：未授权过的 adbd 会先回 AUTH 挑战，旧实现只认 CNXN 导致漏扫；
+     * - 放宽连接/应答超时到 700/900ms，避免电视省电调度时偶发漏扫。
+     * Android 11+ 无线调试端口随机，本扫描覆盖经典 5555，扫不到时仍可手动填端口。
      */
     suspend fun scanHosts(context: Context): List<String> = withContext(Dispatchers.IO) {
         appContext = context.applicationContext
-        val local = localIpv4(context) ?: return@withContext emptyList()
-        val prefix = local.substringBeforeLast('.')
-        if (prefix == local) return@withContext emptyList()
-        val gate = Semaphore(24)
+        val locals = localIpv4s(context)
+        if (locals.isEmpty()) return@withContext emptyList()
+        val preferred = LinkedHashSet<String>()
+        lastTarget(context).first.takeIf { it.isNotBlank() }?.let { preferred += it }
+        _status.value.host.takeIf { it.isNotBlank() }?.let { preferred += it }
+        runCatching { LanHub.get(context).lastKnownTvAddress() }
+            .getOrNull().takeIf { !it.isNullOrBlank() }?.let { preferred += it }
+        val candidates = LinkedHashSet<String>(preferred)
+        locals.forEach { local ->
+            val prefix = local.substringBeforeLast('.')
+            if (prefix == local) return@forEach
+            for (i in 1..254) candidates += "$prefix.$i"
+        }
+        val localSet = locals.toSet()
+        val targets = candidates.filter { it !in localSet && LanProtocol.parseLanIpv4(it) != null }.toList()
+        val gate = Semaphore(32)
         coroutineScope {
-            (1..254).map { i ->
+            targets.map { ip ->
                 async {
-                    val ip = "$prefix.$i"
-                    if (ip == local) return@async null
                     gate.withPermit {
                         runCatching {
                             Socket().use { socket ->
-                                socket.connect(InetSocketAddress(ip, 5555), 300)
-                                socket.soTimeout = 300
+                                socket.connect(InetSocketAddress(ip, 5555), 700)
+                                socket.soTimeout = 900
                                 // 仅 TCP 可连不代表是 ADB：发 CNXN 握手并校验对端回包，过滤误报。
                                 if (looksLikeAdb(socket)) ip else null
                             }
                         }.getOrNull()
                     }
                 }
-            }.awaitAll().filterNotNull().sortedBy { it.substringAfterLast('.').toIntOrNull() ?: 0 }
+            }.awaitAll().filterNotNull()
+                .sortedWith(compareBy<String> { if (it in preferred) 0 else 1 }
+                    .thenBy { it.substringAfterLast('.').toIntOrNull() ?: 0 })
         }
     }
 
     /**
      * 发送 ADB CNXN 握手包并校验对端回包命令；只有真正运行 adbd 的设备才列为候选。
-     * 这样不会把同网段恰好开放 5555 端口的其他服务误报成电视。
+     * 未授权过的 adbd 会回 AUTH（type 1/2/3）而不是 CNXN，两者都必须识别。
      */
     private fun looksLikeAdb(socket: Socket): Boolean = runCatching {
         val payload = "host:1.0.0:hongguotv".toByteArray(Charsets.UTF_8)
@@ -218,9 +250,17 @@ object AdbLink {
             .put(payload)
         // 不能用 use 关闭输出流：关闭 Socket 输出流会连带关闭整个 socket，读不到回包。
         socket.getOutputStream().apply { write(packet.array()); flush() }
-        val head = ByteArray(4)
+        val head = ByteArray(8)
         java.io.DataInputStream(socket.getInputStream()).readFully(head)
-        head.contentEquals("CNXN".toByteArray(Charsets.UTF_8))
+        val cmd = head.copyOfRange(0, 4)
+        when {
+            cmd.contentEquals("CNXN".toByteArray(Charsets.UTF_8)) -> true
+            cmd.contentEquals("AUTH".toByteArray(Charsets.UTF_8)) -> {
+                val type = ByteBuffer.wrap(head, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                type in 1..3
+            }
+            else -> false
+        }
     }.getOrDefault(false)
 
     /** 连接电视 ADB；Android 11+ 无线调试可先传配对端口与 6 位配对码。 */
@@ -253,6 +293,7 @@ object AdbLink {
                 val session = Kadb.create(target, port, 10_000, 0, KadbOptions(DelayedAckMode.ENABLED))
                 kadb = session
                 appContext = context.applicationContext
+                rememberTarget(context, target, port)
                 val model = session.shell("getprop ro.product.model").output.trim()
                 val version = session.shell("getprop ro.build.version.release").output.trim()
                 val installed = session.shell("pm path ${pkg()}").let { it.exitCode == 0 && it.output.isNotBlank() }
@@ -322,7 +363,7 @@ object AdbLink {
             }
             runCatching {
                 session.shell("mkdir -p '$REMOTE_DIR'")
-                // 已安装同版本时连传输都省掉，直接提示可拉起。
+                // 已安装同版本时连传输都省掉，直接提示可启动。
                 val installedVersion = session.shell("dumpsys package $p")
                     .output.lineSequence()
                     .firstOrNull { it.contains("versionName=") }
@@ -332,7 +373,7 @@ object AdbLink {
                         it.copy(
                             appInstalled = true, installBlocked = false, busy = false, phase = "",
                             transferPercent = -1, speedText = "",
-                            message = "电视已安装相同版本 $localVersion，可直接拉起",
+                            message = "电视已安装相同版本 $localVersion，可直接启动",
                         )
                     }
                     return@runCatching InstallOutcome.ALREADY_INSTALLED
@@ -370,7 +411,7 @@ object AdbLink {
                     publish {
                         it.copy(
                             appInstalled = true, installBlocked = false, busy = false, phase = "",
-                            transferPercent = -1, message = "安装成功，正在拉起红果TV…",
+                            transferPercent = -1, message = "安装成功，正在启动红果TV…",
                         )
                     }
                     return@runCatching InstallOutcome.INSTALLED
@@ -408,7 +449,7 @@ object AdbLink {
                             publish {
                                 it.copy(
                                     appInstalled = true, installBlocked = false, busy = false, phase = "",
-                                    transferPercent = -1, message = "安装成功，正在拉起红果TV…",
+                                    transferPercent = -1, message = "安装成功，正在启动红果TV…",
                                 )
                             }
                             InstallOutcome.INSTALLED
@@ -434,20 +475,39 @@ object AdbLink {
         }
     }
 
-    /** 拉起电视上已安装的红果TV。 */
+    /** 启动电视上已安装的红果TV。 */
     suspend fun launchApp(): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
             val session = runCatching { requireKadb() }.getOrElse { return@withLock Result.failure(it) }
             runCatching {
-                val present = session.shell("pm path ${pkg()}")
+                val p = pkg()
+                val present = session.shell("pm path $p")
                 val installed = present.exitCode == 0 && present.output.isNotBlank()
                 publish { it.copy(appInstalled = installed) }
                 if (!installed) throw IllegalStateException("电视尚未安装红果TV，请先推送安装包")
-                val res = session.shell("am start -n ${pkg()}/.ui.ComposeActivity")
-                if (res.exitCode != 0) throw IllegalStateException("拉起失败 exit=${res.exitCode}")
-                publish { it.copy(message = "已拉起电视上的红果TV") }
+                // am start 即使解析不到 Activity 也可能返回 exitCode=0，必须同时校验输出。
+                val commands = listOf(
+                    "am start -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER -p $p",
+                    "am start -n $p/.ui.ComposeActivity",
+                    "monkey -p $p -c android.intent.category.LEANBACK_LAUNCHER 1",
+                )
+                var lastError = ""
+                for (cmd in commands) {
+                    val res = runCatching { session.shell(cmd) }.getOrNull() ?: continue
+                    val out = res.output.orEmpty()
+                    val failed = res.exitCode != 0 || listOf(
+                        "error", "exception", "permission denial", "unable to resolve",
+                        "activity not started", "does not exist", "not found",
+                    ).any { out.contains(it, ignoreCase = true) }
+                    if (!failed) {
+                        publish { it.copy(message = "已启动电视上的红果TV") }
+                        return@runCatching
+                    }
+                    lastError = out.ifBlank { "exit=${res.exitCode}" }
+                }
+                throw IllegalStateException("启动失败：$lastError")
             }.onFailure { e ->
-                publish { it.copy(message = e.message ?: "拉起失败") }
+                publish { it.copy(message = e.message ?: "启动失败") }
             }
         }
     }
@@ -461,7 +521,7 @@ object AdbLink {
                 publish {
                     it.copy(
                         appInstalled = installed,
-                        message = if (installed) "检测到电视已安装红果TV，可拉起并走配对" else "电视上仍未检测到红果TV",
+                        message = if (installed) "检测到电视已安装红果TV，可启动并走配对" else "电视上仍未检测到红果TV",
                     )
                 }
             }

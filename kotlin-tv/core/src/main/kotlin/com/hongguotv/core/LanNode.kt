@@ -83,11 +83,24 @@ class LanNode(
     /**
      * PONG 超时可按前后台动态调整：前台保持 15s 快速发现真断联，
      * 手机切后台时放宽到 45s，避免短暂系统调度/网络抖动被误判为掉线。
+     *
+     * socket 读超时必须同步放宽：否则后台刚过 20s 没有帧到达，readFrame 就先抛
+     * SocketTimeoutException 关掉会话，45s 的 PONG 容忍窗口根本起不到作用。
      */
     @Volatile private var pongTimeoutMs: Long = LanProtocol.PONG_TIMEOUT_MS
     fun setPongTimeoutMs(timeoutMs: Long) {
         pongTimeoutMs = timeoutMs.coerceAtLeast(LanProtocol.PONG_TIMEOUT_MS)
+        val readTimeout = effectiveReadTimeoutMs()
+        peers.values.forEach { session ->
+            runCatching { session.socket.soTimeout = readTimeout }
+        }
     }
+
+    private fun effectiveReadTimeoutMs(): Int =
+        (pongTimeoutMs + LanProtocol.PING_INTERVAL_MS).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+    /** 供单测断言前后台切换时 socket 读超时随 PONG 超时同步调整。 */
+    internal fun sessionSocketTimeouts(): List<Int> = peers.values.map { it.socket.soTimeout }
 
     init {
         require(LanProtocol.isLanAddress(address, allowLoopback)) { "局域网节点必须绑定局域网 IPv4" }
@@ -252,7 +265,7 @@ class LanNode(
                 onPairResult(false, device, "电视身份校验失败：回执签名不匹配")
                 return false
             }
-            socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
+            socket.soTimeout = effectiveReadTimeoutMs()
             val peer = LanProtocol.Device(
                 id = data.optString("id").ifBlank { device.id },
                 name = data.optString("name").ifBlank { device.name },
@@ -326,7 +339,7 @@ class LanNode(
                     continue
                 }
                 socket.tcpNoDelay = true
-                socket.soTimeout = LanProtocol.SOCKET_TIMEOUT_MS.toInt()
+                socket.soTimeout = effectiveReadTimeoutMs()
                 val session = Session(socket, null)
                 // 握手在独立读线程里完成，避免卡住 accept。
                 Thread({
@@ -555,7 +568,13 @@ class LanNode(
         fun readLoop() {
             try {
                 while (!stopped.get() && !closed.get()) {
-                    val (flags, payload) = LanProtocol.readFrame(input)
+                    val (flags, payload) = try {
+                        LanProtocol.readFrame(input)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        // 空闲读超时只代表这一轮没有帧到达，不能据此判掉线；
+                        // 真断联统一由 tickLoop 按 pongTimeoutMs 裁决（前台 15s / 后台 45s）。
+                        if (System.currentTimeMillis() - lastPongAt <= pongTimeoutMs) continue else break
+                    }
                     val frameCipher = cipher ?: break
                     val baseFlags = flags and LanProtocol.FLAG_ENCRYPTED.inv()
                     if ((flags and LanProtocol.FLAG_ENCRYPTED) == 0) break
@@ -579,7 +598,7 @@ class LanNode(
                     runCatching { onMessage(type, data, current) }
                 }
             } catch (_: Exception) {
-                // EOF / 超时 / 连接重置 / 密文校验失败：由外层清理会话。
+                // EOF / 连接重置 / 密文校验失败：由外层清理会话。
             } finally {
                 close()
             }

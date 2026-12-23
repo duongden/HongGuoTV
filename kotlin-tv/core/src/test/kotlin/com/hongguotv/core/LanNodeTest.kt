@@ -322,4 +322,66 @@ class LanNodeTest {
             phone.close(); tv.close()
         }
     }
+
+    @Test fun playStateHeartbeatContinuouslyDelivered() {
+        val ticks = 20
+        val positions = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val gotAll = CountDownLatch(ticks)
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-hb", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-hb", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE,
+            onMessage = { t, d, _ ->
+                if (t == LanProtocol.Type.PLAY_STATE) {
+                    positions += d.optLong("positionMs")
+                    gotAll.countDown()
+                }
+            }, allowLoopback = true, port = 0)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-hb", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            repeat(ticks) { i ->
+                assertTrue(tv.send("phone-hb", LanProtocol.Type.PLAY_STATE,
+                    JSONObject().put("seriesId", "s1").put("positionMs", (i + 1) * 1_500L).put("durationMs", 60_000L).put("playing", true)))
+                Thread.sleep(100)
+            }
+            assertTrue("position received=${positions.size}", gotAll.await(5, TimeUnit.SECONDS))
+            assertEquals((1..ticks).map { it * 1_500L }, positions)
+            assertTrue(tv.connectedPeers.isNotEmpty())
+            assertTrue(phone.connectedPeers.isNotEmpty())
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun backgroundPongTimeoutWidensSocketReadTimeout() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-bg", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-bg", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-bg", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            val foregroundTimeout = LanProtocol.PONG_TIMEOUT_MS + LanProtocol.PING_INTERVAL_MS
+            assertEquals(listOf(foregroundTimeout.toInt()), phone.sessionSocketTimeouts())
+            // 切后台放宽到 45s：socket 读超时必须同步放宽，否则 20s 就被读超时抢先掐断。
+            phone.setPongTimeoutMs(45_000L)
+            assertEquals(listOf((45_000L + LanProtocol.PING_INTERVAL_MS).toInt()), phone.sessionSocketTimeouts())
+            assertTrue(phone.connectedPeers.isNotEmpty())
+            assertTrue(tv.connectedPeers.isNotEmpty())
+            // 回前台恢复快速发现真断联。
+            phone.setPongTimeoutMs(LanProtocol.PONG_TIMEOUT_MS)
+            assertEquals(listOf(foregroundTimeout.toInt()), phone.sessionSocketTimeouts())
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
 }

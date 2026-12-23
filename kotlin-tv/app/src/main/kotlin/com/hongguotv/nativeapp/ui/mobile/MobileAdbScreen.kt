@@ -85,16 +85,23 @@ import kotlinx.coroutines.launch
  * 手机端「连接任意安卓电视」：正式 ADB 直连通道。
  *
  * 未连接时填电视局域网 IP（默认 5555，Android 11+ 无线调试可选配对），
- * 连接后提供遥控与安装/拉起能力；未装红果TV 时也能用，装好后回连接电视页配对解锁完整互动。
+ * 连接后提供遥控与安装/启动能力；未装红果TV 时也能用，装好后回连接电视页配对解锁完整互动。
  */
 @Composable
 fun MobileAdbScreen(onBack: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val status by AdbLink.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val remembered = remember(context) { AdbLink.lastTarget(context) }
 
-    var host by remember { mutableStateOf(status.host) }
-    var port by remember { mutableStateOf(status.port.takeIf { it > 0 }?.toString() ?: "5555") }
+    var host by remember { mutableStateOf(status.host.ifBlank { remembered.first }) }
+    var port by remember {
+        mutableStateOf(
+            status.port.takeIf { it > 0 }?.toString()
+                ?: remembered.second.takeIf { it > 0 }?.toString()
+                ?: "5555",
+        )
+    }
     var pairPort by remember { mutableStateOf("") }
     var pairCode by remember { mutableStateOf("") }
     var pairExpanded by remember { mutableStateOf(false) }
@@ -125,7 +132,7 @@ fun MobileAdbScreen(onBack: () -> Unit) {
                     port = "5555"
                     localError = ""
                 }
-                found.isEmpty() -> scanMessage = "未在本网段发现开启无线调试的设备，请检查电视 ADB 开关与端口"
+                found.isEmpty() -> scanMessage = "未发现开启无线调试的电视，请检查电视 ADB 开关与端口（Android 11+ 无线调试端口随机，可手动填写）"
             }
         }
     }
@@ -175,6 +182,7 @@ fun MobileAdbScreen(onBack: () -> Unit) {
                         host = it
                         port = "5555"
                         localError = ""
+                        AdbLink.rememberTarget(context, it, 5555)
                     },
                     onConnect = {
                         val p = port.toIntOrNull() ?: 5555
@@ -183,6 +191,7 @@ fun MobileAdbScreen(onBack: () -> Unit) {
                             return@AdbConnectCard
                         }
                         localError = ""
+                        AdbLink.rememberTarget(context, host, p)
                         scope.launch {
                             AdbLink.connect(
                                 context = context,
@@ -720,7 +729,7 @@ private fun AdbKeyButton(
     }
 }
 
-/** 安装与拉起：区分「已安装 / 可安装 / 厂商拦截本地安装」三种状态。 */
+/** 安装与启动：区分「已安装 / 可安装 / 厂商拦截本地安装」三种状态。 */
 @Composable
 private fun AdbInstallCard(
     status: AdbLink.Status,
@@ -759,7 +768,7 @@ private fun AdbInstallCard(
         Spacer(Modifier.height(6.dp))
         Text(
             when {
-                status.appInstalled -> "电视已安装红果TV，可拉起后回「连接电视」配对解锁视频流转与数据同步。"
+                status.appInstalled -> "电视已安装红果TV，可启动后回「连接电视」配对解锁视频流转与数据同步。"
                 status.installBlocked -> "电视系统拦截了 ADB 安装，APK 已推送到电视本地目录，在电视上打开即可安装。"
                 else -> "把当前安装包推送到电视 /sdcard/Download/红果TV/ 并尝试安装。"
             },
@@ -826,7 +835,7 @@ private fun AdbInstallCard(
                         Spacer(Modifier.height(6.dp))
                         Text(
                             if (installing) {
-                                "正在电视上安装，完成后可拉起并配对，请稍候…"
+                                "正在电视上安装，完成后可启动并配对，请稍候…"
                             } else if (status.totalBytes > 0L) {
                                 buildString {
                                     append(formatAdbMb(status.transferredBytes))
@@ -865,7 +874,7 @@ private fun AdbInstallCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (status.appInstalled) {
                 AdbActionButton(
-                    label = "拉起红果TV", icon = Icons.Rounded.PlayArrow,
+                    label = "启动红果TV", icon = Icons.Rounded.PlayArrow,
                     enabled = !status.busy, onClick = onLaunch, modifier = Modifier.weight(1f),
                 )
             } else {

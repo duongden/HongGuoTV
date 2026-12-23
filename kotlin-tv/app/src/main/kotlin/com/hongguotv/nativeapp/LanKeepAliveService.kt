@@ -52,6 +52,9 @@ class LanKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        // 系统回收服务时 LanHub 未必会走 sync(false)，必须复位静态标志，
+        // 否则后续后台重连成功时 sync(true) 会因 active 仍为 true 直接跳过、永不拉起。
+        onStartFailed()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

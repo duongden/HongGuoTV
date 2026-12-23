@@ -30,7 +30,8 @@ class LanDiscovery(
     private val stopped = AtomicBoolean(false)
     private val devices = ConcurrentHashMap<String, LanProtocol.Device>()
     private val socket: DatagramSocket
-    private val targets: List<InetAddress>
+    /** 网卡/Wi-Fi 切换后需要动态刷新，否则一直往旧网段发广播，必须重启发现服务才能连上。 */
+    @Volatile private var targets: List<InetAddress>
     private val beaconBytes: ByteArray
     private val thread: Thread
 
@@ -45,20 +46,22 @@ class LanDiscovery(
             soTimeout = 300
             bind(InetSocketAddress(LanProtocol.DISCOVERY_PORT))
         }
-        // 覆盖所有本机局域网网卡的子网广播 + 受限广播，避免多网卡（Wi-Fi / 网线）选错网段。
-        targets = linkedSetOf<InetAddress>().apply {
-            LanProtocol.localLanAddresses().forEach { addr ->
-                LanProtocol.subnetBroadcast(addr)?.let { add(it) }
-            }
-            add(InetAddress.getByName("255.255.255.255"))
-            if (allowLoopback) add(InetAddress.getByName("127.0.0.1"))
-        }.toList()
+        targets = computeTargets()
         beaconBytes = LanProtocol.envelope(
             LanProtocol.Type.BEACON,
             self.copy(address = address.hostAddress).toJson().put("ts", System.currentTimeMillis()),
         ).toString().toByteArray(Charsets.UTF_8)
         thread = Thread({ serve() }, "hongguotv-lan-discovery").apply { isDaemon = true; start() }
     }
+
+    /** 覆盖所有本机局域网网卡的子网广播 + 受限广播，避免多网卡（Wi-Fi / 网线）选错网段。 */
+    private fun computeTargets(): List<InetAddress> = linkedSetOf<InetAddress>().apply {
+        LanProtocol.localLanAddresses().forEach { addr ->
+            LanProtocol.subnetBroadcast(addr)?.let { add(it) }
+        }
+        add(InetAddress.getByName("255.255.255.255"))
+        if (allowLoopback) add(InetAddress.getByName("127.0.0.1"))
+    }.toList()
 
     fun devices(): List<LanProtocol.Device> {
         prune()
@@ -73,10 +76,16 @@ class LanDiscovery(
     private fun serve() {
         var lastBeacon = 0L
         var lastPrune = 0L
+        var lastTargetsRefresh = 0L
         val buffer = ByteArray(LanProtocol.MAX_JSON_BYTES.coerceAtMost(8192))
         try {
             while (!stopped.get()) {
                 val now = System.currentTimeMillis()
+                if (now - lastTargetsRefresh >= 3_000L) {
+                    lastTargetsRefresh = now
+                    val refreshed = computeTargets()
+                    if (refreshed != targets) targets = refreshed
+                }
                 if (now - lastBeacon >= beaconIntervalMs) {
                     lastBeacon = now
                     broadcastBeacon()
