@@ -28,11 +28,6 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getString(KEY_STARTUP_TARGET, STARTUP_DEFAULT) ?: STARTUP_DEFAULT
         set(value) { prefs.edit().putString(KEY_STARTUP_TARGET, value).apply() }
 
-    /** 无感连播：开启时第二个播放器预渲染下一集首帧并接管；关闭时同一播放器用 playlist 预载下一集。 */
-    var seamlessPlayback: Boolean
-        get() = prefs.getBoolean(KEY_SEAMLESS, false)
-        set(value) { prefs.edit().putBoolean(KEY_SEAMLESS, value).apply() }
-
     /** 返回桌面时自动进入画中画（小窗继续播放）。 */
     var autoPictureInPicture: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PIP, false)
@@ -145,7 +140,6 @@ class PlaybackExtras(context: Context) {
         private const val KEY_REMOTE_CONFIRM = "remoteConfirmAction"
         private const val KEY_REMOTE_MENU = "remoteMenuAction"
         private const val KEY_STARTUP_TARGET = "startupTarget"
-        private const val KEY_SEAMLESS = "seamlessPlayback"
         private const val KEY_AUTO_PIP = "autoPictureInPicture"
         private const val KEY_BACKGROUND_PLAYBACK = "backgroundPlayback"
         private const val KEY_PORTRAIT_HIDE_STATUS = "portraitHideStatusBar"

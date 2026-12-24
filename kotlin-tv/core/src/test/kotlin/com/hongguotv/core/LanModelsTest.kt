@@ -66,6 +66,7 @@ class LanModelsTest {
         val ack = LanModels.HandoffAck(42L, true, "剧A")
         assertEquals(ack, LanModels.HandoffAck.fromJson(JSONObject(ack.toJson().toString())))
         assertEquals(LanProtocol.Type.HANDOFF_ACK, LanProtocol.Type.from("handoff_ack"))
+        assertEquals(LanProtocol.Type.SYNC_REQUEST, LanProtocol.Type.from("sync_request"))
     }
 
     @Test fun syncMergeFavoritesAndHistory() {

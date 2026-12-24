@@ -106,9 +106,9 @@ class FeedFirstFrameExperiment {
             assertTrue("起播后首帧应就绪", session.firstFrameReady)
 
             // 2) 切下一部剧（或 settlePage 失配触发切剧）→ prepare() 归零首帧
-            val method = session.javaClass.getDeclaredMethod("prepare", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+            val method = session.javaClass.getDeclaredMethod("prepare", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType)
             method.isAccessible = true
-            method.invoke(session, 1, 0L, false)
+            method.invoke(session, 1, 0L)
             assertFalse("prepare 后首帧应归零", session.firstFrameReady)
 
             // 3) 进「连接电视」页返回 / 弱网：surface 重绑后视频轨已 READY、音频在播，
@@ -137,9 +137,9 @@ class FeedFirstFrameExperiment {
         try {
             val listener = mainListener(session)
             // 模拟 prepare 归零
-            val method = session.javaClass.getDeclaredMethod("prepare", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+            val method = session.javaClass.getDeclaredMethod("prepare", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType)
             method.isAccessible = true
-            method.invoke(session, 1, 0L, false)
+            method.invoke(session, 1, 0L)
             assertFalse(session.firstFrameReady)
 
             // 模拟弱网/重绑后：视频轨已解出格式、播放器 READY、feed surface 已绑定，
@@ -158,6 +158,13 @@ class FeedFirstFrameExperiment {
             val attached = session.javaClass.getDeclaredField("feedSurfaceAttached")
             attached.isAccessible = true
             attached.setBoolean(session, true)
+            // 与真实 attachFeedSurface 保持一致：兜底判据会核对画面层确实绑在当前实例上，
+            // 防止 surface 还挂着旧播放器时过早撤掉封面露出黑屏。
+            val surfaceField = session.javaClass.getDeclaredField("feedSurfaceView")
+            surfaceField.isAccessible = true
+            val surface = androidx.media3.ui.PlayerView(ctx)
+            surface.player = exo
+            surfaceField.set(session, surface)
 
             listener.onPlaybackStateChanged(Player.STATE_READY)
             assertTrue("兜底：READY+videoFormat+surface 绑定时应撤掉封面", session.firstFrameReady)

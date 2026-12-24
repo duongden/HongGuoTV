@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -32,7 +33,6 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -53,6 +53,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,7 +93,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -106,6 +107,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -114,6 +116,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -168,7 +171,18 @@ private enum class PlayerSheet { NONE, EPISODES, SPEED, QUALITY, MORE, DANMAKU }
 private const val DOUBLE_TAP_WINDOW_MS = 260L
 private const val LONG_PRESS_MS = 380L
 private const val SEEK_DRAG_SPAN_MS = 180_000L
-private const val EPISODE_RANGE_SIZE = 30
+
+/** 手机播放页选集面板：按可用高度向下取整到整行，返回 (可见行数, 网格高度 dp, 每段集数)。 */
+internal fun mobileEpisodeGridMetrics(
+    availableHeightDp: Float,
+    cellHeightDp: Float = 44f,
+    cellGapDp: Float = 9f,
+    columns: Int = 5,
+): Triple<Int, Float, Int> {
+    val rows = ((availableHeightDp + cellGapDp) / (cellHeightDp + cellGapDp)).toInt().coerceAtLeast(1)
+    val height = cellHeightDp * rows + cellGapDp * (rows - 1)
+    return Triple(rows, height, columns * rows)
+}
 
 // 播放页弹层固定深色体系，与参考端 PlayerPanelColor 对齐（不随主题切换）。
 private val PlayerSheetBg = Color(0xFF18181C)
@@ -249,13 +263,20 @@ fun MobilePlayerScreen(
             initialIndex = route.episodeIndex,
             initialPositionMs = route.positionMs,
             startupMode = false,
+            // 剧内连播 5 集批地址预热：起播稳定后批量预解析后续 4 集，退出播放器即取消。
+            onEpisodeReady = vm::warmUpcomingEpisodes,
+            onRelease = vm::cancelEpisodeWarm,
         )
     }
 
     // ── 生命周期 ──────────────────────────────────────────────────────────
     DisposableEffect(session) {
         vm.setActivePlayer(session, explicit = true)
+        // 第二层切集取流走 INTERACTIVE 优先级，同时开一个 JS 闸门预留位：
+        // 均衡及以上档位后台预热最多用 permits-1 路，切集永不排在预热后面。
+        vm.setStartupGateReserve(true)
         onDispose {
+            vm.setStartupGateReserve(false)
             // 只注销本会话：若新播放页已注册了新会话，这里不能把它一起清成 null。
             vm.clearActivePlayer(session)
             vm.setPlaybackActive(false)
@@ -599,55 +620,6 @@ fun MobilePlayerScreen(
     }
 
     // 返回键/手势退出由 Activity 的返回分发；在播放页内上面已做分层处理。
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(MobileColors.PlayerBg),
-    ) {
-        // ── 视频画面（TextureView 层，横竖屏切换无需重建 surface）────────────
-        // 注意：视频区域外（竖屏横向片源上下黑边 / 横屏竖向片源左右黑边）保持纯黑，
-        // 不再叠加封面海报底纹或半透明遮罩，避免露出前一页的视觉元素。
-        key(session) {
-            AndroidView(
-                factory = { ctx -> buildMobilePlayerView(ctx, session, 0) },
-                update = { view ->
-                    view.resizeMode = session.frameResizeMode
-                    session.reapplyVideoLayerOrder()
-                },
-                onRelease = { view -> session.detachPlayerView(view, 0) },
-                modifier = Modifier.fillMaxSize(),
-            )
-            if (session.dualVideoLayers) {
-                AndroidView(
-                    factory = { ctx -> buildMobilePlayerView(ctx, session, 1) },
-                    update = { view ->
-                        view.resizeMode = session.frameResizeMode
-                        session.reapplyVideoLayerOrder()
-                    },
-                    onRelease = { view -> session.detachPlayerView(view, 1) },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        }
-
-        // ── 弹幕层 ─────────────────────────────────────────────────────────
-        // 竖屏非沉浸时系统状态栏仍在：弹幕层下移到状态栏以下，避免弹幕画进状态栏。
-        val statusBarVisible = !landscape && !portraitImmersive
-        key(session) {
-            val danmakuView: android.view.View = remember { DanmakuView(context) }
-            val renderer = danmakuView as DanmakuRenderer
-            AndroidView(
-                factory = { danmakuView },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (statusBarVisible) Modifier.statusBarsPadding() else Modifier),
-            )
-            DisposableEffect(renderer) {
-                session.attachDanmaku(renderer)
-                onDispose { session.detachDanmaku(renderer) }
-            }
-        }
-
         // ── 手势层：轻点/双击/长按加速/长按横滑调进度/竖滑切集/横屏手势（可配置） ──
         val gestureModifier = Modifier
             .fillMaxSize()
@@ -907,7 +879,40 @@ fun MobilePlayerScreen(
                     }
                 }
             }
-        if (!inPip) Box(gestureModifier)
+
+    // 手势挂在整个根 Box 上、Pager 作为子项：竖屏时由 Pager 先消费上下拖动（可拖可滑回），
+    // 点击/双击/长按/横滑等 Pager 未消费的事件继续冒泡到这里，保留原有手势能力。
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(MobileColors.PlayerBg)
+            .then(if (!inPip) gestureModifier else Modifier),
+    ) {
+        // ── 视频画面（TextureView 层，横竖屏切换无需重建 surface）────────────
+        // 注意：视频区域外（竖屏横向片源上下黑边 / 横屏竖向片源左右黑边）保持纯黑，
+        // 不再叠加封面海报底纹或半透明遮罩，避免露出前一页的视觉元素。
+        key(session) {
+            MobileEpisodePager(session, scrollEnabled = !landscape)
+        }
+
+        // ── 弹幕层 ─────────────────────────────────────────────────────────
+        // 竖屏非沉浸时系统状态栏仍在：弹幕层下移到状态栏以下，避免弹幕画进状态栏。
+        val statusBarVisible = !landscape && !portraitImmersive
+        key(session) {
+            val danmakuView: android.view.View = remember { DanmakuView(context) }
+            val renderer = danmakuView as DanmakuRenderer
+            AndroidView(
+                factory = { danmakuView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (statusBarVisible) Modifier.statusBarsPadding() else Modifier),
+            )
+            DisposableEffect(renderer) {
+                session.attachDanmaku(renderer)
+                onDispose { session.detachDanmaku(renderer) }
+            }
+        }
+
 
         // ── 缓冲指示（TV / 手机共用）───────────────────────────────────────
         PlayerBufferingIndicator(session.buffering, session.error, session.loadingLabel)
@@ -1077,7 +1082,7 @@ fun MobilePlayerScreen(
                     Spacer(Modifier.height(10.dp))
                     PlayerPillButton("兼容模式重试", primary = false) {
                         stopTempSpeed()
-                        session.retryWithoutDualDecoder()
+                        session.retryWithCompatibleDecoder()
                     }
                 }
             }
@@ -1420,7 +1425,7 @@ private fun buildMobilePlayerView(ctx: Context, session: PlayerSession, slot: In
         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
         findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)?.setAspectRatio(9f / 16f)
-        session.attachPlayerView(this, slot)
+        session.attachPlayerView(this)
         post {
             if (isAttachedToWindow) {
                 resizeMode = session.frameResizeMode
@@ -1471,6 +1476,77 @@ private fun startBrightnessOrVolumeDelta(
 // ─────────────────────────────────────────────────────────────────────────────
 // 视频层 + 控制层组件
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 第二层「按集分页」的翻页容器，直接复用首页第一层 [MobileImmersiveHomeScreen] 的
+ * `VerticalPager` 页面机制：每集一页、一页一集，按住上下拖动可实时跟手、松手前可滑回，
+ * `settledPage` 即切集事件（与第一层 `settledPage` 驱动 `switchSeries` 一一对应）。
+ * 当前停稳页绑定共享播放器，其余页纯黑（第二层无海报、无最后一帧快照）。
+ * 自动连播 / 跨多集选集静默落位，不连滚过中间黑页；横屏保留原有手势配置不启用 Pager 拖动。
+ */
+@Composable
+private fun MobileEpisodePager(session: PlayerSession, scrollEnabled: Boolean) {
+    val lastIndex = (session.episodes.size - 1).coerceAtLeast(0)
+    // 与第一层同样的「稳定单调 pageCount」：换季/分集列表抖动时不让 Pager measure 阶段 getKey 越界。
+    val stablePageCount = remember(session) { mutableIntStateOf(session.episodes.size.coerceAtLeast(1)) }
+    LaunchedEffect(session.episodes.size) {
+        stablePageCount.intValue = maxOf(stablePageCount.intValue, session.episodes.size.coerceAtLeast(1))
+    }
+    val pagerState = rememberPagerState(
+        initialPage = session.index.coerceIn(0, lastIndex),
+    ) { stablePageCount.intValue }
+    val settledPage = pagerState.settledPage.coerceIn(0, lastIndex)
+    val pagerScrolling = pagerState.isScrollInProgress
+    LaunchedEffect(session.episodes.size) {
+        // 池骤缩时把越界的 currentPage 钳回最后一页，避免 measure 阶段越界闪退。
+        val last = (session.episodes.size - 1).coerceAtLeast(0)
+        if (pagerState.currentPage > last) pagerState.scrollToPage(last)
+    }
+    // 与第一层同构：停稳页就是切集事件，拖动途中可随时滑回，不提前切集。
+    var pagerDrivenIndex by remember(session) { mutableIntStateOf(-1) }
+    LaunchedEffect(settledPage, pagerScrolling, session.series.id, scrollEnabled) {
+        if (!scrollEnabled || pagerScrolling || settledPage == session.index) return@LaunchedEffect
+        pagerDrivenIndex = settledPage
+        session.selectEpisode(settledPage)
+    }
+    // 自动连播 / 选集面板 / 上下一集按钮：把 Pager 静默或动画同步到会话当前集。
+    var handledManualNotice by remember(session) { mutableLongStateOf(session.manualSwitchNotice) }
+    LaunchedEffect(session.series.id, session.index, session.manualSwitchNotice) {
+        val target = session.index.coerceIn(0, lastIndex)
+        val from = pagerState.currentPage
+        val manual = session.manualSwitchNotice != handledManualNotice
+        handledManualNotice = session.manualSwitchNotice
+        if (from == target || target == pagerDrivenIndex) return@LaunchedEffect
+        if (manual && kotlin.math.abs(target - from) <= 1) {
+            pagerState.animateScrollToPage(target, animationSpec = tween(220, easing = FastOutSlowInEasing))
+        } else {
+            pagerState.scrollToPage(target)
+        }
+    }
+    VerticalPager(
+        state = pagerState,
+        modifier = Modifier.fillMaxSize().clipToBounds(),
+        // 竖屏启用 Pager 原生拖动（按住滑动、可滑回）；横屏交给原有手势配置。
+        userScrollEnabled = scrollEnabled,
+        beyondViewportPageCount = 1,
+        key = { it },
+    ) { page ->
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            // 与第一层 previewSettled 同口径：滑动途中停稳页不变，画面层保持 attach 不重建。
+            if (page == settledPage) {
+                AndroidView(
+                    factory = { ctx -> buildMobilePlayerView(ctx, session, 0) },
+                    update = { view ->
+                        view.resizeMode = session.frameResizeMode
+                        session.reapplyVideoLayerOrder()
+                    },
+                    onRelease = { view -> session.detachPlayerView(view) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun PortraitPlayerControls(
@@ -3044,226 +3120,240 @@ private fun ColumnScope.EpisodePickerSheet(
     val playingIndex = if (isPreviewing) -1 else session.index
     val progress = if (isPreviewing) emptyMap() else session.episodeProgress
     val gridScope = rememberCoroutineScope()
-    val gridState = rememberLazyGridState()
-    val rangeCount = if (displayEpisodes.isEmpty()) 0 else (displayEpisodes.size + EPISODE_RANGE_SIZE - 1) / EPISODE_RANGE_SIZE
-    val rangeTabs = rememberLazyListState(initialFirstVisibleItemIndex = (playingIndex.coerceAtLeast(0)) / EPISODE_RANGE_SIZE)
-    var rangeTarget by remember(gridState, session.displaySeriesId) {
-        mutableIntStateOf((playingIndex.coerceAtLeast(0) / EPISODE_RANGE_SIZE) * EPISODE_RANGE_SIZE)
-    }
-    // 连续滚动容器：段号由网格第一个可见项派生，滚到底或点段跳转都能一致高亮。
-    val activeRange by remember(gridState, displayEpisodes.size, rangeTarget) {
-        derivedStateOf {
-            if (rangeCount <= 0) 0
-            else {
-                val first = gridState.firstVisibleItemIndex
-                val anchor = when {
-                    gridState.canScrollForward -> first
-                    rangeTarget >= first -> rangeTarget
-                    else -> displayEpisodes.lastIndex
-                }
-                (anchor / EPISODE_RANGE_SIZE).coerceIn(0, rangeCount - 1)
-            }
-        }
-    }
-    LaunchedEffect(activeRange) {
-        val layout = rangeTabs.layoutInfo
-        val visible = layout.visibleItemsInfo.any {
-            it.index == activeRange && it.offset >= layout.viewportStartOffset &&
-                it.offset + it.size <= layout.viewportEndOffset
-        }
-        if (!visible) rangeTabs.scrollToItem(activeRange)
-    }
-    // 打开面板或切季完成后，滚到当前集（预览季从第 1 集开始）所在段。
-    LaunchedEffect(session.displaySeriesId, displayEpisodes.size, session.panelLoading) {
-        if (!session.panelLoading && displayEpisodes.isNotEmpty()) {
-            val anchor = if (!isPreviewing && playingIndex >= 0) playingIndex else 0
-            val start = (anchor / EPISODE_RANGE_SIZE) * EPISODE_RANGE_SIZE
-            rangeTarget = start
-            gridState.scrollToItem(start)
-        }
-    }
-
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .weight(1f)
-            .padding(horizontal = 20.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("选集", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
-            Text(
-                buildString {
-                    append("共 ${displayEpisodes.size} 集")
-                    if (!isPreviewing) append(" · 当前第 ${session.index + 1} 集")
-                    else previewEntry.let { append(" · ${it.label}") }
-                },
-                fontSize = 12.sp,
-                color = Color(0x99FFFFFF),
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-
-        // 其他季：与 TV 端口径一致，只列同系列可播季与可预约季（不显示「其他季」标题）
-        if (session.seasons.size > 1) {
-            if (isPreviewing) {
-                Text("正在预览 ${previewEntry.label}", color = PlayerSheetAccent, fontSize = 11.5.sp, maxLines = 1)
-                Spacer(Modifier.height(8.dp))
-            }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                session.seasons.forEach { entry ->
-                    val current = entry.series.id == session.displaySeriesId
-                    val reserved = entry.subscribed || vm.isReservedFor(entry.series.id)
-                    val reservable = entry.reservable
-                    val shape = RoundedCornerShape(50)
-                    val label = when {
-                        reservable -> entry.label + if (reserved) " · 取消预约" else " · 立即预约"
-                        entry.upcoming -> entry.label + " · 待上线"
-                        else -> entry.label
-                    }
-                    val canClick = reservable || (!entry.upcoming && !current)
-                    val bg = when {
-                        current -> PlayerSheetAccent
-                        reservable -> PlayerSheetAccent.copy(alpha = if (reserved) 0.24f else 0.14f)
-                        entry.upcoming -> Color(0x0FFFFFFF)
-                        else -> Color(0x14FFFFFF)
-                    }
-                    val fg = when {
-                        current -> Color.White
-                        reservable -> PlayerSheetAccent
-                        entry.upcoming -> Color(0x66FFFFFF)
-                        else -> Color(0xD9FFFFFF)
-                    }
-                    Box(
-                        Modifier
-                            .clip(shape)
-                            .background(bg)
-                            .border(
-                                1.dp,
-                                when {
-                                    current -> PlayerSheetAccent
-                                    reservable -> PlayerSheetAccent.copy(alpha = 0.6f)
-                                    else -> Color(0x1FFFFFFF)
-                                },
-                                shape,
-                            )
-                            .clickable(enabled = canClick) {
-                                if (reservable) {
-                                    vm.toggleSeasonReserve(entry)
-                                } else {
-                                    session.previewSeason(entry)
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                    ) {
-                        Text(
-                            label,
-                            color = fg,
-                            fontSize = 12.sp,
-                            fontWeight = if (current || reservable) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        // 区间条：横向可滚动，不再挤压换行；与连续网格双向联动
-        if (displayEpisodes.size > EPISODE_RANGE_SIZE) {
-            LazyRow(
-                Modifier.fillMaxWidth(),
-                state = rangeTabs,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(rangeCount) { range ->
-                    val start = range * EPISODE_RANGE_SIZE
-                    val end = minOf(start + EPISODE_RANGE_SIZE - 1, displayEpisodes.lastIndex)
-                    val active = range == activeRange
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) PlayerSheetAccent else Color.Transparent)
-                            .clickable {
-                                val target = start
-                                rangeTarget = target
-                                gridScope.launch { gridState.animateScrollToItem(target) }
-                            }
-                            .heightIn(min = 36.dp)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "${start + 1}-${end + 1}",
-                            color = if (active) Color.White else Color(0xBFFFFFFF),
-                            fontSize = 13.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        if (session.panelLoading) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                androidx.compose.material3.CircularProgressIndicator(color = PlayerSheetAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-            }
+    // 与「连接电视后的选集弹窗」同口径：按可用高度算整行，网格高度精确到整行，
+    // 段胶囊区间正好等于一屏完整可见的集数，底部绝不露出半行、段号与当前集也不再错位。
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 20.dp)) {
+        val columns = 5
+        val cellHeight = 44.dp
+        val cellGap = 9.dp
+        // 预留标题、季签、预览提示与段胶囊的高度，余量向下取整到整行。
+        val headerReserve = 44.dp +
+            (if (session.seasons.size > 1) 46.dp + if (isPreviewing) 24.dp else 0.dp else 0.dp) +
+            52.dp
+        val available = if (maxHeight.value.isFinite()) {
+            (maxHeight - headerReserve).coerceAtLeast(cellHeight)
         } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
-                state = gridState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-                verticalArrangement = Arrangement.spacedBy(9.dp),
-                contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp),
-            ) {
-                itemsIndexed(displayEpisodes) { index, _ ->
-                    val playing = index == playingIndex
-                    val ratio = progress[index] ?: 0f
-                    Box(
-                        Modifier
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(if (playing) PlayerSheetAccent else Color(0x14FFFFFF))
-                            .clickable {
-                                if (previewEntry != null) {
-                                    session.selectSeason(previewEntry, index)
-                                } else {
-                                    session.selectEpisode(index)
+            320.dp
+        }
+        val (visibleRows, gridHeightDp, segmentSize) = mobileEpisodeGridMetrics(available.value)
+        val gridHeight = gridHeightDp.dp
+        val segmentCount = if (displayEpisodes.isEmpty()) 0 else (displayEpisodes.size + segmentSize - 1) / segmentSize
+
+        val gridState = rememberLazyGridState()
+        val segmentListState = rememberLazyListState()
+        var activeSegment by remember { mutableIntStateOf(0) }
+        var suppressSegmentSync by remember { mutableStateOf(false) }
+
+        // 连续滑集时段胶囊自动跟随，滑到最后一段时滚到最右端、完整露出最后一枚胶囊。
+        LaunchedEffect(activeSegment, segmentCount) {
+            if (segmentCount > 1) {
+                segmentListState.animateScrollToItem(activeSegment.coerceIn(0, segmentCount - 1))
+            }
+        }
+        // 打开面板或切季完成后，滚到当前集所在行的行首（预览季从第 1 集开始）。
+        LaunchedEffect(session.displaySeriesId, displayEpisodes.size, session.panelLoading, segmentSize) {
+            if (!session.panelLoading && displayEpisodes.isNotEmpty()) {
+                val anchor = if (!isPreviewing && playingIndex >= 0) playingIndex else 0
+                gridState.scrollToItem(anchor / columns * columns)
+                activeSegment = anchor / segmentSize
+            }
+        }
+        // 按「最后可见的一集」推导当前段，避免跨段时 firstVisibleItemIndex 反复跳段；
+        // 滑到底部强制高亮最后一段，保证最后一段一定能亮起、能点到。
+        LaunchedEffect(gridState, segmentSize, segmentCount, displayEpisodes.size) {
+            snapshotFlow {
+                val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                if (displayEpisodes.isNotEmpty() && lastVisible >= displayEpisodes.lastIndex) {
+                    (segmentCount - 1).coerceAtLeast(0)
+                } else {
+                    (lastVisible / segmentSize).coerceIn(0, (segmentCount - 1).coerceAtLeast(0))
+                }
+            }.collect { seg ->
+                if (!suppressSegmentSync) activeSegment = seg
+            }
+        }
+
+        Column(Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("选集", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
+                Text(
+                    buildString {
+                        append("共 ${displayEpisodes.size} 集")
+                        if (!isPreviewing) append(" · 当前第 ${session.index + 1} 集")
+                        else previewEntry.let { append(" · ${it.label}") }
+                    },
+                    fontSize = 12.sp,
+                    color = Color(0x99FFFFFF),
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+
+            // 其他季：与 TV 端口径一致，只列同系列可播季与可预约季（不显示「其他季」标题）
+            if (session.seasons.size > 1) {
+                if (isPreviewing) {
+                    Text("正在预览 ${previewEntry.label}", color = PlayerSheetAccent, fontSize = 11.5.sp, maxLines = 1)
+                    Spacer(Modifier.height(8.dp))
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    session.seasons.forEach { entry ->
+                        val current = entry.series.id == session.displaySeriesId
+                        val reserved = entry.subscribed || vm.isReservedFor(entry.series.id)
+                        val reservable = entry.reservable
+                        val shape = RoundedCornerShape(50)
+                        val label = when {
+                            reservable -> entry.label + if (reserved) " · 取消预约" else " · 立即预约"
+                            entry.upcoming -> entry.label + " · 待上线"
+                            else -> entry.label
+                        }
+                        val canClick = reservable || (!entry.upcoming && !current)
+                        val bg = when {
+                            current -> PlayerSheetAccent
+                            reservable -> PlayerSheetAccent.copy(alpha = if (reserved) 0.24f else 0.14f)
+                            entry.upcoming -> Color(0x0FFFFFFF)
+                            else -> Color(0x14FFFFFF)
+                        }
+                        val fg = when {
+                            current -> Color.White
+                            reservable -> PlayerSheetAccent
+                            entry.upcoming -> Color(0x66FFFFFF)
+                            else -> Color(0xD9FFFFFF)
+                        }
+                        Box(
+                            Modifier
+                                .clip(shape)
+                                .background(bg)
+                                .border(
+                                    1.dp,
+                                    when {
+                                        current -> PlayerSheetAccent
+                                        reservable -> PlayerSheetAccent.copy(alpha = 0.6f)
+                                        else -> Color(0x1FFFFFFF)
+                                    },
+                                    shape,
+                                )
+                                .clickable(enabled = canClick) {
+                                    if (reservable) {
+                                        vm.toggleSeasonReserve(entry)
+                                    } else {
+                                        session.previewSeason(entry)
+                                    }
                                 }
-                                onPicked()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            (index + 1).toString(),
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = if (playing) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                        if (ratio > 0f && !playing) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .height(2.5.dp)
-                                    .background(Color(0x14FFFFFF)),
-                            ) {
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                label,
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontWeight = if (current || reservable) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
+            // 段胶囊：一段正好对应下方一屏完整可见的集数，点哪段平滑滚到哪段、
+            // 平滑期间暂不按中间可见项改高亮，避免胶囊来回跳。
+            if (segmentCount > 1) {
+                Spacer(Modifier.height(12.dp))
+                LazyRow(
+                    Modifier.fillMaxWidth(),
+                    state = segmentListState,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(segmentCount) { seg ->
+                        val segStart = seg * segmentSize + 1
+                        val segEnd = minOf((seg + 1) * segmentSize, displayEpisodes.size)
+                        val active = seg == activeSegment
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) PlayerSheetAccent else Color.Transparent)
+                                .clickable {
+                                    suppressSegmentSync = true
+                                    activeSegment = seg
+                                    gridScope.launch {
+                                        gridState.animateScrollToItem(seg * segmentSize)
+                                        suppressSegmentSync = false
+                                    }
+                                }
+                                .heightIn(min = 36.dp)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "$segStart–$segEnd",
+                                color = if (active) Color.White else Color(0xBFFFFFFF),
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
+            if (session.panelLoading) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(color = PlayerSheetAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    state = gridState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(gridHeight),
+                    horizontalArrangement = Arrangement.spacedBy(cellGap),
+                    verticalArrangement = Arrangement.spacedBy(cellGap),
+                ) {
+                    itemsIndexed(displayEpisodes) { index, _ ->
+                        val playing = index == playingIndex
+                        val ratio = progress[index] ?: 0f
+                        Box(
+                            Modifier
+                                .height(cellHeight)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (playing) PlayerSheetAccent else Color(0x14FFFFFF))
+                                .clickable {
+                                    if (previewEntry != null) {
+                                        session.selectSeason(previewEntry, index)
+                                    } else {
+                                        session.selectEpisode(index)
+                                    }
+                                    onPicked()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                (index + 1).toString(),
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = if (playing) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                            if (ratio > 0f && !playing) {
                                 Box(
                                     Modifier
-                                        .fillMaxWidth(ratio.coerceIn(0f, 1f))
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
                                         .height(2.5.dp)
-                                        .background(PlayerSheetAccent),
-                                )
+                                        .background(Color(0x14FFFFFF)),
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth(ratio.coerceIn(0f, 1f))
+                                            .height(2.5.dp)
+                                            .background(PlayerSheetAccent),
+                                    )
+                                }
                             }
                         }
                     }

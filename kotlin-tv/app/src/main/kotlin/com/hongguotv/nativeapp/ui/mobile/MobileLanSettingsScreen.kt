@@ -73,7 +73,7 @@ fun MobileLanSettingsScreen(
             )
             MobileSwitchRow(
                 title = "自动同步数据",
-                subtitle = "连接后自动同步收藏、历史、预约与观看进度",
+                subtitle = "连接后自动同步收藏、历史与观看进度",
                 checked = LanPrefs.autoSync,
                 onCheckedChange = { LanPrefs.setAutoSync(context, it) },
             )

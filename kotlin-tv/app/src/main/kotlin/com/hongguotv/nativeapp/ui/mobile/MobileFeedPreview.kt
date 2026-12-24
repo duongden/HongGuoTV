@@ -613,6 +613,8 @@ internal fun MobileFeedVideoLayer(
     preview: MobileFeedPreview,
     modifier: Modifier = Modifier,
     active: Boolean = true,
+    /** 本页画面确已出画（由调用方校验共享会话属于本剧），防止旧剧最后一帧闪出。 */
+    frameReady: Boolean = true,
 ) {
     val exo = preview.player
     val shared = preview.sharedSession
@@ -661,7 +663,7 @@ internal fun MobileFeedVideoLayer(
                 // 会让视频层在重新 attach surface 后仍保持 alpha=0，表现为「画面卡住、声音在播」。
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = if (shared?.firstFrameReady == true || preview.firstFrame) 1f else 0f },
+                    .graphicsLayer { alpha = if (frameReady) 1f else 0f },
             )
         }
     }

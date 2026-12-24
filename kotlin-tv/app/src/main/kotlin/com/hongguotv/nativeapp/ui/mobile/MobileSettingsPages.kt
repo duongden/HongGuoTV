@@ -147,13 +147,6 @@ internal fun PlaybackSettingsPage(
                 checked = snapshot.autoSeason,
                 onCheckedChange = { vm.setAutoSeason(it) },
             )
-            RowDivider()
-            MobileSwitchRow(
-                title = "无感连播",
-                subtitle = "预加载下一集首帧，切集更顺滑（占用更多解码资源）",
-                checked = snapshot.seamlessPlayback,
-                onCheckedChange = { vm.setSeamlessPlayback(it) },
-            )
         }
 
         SettingsGroup("沉浸与后台") {

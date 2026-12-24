@@ -72,6 +72,8 @@ object LanProtocol {
         HANDOFF("handoff"), HANDOFF_ACK("handoff_ack"),
         DANMAKU("danmaku"),
         SYNC_DATA("sync_data"),
+        /** 手动点同步时顺带请求对端回发一份资料，让「点一次」就是真双向。 */
+        SYNC_REQUEST("sync_request"),
         FILE_OFFER("file_offer"), FILE_ACCEPT("file_accept"), FILE_REJECT("file_reject"),
         FILE_DONE("file_done"), FILE_ACK("file_ack"), FILE_ERROR("file_error"),
         NOTICE("notice"),

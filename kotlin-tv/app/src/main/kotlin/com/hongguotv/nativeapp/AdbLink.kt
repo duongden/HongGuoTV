@@ -6,6 +6,9 @@ import android.net.wifi.WifiManager
 import com.flyfishxu.kadb.DelayedAckMode
 import com.flyfishxu.kadb.Kadb
 import com.flyfishxu.kadb.KadbOptions
+import com.flyfishxu.kadb.cert.KadbCert
+import com.flyfishxu.kadb.cert.KadbCertPolicy
+import com.flyfishxu.kadb.cert.OkioFilePrivateKeyStore
 import com.hongguotv.core.AdbProbe
 import com.hongguotv.core.LanProtocol
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +23,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okio.Buffer
+import okio.FileSystem
+import okio.Path.Companion.toOkioPath
 import okio.Source
 import okio.Timeout
 import okio.source
@@ -79,6 +84,9 @@ object AdbLink {
     @Volatile var lastScanSummary: String = ""
         private set
 
+    /** Kadb 的 RSA 私钥存储配置每进程只需执行一次。 */
+    @Volatile private var certConfigured = false
+
     private val mutex = Mutex()
     private var kadb: Kadb? = null
     @Volatile private var appContext: Context? = null
@@ -93,6 +101,31 @@ object AdbLink {
     }
 
     private fun requireKadb(): Kadb = kadb ?: throw IllegalStateException("尚未连接电视 ADB")
+
+    /**
+     * 把 Kadb 的 ADB RSA 私钥持久化到应用私有目录，跨进程复用同一把钥匙。
+     *
+     * KadbCert 默认使用 InMemoryPrivateKeyStore：每次 App 进程重启都会生成一把全新 RSA 公钥，
+     * 电视端即使点了「一律允许」，记住的也只是上一次的公钥指纹，于是每次冷启动重连
+     * 都会再弹一次「允许 USB/ADB 调试」。改为 OkioFilePrivateKeyStore 后指纹稳定，
+     * 「一律允许」才真正生效；Kadb.pair 与 Kadb.create 共用 CertUtils.loadKeyPair，
+     * 因此一处配置同时覆盖无线调试配对与 5555 直连。
+     */
+    private fun ensurePersistentAdbKey(context: Context) {
+        if (certConfigured) return
+        synchronized(this) {
+            if (certConfigured) return
+            runCatching {
+                val keyPath = File(context.applicationContext.filesDir, "adbkey.pem").toOkioPath()
+                KadbCert.configure(
+                    OkioFilePrivateKeyStore(keyPath, FileSystem.SYSTEM),
+                    KadbCertPolicy(),
+                    emptyList(),
+                )
+                certConfigured = true
+            }
+        }
+    }
 
     private fun formatSpeed(bytesPerSec: Long): String =
         if (bytesPerSec >= 1024L * 1024L) {
@@ -310,6 +343,7 @@ object AdbLink {
             }
             publish { it.copy(busy = true, message = "正在连接 $target:$port …") }
             runCatching {
+                ensurePersistentAdbKey(context)
                 kadb?.close()
                 kadb = null
                 if (pairPort in 1..65535 && pairCode.length == 6) {
@@ -344,7 +378,7 @@ object AdbLink {
                 publish {
                     it.copy(
                         connected = false, busy = false, phase = "", transferPercent = -1,
-                        message = "连接失败：${e.message ?: "请确认电视已开启 ADB / 无线调试"}",
+                        message = friendlyAdbError(e, "无法连接电视，请确认电视已开启 ADB / 无线调试"),
                     )
                 }
             }.also { publish { it.copy(busy = false) } }
@@ -359,7 +393,7 @@ object AdbLink {
                 if (res.exitCode != 0) throw IllegalStateException("遥控指令失败 exit=${res.exitCode}")
             }.onFailure { e ->
                 if (e is IllegalStateException && e.message?.contains("尚未连接") != true) {
-                    publish { it.copy(message = "遥控失败：${e.message}") }
+                    publish { it.copy(message = "遥控失败：${friendlyAdbError(e, "指令未送达，请检查 ADB 连接")}") }
                 }
             }
         }
@@ -486,7 +520,7 @@ object AdbLink {
                             publish {
                                 it.copy(
                                     installBlocked = false, busy = false, phase = "", transferPercent = -1,
-                                    message = "安装失败：$reason。APK 已放到 $remoteApk，可本地安装。",
+                                    message = "安装失败：${friendlyInstallReason(reason)}。APK 已放到 $remoteApk，可本地安装。",
                                 )
                             }
                             InstallOutcome.FAILED
@@ -497,7 +531,7 @@ object AdbLink {
                 publish {
                     it.copy(
                         busy = false, phase = "", transferPercent = -1,
-                        message = "传输或安装失败：${e.message ?: "未知错误"}",
+                        message = "传输或安装失败：${friendlyAdbError(e, "请检查电视存储空间与 ADB 连接")}",
                     )
                 }
             }
@@ -508,7 +542,7 @@ object AdbLink {
     suspend fun launchApp(): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
             val session = runCatching { requireKadb() }.getOrElse { e ->
-                publish { it.copy(message = "启动失败：${e.message ?: "ADB 未连接"}") }
+                publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
                 return@withLock Result.failure(e)
             }
             runCatching {
@@ -529,7 +563,6 @@ object AdbLink {
                     "am start -W -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER -p $p",
                     "monkey -p $p -c android.intent.category.LEANBACK_LAUNCHER 1".takeIf { resolved == null },
                 )
-                val failures = mutableListOf<String>()
                 for (cmd in commands) {
                     val res = runCatching { session.shell(cmd) }.getOrNull() ?: continue
                     val out = listOf(res.output, res.errorOutput).filterNotNull().joinToString("\n").trim()
@@ -544,15 +577,14 @@ object AdbLink {
                         publish { it.copy(message = "已启动电视上的红果TV") }
                         return@runCatching
                     }
-                    failures += "$cmd → exit=${res.exitCode} ${out.take(160)}".trim()
                 }
-                // 启动命令成功但电视端没进前台时，附一条崩溃日志摘要，方便区分「命令失败」与「应用闪退」。
+                // 启动命令成功但电视端没进前台时，读一次崩溃日志判断是否闪退；命令输出与堆栈不直出界面。
                 val crash = session.shell("logcat -d -t 150 AndroidRuntime:E *:S")
                     .output.orEmpty().lineSequence().filter { it.isNotBlank() }.toList().takeLast(4).joinToString(" | ")
-                val hint = if (crash.isNotBlank()) "；电视端异常：$crash" else ""
-                throw IllegalStateException("启动失败：${failures.joinToString(" | ").take(300)}$hint")
+                val hint = if (crash.isNotBlank()) "，电视端启动时出现异常" else ""
+                throw IllegalStateException("启动失败：电视未能进入前台$hint")
             }.onFailure { e ->
-                publish { it.copy(message = e.message ?: "启动失败") }
+                publish { it.copy(message = friendlyAdbError(e, "启动失败，请确认电视已安装红果TV")) }
             }
         }
     }
@@ -593,5 +625,48 @@ object AdbLink {
             appContext = null
             _status.value = Status(message = "已断开 ADB 连接")
         }
+    }
+
+    /**
+     * 把 ADB / Socket 底层英文异常翻成中文操作提示。
+     * 页面底部提示只显示可行动的中文说明，绝不直出 `failed to connect ... after 2500ms` 这类英文堆栈。
+     */
+    internal fun friendlyAdbError(e: Throwable, fallback: String): String {
+        val raw = e.message.orEmpty()
+        // 本模块自己抛出的中文提示原样保留；夹带英文底层信息的仍走下面的映射。
+        if (raw.any { it.code > 127 } && !raw.contains("failed to", ignoreCase = true) &&
+            !raw.contains("exception", ignoreCase = true)
+        ) return raw
+        val lower = raw.lowercase(Locale.US)
+        return when {
+            "pair" in lower -> "无线调试配对失败，请核对电视上的配对端口与 6 位配对码"
+            "timeout" in lower || "timed out" in lower ->
+                "连接电视超时，请确认手机与电视在同一 Wi-Fi，并检查 IP 与端口"
+            "econnrefused" in lower || "connection refused" in lower || "failed to connect" in lower ->
+                "电视拒绝了 ADB 连接，请确认电视已开启 ADB / 无线调试，且 IP 与端口正确"
+            "enetunreach" in lower || "ehostunreach" in lower || "no route to host" in lower ||
+                "network is unreachable" in lower ->
+                "找不到电视设备，请确认两端连在同一个局域网"
+            "econnreset" in lower || "broken pipe" in lower || "connection reset" in lower ->
+                "连接被电视中断，请重试或重启电视的无线调试"
+            "econnaborted" in lower || "aborted" in lower ->
+                "连接被中断，请检查电视 ADB 开关后重试"
+            "eacces" in lower || "permission denied" in lower || "unauthorized" in lower ->
+                "电视未授权这台手机的 ADB 调试，请在电视上确认授权弹窗"
+            "auth" in lower -> "ADB 授权未完成，请在电视上确认允许这台手机调试"
+            else -> fallback
+        }
+    }
+
+    /** 把 `pm install` 的英文返回码翻成中文原因，避免底部提示直出 INSTALL_FAILED_*。 */
+    internal fun friendlyInstallReason(reason: String): String = when {
+        reason.contains("INSTALL_FAILED_VERIFICATION_FAILURE", ignoreCase = true) -> "电视系统拦截了安装校验"
+        reason.contains("INSTALL_FAILED_ALREADY_EXISTS", ignoreCase = true) -> "电视上已安装相同应用"
+        reason.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE", ignoreCase = true) -> "电视存储空间不足"
+        reason.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) -> "电视上已有签名不同的版本，请先卸载"
+        reason.contains("INSTALL_FAILED_NO_MATCHING_ABIS", ignoreCase = true) -> "电视处理器架构与安装包不匹配"
+        reason.contains("INSTALL_PARSE_FAILED", ignoreCase = true) -> "安装包解析失败，请重新推送"
+        reason.contains("exit=", ignoreCase = true) -> "电视拒绝执行安装"
+        else -> "电视未能完成安装"
     }
 }

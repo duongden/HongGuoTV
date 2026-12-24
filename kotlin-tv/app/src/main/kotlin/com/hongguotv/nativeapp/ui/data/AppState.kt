@@ -293,7 +293,6 @@ data class SettingsSnapshot(
     // ---- 播放增强 ----
     /** 启动落地目标：内置 tab 名 / RECOMMEND / SEARCH / CAST / shortcut:<id>。 */
     val startupTarget: String = "HOME",
-    val seamlessPlayback: Boolean = false,
     /** 返回桌面自动进入画中画。 */
     val autoPictureInPicture: Boolean = false,
     /** 后台播放（息屏听剧）。 */

@@ -234,23 +234,29 @@ fun ConnectScreen(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = ui.gutter, vertical = d(14)),
+                .padding(horizontal = ui.gutter),
             contentAlignment = Alignment.Center,
         ) {
             // 直接换页：不对整页套 graphicsLayer 淡入/位移。
             // 电视上整页离屏合成会让「投播 ↔ 手机互动」切换瞬间严重掉帧，
             // 还容易残留左半边登机牌的旧画面；未选中的页不组合 = 静止零负载。
             when (tab) {
-                ConnectTab.CAST -> CastPage(
+                ConnectTab.CAST -> CastBoard(
                     state = state,
                     focusRequester = castContentFocus,
                     onRestart = onRestart,
                 )
-                ConnectTab.PHONE -> PhonePage(
+                ConnectTab.PHONE -> PhoneBoard(
                     vm = vm,
                     focusRequester = phoneContentFocus,
                 )
             }
+        }
+        // 四步流程条与投播页 StepStrip 同构：作为根 Column 直接子项贴底、同宽同边距，
+        // 切换「投播 ↔ 手机互动」不位移，也不因登机牌高度不同而上下浮动。
+        when (tab) {
+            ConnectTab.CAST -> StepStrip(state, Modifier.padding(horizontal = ui.gutter, vertical = d(12)))
+            ConnectTab.PHONE -> PhoneStepStrip(vm, Modifier.padding(horizontal = ui.gutter, vertical = d(12)))
         }
     }
 
@@ -376,56 +382,54 @@ private fun ConnectSegmentItem(
 // ------------------------------------------------------------------ 页一：投播（分享文案识别播放）
 
 @Composable
-private fun CastPage(
+private fun CastBoard(
     state: CastState,
     focusRequester: FocusRequester,
     onRestart: () -> Unit,
 ) {
-    // 「登机牌」大气横构图：左边大字与状态、右边可撕的二维码票根，底部四步流程。
+    // 「登机牌」大气横构图：左边大字与状态、右边可撕的二维码票根；
+    // 底部四步流程条由 ConnectScreen 统一贴底渲染。
     // 复用旧 CastScreen 的成熟版式，只把重复的「局域网互动」入口换成通道重启键。
-    Column(Modifier.widthIn(max = d(1180)).fillMaxWidth()) {
-        Row(
-            Modifier.weight(1f, fill = false),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CastCopy(
-                state,
-                Modifier.weight(1f).padding(end = d(44)),
-                showLanEntry = false,
-                onRestart = onRestart,
-                restartFocus = focusRequester,
-            )
-            TicketQr(state)
-        }
-        Spacer(Modifier.height(d(20)))
-        StepStrip(state)
+    Row(
+        Modifier
+            .widthIn(max = d(1180))
+            .fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CastCopy(
+            state,
+            Modifier.weight(1f).padding(end = d(44)),
+            showLanEntry = false,
+            onRestart = onRestart,
+            restartFocus = focusRequester,
+        )
+        TicketQr(state)
     }
 }
 
 // ------------------------------------------------------------------ 页二：手机互动（与手机配对互动）
 
 @Composable
-private fun PhonePage(
+private fun PhoneBoard(
     vm: AppViewModel,
     focusRequester: FocusRequester,
 ) {
-    // 与投播页完全同构的「登机牌」横构图：左栏大字与状态，右栏可撕的 6 位配对码票根，
-    // 底部四步流程条。lan 心跳订阅下沉到各状态小组件，整页静态部分不随心跳重组。
-    Column(Modifier.widthIn(max = d(1180)).fillMaxWidth()) {
-        Row(
-            Modifier.weight(1f, fill = false),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PhoneCopy(
-                vm = vm,
-                modifier = Modifier.weight(1f).padding(end = d(44)),
-                onSync = { vm.lan.syncNow(manual = true) },
-                actionFocus = focusRequester,
-            )
-            PinTicket(vm = vm)
-        }
-        Spacer(Modifier.height(d(20)))
-        PhoneStepStrip(vm = vm)
+    // 与投播页完全同构的「登机牌」横构图：左栏大字与状态，右栏可撕的 6 位配对码票根；
+    // 底部四步流程条由 ConnectScreen 统一贴底渲染。
+    // lan 心跳订阅下沉到各状态小组件，整页静态部分不随心跳重组。
+    Row(
+        Modifier
+            .widthIn(max = d(1180))
+            .fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PhoneCopy(
+            vm = vm,
+            modifier = Modifier.weight(1f).padding(end = d(44)),
+            onSync = { vm.lan.syncNow(manual = true) },
+            actionFocus = focusRequester,
+        )
+        PinTicket(vm = vm)
     }
 }
 

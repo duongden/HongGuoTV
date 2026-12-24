@@ -654,7 +654,7 @@ class LanHub private constructor(private val app: Context) {
         if (hooks?.explicitPlayback() != null) return
         val rawRecent = hooks?.recentPlayback() ?: return
         if (rawRecent.seriesId.isBlank()) return
-        // 开机/冷启动优先取 startupRecentPlayback 快照，其 positionMs 固定在打开 App 那一刻；
+        // 最近观看取本机实时历史第一条（播放中每 5 秒落盘、退出/暂停即时落盘）；
         // 若自动同步或电视心跳已把同剧同集推到更新位置，取较大值，避免自动流转把电视拉回旧进度。
         val remote = stateFlow.value.remotePlayback
         val recent = if (remote != null && remote.seriesId == rawRecent.seriesId &&
@@ -868,25 +868,25 @@ class LanHub private constructor(private val app: Context) {
         update { st -> if (st.syncStatus == SYNC_SEND_FAILED) st.copy(syncStatus = "") else st }
     }
 
-    private fun scheduleSyncRetry(peer: LanProtocol.Device, manual: Boolean) {
+    private fun scheduleSyncRetry(peer: LanProtocol.Device, manual: Boolean, askReply: Boolean = manual) {
         if (syncRetryAttempts >= SYNC_RETRY_MAX || (!LanPrefs.autoSync && !manual)) return
         syncRetryRunnable?.let { main.removeCallbacks(it) }
         syncRetryAttempts++
         val runnable = Runnable {
             syncRetryRunnable = null
             if (started && currentPeer?.id == peer.id && node?.hasReadyPeer(peer.id) == true) {
-                sendSync(peer, manual)
+                sendSync(peer, manual, askReply)
             }
         }
         syncRetryRunnable = runnable
         main.postDelayed(runnable, 1_500L * syncRetryAttempts)
     }
 
-    private fun sendSync(peer: LanProtocol.Device, manual: Boolean) {
+    private fun sendSync(peer: LanProtocol.Device, manual: Boolean, askReply: Boolean = manual) {
         // 会话尚未完成加密握手或刚关闭时静默跳过，由重试/下一轮 tick 补发，
         // 不再把建连瞬间误判成「同步发送失败，请检查连接」。
         if (node?.hasReadyPeer(peer.id) != true) {
-            scheduleSyncRetry(peer, manual)
+            scheduleSyncRetry(peer, manual, askReply)
             return
         }
         // Library 是异步加载的：冷启动期间连上电视时 index 可能为 null，
@@ -896,7 +896,7 @@ class LanHub private constructor(private val app: Context) {
         if (payload == null) {
             hooks?.runWhenLibraryReady {
                 if (started && currentPeer?.id == peer.id && node?.hasReadyPeer(peer.id) == true) {
-                    sendSync(peer, manual)
+                    sendSync(peer, manual, askReply)
                 }
             }
             return
@@ -933,9 +933,12 @@ class LanHub private constructor(private val app: Context) {
         if (failed) {
             android.util.Log.w("LanHub", "sync send failed (peer=${peer.name}, chunks=${parts.size})")
             update { it.copy(syncStatus = SYNC_SEND_FAILED) }
-            scheduleSyncRetry(peer, manual)
+            scheduleSyncRetry(peer, manual, askReply)
         } else {
             clearSyncSendFailure()
+            // 手动点同步顺带请对端回发一份：否则只有本机 → 对端单向，
+            // 对端刚播的历史要等它自己也点一次或下一轮自动同步才回来。
+            if (askReply) node?.send(peer.id, LanProtocol.Type.SYNC_REQUEST, JSONObject())
         }
     }
 
@@ -1029,6 +1032,11 @@ class LanHub private constructor(private val app: Context) {
                 }
                 LanProtocol.Type.SYNC_DATA -> {
                     handleIncomingSync(data, peer.id)
+                }
+                LanProtocol.Type.SYNC_REQUEST -> {
+                    // 对端点了「同步」：回发本机资料，但不再请求回发，避免来回打乒乓。
+                    // 即使本机 autoSync 关闭也响应，因为这是对端显式发起的一次同步。
+                    sendSync(peer, manual = true, askReply = false)
                 }
                 LanProtocol.Type.FILE_OFFER -> {
                     val offer = LanModels.FileOffer.fromJson(data) ?: return@post

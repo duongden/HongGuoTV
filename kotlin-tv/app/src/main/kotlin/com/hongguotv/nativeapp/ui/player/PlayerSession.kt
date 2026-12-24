@@ -25,7 +25,6 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -53,12 +52,14 @@ import com.hongguotv.nativeapp.DanmakuRenderer
 import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.playbackStreamSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -89,11 +90,8 @@ data class SeasonReserveHint(
  * 一次播放会话：负责解析地址、准备加密数据源、驱动 ExoPlayer、记录进度。
  * 界面层只读这里的状态，所有网络与解密工作都在 IO 线程完成。
  *
- * 无感连播只有两条通道，二选一：
- *  - 开关开启：第二个 ExoPlayer 在隐藏画面里把下一集渲染出首帧，切集直接接管（双播放器）。
- *  - 开关关闭：同一个播放器用 playlist 预载下一集（addMediaSource + PreloadConfiguration），
- *    当前集播完自动过渡，手动切集直接 seekToNextMediaItem。
- * 双播放器任一环节失败（内存不足 / 无视频轨道 / 解码失败）都退化为 playlist 通道。
+ * 连播采用单播放器 playlist 预载（addMediaSource + PreloadConfiguration）：
+ * 当前集播放期间后台解析并预载下一集，播完自动过渡，手动切集直接前进，全程只占一路解码器。
  */
 /**
  * 速度格式化公共函数：入参 bit/s，转成字节/秒（÷8）后按 KB/s、MB/s 自动选单位，比 Mbps 直观。
@@ -169,9 +167,8 @@ class PlayerSession(
      */
     private val startupMode: Boolean = false,
     /**
-     * 单画面视图模式：暗场 feed 只有一个 PlayerView（无备用层），禁用双解码器 standby，
-     * 切集走同播放器 playlist 预载（queueNextEpisode），避免备用层切层时把画面切到空 view 黑屏。
-     * 播放页保持 false，双解码器无缝连播行为不变。
+     * 单画面视图模式：暗场 feed 只有一个 PlayerView，走轻量画面绑定，
+     * 切剧由上层 settledPage 驱动，不绑定全屏画面层。播放页保持 false。
      */
     private val singleViewMode: Boolean = false,
     /**
@@ -180,11 +177,22 @@ class PlayerSession(
      */
     private val feedHistoryPolicyProvider: () -> FeedHistoryPolicy = { FeedHistoryPolicy.LEGACY },
     /**
-     * 当前 session 是否正处在「第一层视频流」形态。handoff 到第二层全屏播放页时，
+     * 当前 session 是否正处在「第一层视频流」形态。进入第二层全屏播放页时，
      * 由 UI 置 false，使 FULLSCREEN 策略判定为「已进全屏」；返回第一层再置回 true。
      * 仅在 feedHistoryPolicy=FULLSCREEN 时参与判定，其余策略不影响。
      */
     var inVideoFlow: Boolean = true,
+    /**
+     * 当前集进入可播状态后触发的剧内批预热回调（对齐 MyDouyin 5 集 pending 池）：
+     * 由 VM 注入，把当前集之后的 4 集一次交给官方 preloadVideos，并在手机端把前 3 集
+     * 完整地址落进 90s StreamInfo 缓存，切集时直接命中、零脚本解析。
+     */
+    private val onEpisodeReady: ((seriesId: String, episodeIds: List<String>, index: Int) -> Unit)? = null,
+    /**
+     * 会话真正释放时的回调：让上层及时取消本会话触发的剧内批预热 IO，
+     * 避免退出播放页后仍跑完剩余延迟与后台预取、和白名单/新会话抢 JS 闸门。
+     */
+    private val onRelease: (() -> Unit)? = null,
 ) : PlaybackCoordinator.Owner {
     // 跨季连播会在同一会话内把剧集整体换成下一季，因此 series/episodes 必须可观察，
     // 让 PlayerScreen 的季标题、集数、选集列表随之重组。
@@ -203,7 +211,6 @@ class PlayerSession(
 
     var player by mutableStateOf<ExoPlayer?>(null)
         private set
-    /** 当前主监听器的播放器身份；拦截已经排队但在接管后才到达的旧播放器事件。 */
     /** 只保存当前主实例对应的监听器；每个 listener 捕获自己的 ExoPlayer。 */
     private var activeMainListener: Player.Listener? = null
     var playing by mutableStateOf(false)
@@ -214,8 +221,7 @@ class PlayerSession(
         private set
     /**
      * 当前剧/集的首帧是否已真正渲染（由 onRenderedFirstFrame 置位，切集/换剧时归零）。
-     * 与 [ready] 的区别：ready 语义是媒体 READY/接管完成，可能在备用层手动置位；
-     * 这里严格对应「屏幕上真的出画了」。
+     * 与 [ready] 的区别：ready 表示媒体已 READY，这里严格对应「屏幕上真的出画了」。
      * 每次 prepare 递增 generation 并归零，供首帧渲染的事件时序判断使用。
      */
     var firstFrameReady by mutableStateOf(false)
@@ -285,6 +291,18 @@ class PlayerSession(
     private fun noticeAutoAdvanced() { autoAdvancedNotice++ }
 
     /**
+     * 手动切集/切季通知（单调递增计数，第二层监听变化触发 VerticalPager 翻页动画）。
+     * 与 [autoAdvancedNotice] 互斥：只由用户点选集、手势切集、切季触发，自动连播不增。
+     */
+    var manualSwitchNotice: Long by mutableLongStateOf(0L)
+        private set
+
+    private fun noticeManualSwitch() { manualSwitchNotice++ }
+
+    /** 主播放器首帧优先缓冲档：切集先用小缓冲抢首帧，出画后切回主档。 */
+    private val loadControl = FastStartLoadControl()
+
+    /**
      * 错误归属，界面据此给不同的补救动作：
      * `decode` 解码/分辨率 → 兼容模式重试；`source` 取流与分段 → 重新获取地址；`other` 只重试。
      * 之前不区分，"片段不可用"也会显示「兼容模式重试」，而那条路复用同一条失效地址，点了必然再错。
@@ -318,7 +336,7 @@ class PlayerSession(
     private var rotationPauseAfterReady = false
     /**
      * 离页（切 tab / 切频道 / 关详情 / 主动暂停）后若异步取流还在跑，
-     * attach / standby 接管里那句 playWhenReady=true 会把刚按下的暂停顶掉，
+     * attach / 起播里那句 playWhenReady=true 会把刚按下的暂停顶掉，
      * 造成「切到剧场等其它页面后后台偷偷起播」。pauseAndSave 置位，所有起播点
      * 经 [allowAutoPlay] 压制，直到用户主动 play() 清位。与 rotationPauseAfterReady 并列。
      */
@@ -389,10 +407,10 @@ class PlayerSession(
     /** 合并弹幕（10 秒内相同文本合并并显示 ×N）；镜像成 Compose state，切换后立刻下发给渲染器重排。 */
     var danmakuMergeRepeat by mutableStateOf(library.danmakuMergeRepeat)
         private set
-    /** 当前绑定的「集 + 时长」，避免同一集被 READY/接管/刷新重复重建 loader。 */
+    /** 当前绑定的「集 + 时长」，避免同一集被 READY/刷新重复重建 loader。 */
     private var danmakuKey = ""
 
-    /** 关闭无感连播时的单实例 playlist 预载：已经追加进队列的下一集。 */
+    /** 单实例 playlist 预载：已解析好、等待接管或已追加进队列的下一集。 */
     private var queuedIndex = -1
     private var queuedStream: PreparedStream? = null
     /** 下一集是否已追加到 ExoPlayer playlist；autoNext 关闭时只缓存流，不允许播放器自动跳集。 */
@@ -400,8 +418,18 @@ class PlayerSession(
     /** 取流仍在进行的目标集；STATE_READY/重新缓冲回调重复到达时不得取消并重开同一预载。 */
     private var queuePreparingIndex = -1
     private var queueJob: Job? = null
+    /** 下一集在途预载的结果：用户抢先点下一集时，prepare 直接等待并接管它，不取消重解析。 */
+    private var queueInFlight: CompletableDeferred<PreparedStream>? = null
     /** 单实例预载的 IO 取消令牌，避免旧清晰度/旧目标的结果迟到写入队列。 */
     private var queueGeneration = 0
+    /** 剧内 5 集批预热去重键（剧 + 集 + 季），避免同一集反复缓冲恢复时重复起批。 */
+    private var upcomingWarmKey = ""
+
+    /** 上一集预载：单播放器 playlist 只能向后追加，上一集以独立 PreparedStream 缓存供快速上切。 */
+    private var previousPrepared: PreparedStream? = null
+    private var previousPreparingIndex = -1
+    private var previousJob: Job? = null
+    private var previousGeneration = 0
 
     /**
      * [greenDowngraded] 记录这一路流在取流阶段是否触发过绿屏降档。
@@ -432,11 +460,11 @@ class PlayerSession(
         qualityHint: Int? = null,
         /** 是否允许绿屏前移检测；一路流内只降一次，递归重取低档时传 false。默认所有流程都检测。 */
         allowGreenDowngrade: Boolean = true,
-        /** 是否为主播放流程：仅主流程登记本集降档状态（供兜底提示 / debug 用）；预载与备用各自局部降档，不写全局。 */
+        /** 是否为主播放流程：仅主流程登记本集降档状态（供兜底提示 / debug 用）；预载流局部降档，不写全局。 */
         primaryPlayback: Boolean = false,
         /** 播放中途失效的地址；非空时脚本强制刷新签名缓存、换线重取。仅重取流程传入。 */
         avoidUrl: String? = null,
-        /** 后台预读窗口字节数；仅预载/备用流关心，主播放流用默认值即可（其预读由 exo 播放驱动）。 */
+        /** 后台预读窗口字节数；仅预载流关心，主播放流用默认值即可（其预读由 exo 播放驱动）。 */
         aheadBytes: Long = PRELOAD_AHEAD_DEFAULT_BYTES,
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
@@ -519,14 +547,14 @@ class PlayerSession(
                 "episodeId" to episodeId, "quality" to info.quality,
                 "totalElapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
             ))
-            // 绿屏风险前移检测：每一路流都做（主播放 + 预载 + 备用），每集独立判断，
+            // 绿屏风险前移检测：每一路流都做（主播放 + 预载），每集独立判断，
             // 命中才降档；绿块从未渲染，比 STATE_READY 兜底更早，且不走播放器重建。
             if (allowGreenDowngrade && library.autoDowngradeNonAligned) {
                 val (w, h) = video.videoSize
                 val next = greenDowngradeTarget(w, h, requestedQuality)
                 if (next != null) {
                     // 仅主播放流程登记全局标志，供本集 STATE_READY 兜底与 debug 显示用；
-                    // 预载 / 备用流程只局部降档，绝不写全局，避免污染正在播放的集。
+                    // 预载流程只局部降档，绝不写全局，避免污染正在播放的集。
                     // 降档只改这一路流的 qualityHint，不写 qualityOverride：
                     // 下一集用回自己的基准清晰度，做到每集独立判断。
                     if (primaryPlayback) {
@@ -622,21 +650,6 @@ class PlayerSession(
     /** 发起 seek 自愈的时刻（elapsedRealtime）；用于给 seek 完成/首帧渲染留观察期，0 表示无。 */
     private var frameStallSeekAtMs = 0L
 
-    /**
-     * 本会话内不再创建第二解码器。
-     *
-     * 触发三选一：设备声明的并发实例数不够、第二实例申请就失败、或者已经因为两路硬解
-     * 抢资源挂过一次。置位后退回同实例 playlist 预载——切集、连播、画质全都不变，
-     * 只是少了「下一集首帧已渲染」那一点顺滑。宁可少一点顺滑，也不能让主画面被回收。
-     */
-    private var dualDecoderBlocked by mutableStateOf(false)
-
-    /** 双播放器真正可用：用户在设置里开启「无感连播」，且没有因为设备解码能力被禁掉。 */
-    private val useDualDecoder: Boolean get() = extras.seamlessPlayback && !dualDecoderBlocked && !singleViewMode
-
-    /** Compose observes this state: when dual decode falls back, remove the unused second video Surface. */
-    val dualVideoLayers: Boolean get() = useDualDecoder
-
     /** 这一集里解码类错误已经重试过几次，用于避免「降档→同样的错→再降档」死循环。 */
     private var decodeRetries = 0
 
@@ -645,9 +658,6 @@ class PlayerSession(
 
     /** 降档前那一档的档位名，用来判断降档到底有没有换到别的码流。 */
     private var failedQualityLabel = ""
-
-    /** 最近一次双播放器接管的时刻，用于冷却期判定。 */
-    private var lastHandoffAt = 0L
 
     /**
      * 全屏交接专用的一次性放行：进入/退出全屏时播放器可能还没推进到有效位置（position=0），
@@ -745,14 +755,8 @@ class PlayerSession(
     // ------------------------------------------------------------ 会话级音频焦点
     /**
      * 焦点由整个播放会话统一持有，不跟随播放器实例切换。
-     *
-     * 根因：无感连播每次接管都会 release 旧主播放器，而 ExoPlayer.release() 会 abandon 焦点；
-     * 新接管的实例是备用播放器（handleAudioFocus=false，从不 request），于是 Android 12+
-     * 下 app 处于「用 USAGE_MEDIA 出声却不持有焦点」的状态，被系统 fade/mute 且无监听器恢复，
-     * 表现就是播几集后没声音、重新进入才恢复。若改成让播放器各自 setAudioAttributes(true)，
-     * 双播放器下反而会在旧实例 release 时丢焦点，正是官方不建议的做法。
-     *
-     * 因此这里会话开始 request 一次、结束 abandon 一次，中间所有实例切换都不碰焦点。
+     * 会话开始 request 一次、结束 abandon 一次，中间重建播放器实例都不碰焦点，
+     * 避免 release 旧实例时 abandon 焦点导致被系统 fade/mute。
      */
     private val audioManager: AudioManager? =
         runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
@@ -764,77 +768,13 @@ class PlayerSession(
         onAudioFocusChanged(focusChange)
     }
 
-    // ------------------------------------------------------------ 双播放器状态
+    // ------------------------------------------------------------ 会话状态
 
-    /**
-     * 两层全屏 PlayerView（均为 SurfaceView）叠放：active 层显示当前集，
-     * inactive 层物理移出屏幕（translationX），在其中预渲染下一集首帧。
-     * 每个 view 一旦 setPlayer 就固定绑定那个播放器实例，切集只交换两层的屏幕位置、
-     * 绝不换绑定——换绑定会让 PlayerView 把主 surface 重新设置给新播放器，触发 codec 重建而闪屏。
-     */
-    private val playerViews: Array<PlayerView?> = arrayOfNulls(2)
-    private var activeSlot = 0
-    /** 当前显示层。 */
-    private val playerView: PlayerView? get() = playerViews.getOrNull(activeSlot)
-    /** 预渲染层（移出屏幕），下一集在这里渲染好首帧等待接管。 */
-    private val inactiveView: PlayerView? get() = playerViews.getOrNull(1 - activeSlot)
-
-    private var standbyPlayer: ExoPlayer? = null
-    private var standbyRemote: RemoteVideo? = null
-    private var standbyHttp: OkHttpClient? = null
-    private var standbyIndex = -1
-    private var standbyQuality = ""
-    /** 备用流是否在取流阶段触发过绿屏降档；该流晋升为当前集时恢复到全局标志，供调试面板显示。 */
-    private var standbyGreenDowngraded = false
-    private var standbyReady = false
-    private var standbyFirstFrameAt = 0L
-    /** 备用首帧耗时拆分：错开等待段（启动预热→真正开始取流），首帧回调时定格，面板显示如 1200ms。 */
-    private var standbyStaggerCostMs = 0L
-    /** 备用首帧耗时拆分：纯工作段（开始取流→首帧渲染），首帧回调时定格，面板显示如 500ms。 */
-    private var standbyWorkCostMs = 0L
-    /** 错开延迟结束、真正开始取流的时刻；用于把总耗时拆成「等待 + 工作」两段。 */
-    private var standbyWorkStartAt = 0L
-    private var standbyJob: Job? = null
-    /** 备用 IO 可能无法立即响应 coroutine cancel；generation 防止旧请求污染同一目标集的新请求。 */
-    private var standbyGeneration = 0
-
-    /** 备用实例最后一次尝试创建的时刻：心跳补建用，避免每 400ms 反复重试。 */
-    private var lastStandbyAttemptAt = 0L
-
-    /**
-     * 重叠换层：接管时只把新层移入，旧层原地保留，等新层真正出画后再移出、解绑、释放。
-     *
-     * 原实现是「同帧移出旧层 + 立即解绑 + 立即 release」，但 translationX 要经过
-     * 下一帧 performTraversals → SurfaceControl.Transaction → vsync 才生效，而解绑与释放是
-     * 当场生效。于是那 1–2 帧里旧层已断流、新层还在屏外，露出根容器的黑底——就是用户说的
-     * 「切换画面那一闪」。重叠期两层同时可见，任何时序下屏幕都有画面。
-     */
-    private var overlapOutView: PlayerView? = null
-    private var overlapOutPlayer: ExoPlayer? = null
-    private var overlapRemote: RemoteVideo? = null
-    private var overlapToken = 0
-
-    /** 已解绑、等待延迟释放的备用资源组；播放器释放后才能关闭它实际使用的数据源和 HTTP 会话。 */
-    private data class RetiringStandby(
-        val player: ExoPlayer,
-        val remote: RemoteVideo?,
-        val http: OkHttpClient?,
-    )
-    private val retiringStandby = mutableListOf<RetiringStandby>()
-
-    /** 已接管的备用 RemoteVideo 仍由独立 HTTP 客户端供数；直到该流退役才关闭客户端。 */
-    private val remoteClients = IdentityHashMap<RemoteVideo, OkHttpClient>()
-
-    /** 等待窗口令牌：任何一次新的 prepare 都会让它作废，避免刚切的集被旧等待覆盖。 */
-    private var standbyWaitToken = 0
+    /** 当前显示的画面层。 */
+    private var playerView: PlayerView? = null
 
     /** 刚刚播完（已写入 completed=true）的集号，防止紧接着的切集把它覆盖成未看完。 */
     private var completedIndex = -1
-
-    /** 接管后的稳定窗内不显示缓冲圈：画面已接上，转圈会闪。 */
-    private var suppressBuffering = false
-    private var handoffInProgress = false
-    private var handoffToken = 0
 
     /** playlist 快进目标：同一次切集被连按两次时不重复重建数据源。 */
     private var switchingTo = -1
@@ -867,10 +807,9 @@ class PlayerSession(
                 "decoderMode" to if (softwareDecoderForced) "software" else "default",
             ))
             when (playbackState) {
-                Player.STATE_BUFFERING -> if (!suppressBuffering) buffering = true
+                Player.STATE_BUFFERING -> buffering = true
                 Player.STATE_READY -> {
                     buffering = false
-                    suppressBuffering = false
                     ready = true
                     // 首帧回调丢失兜底：READY 且视频轨已就绪、feed 画面层已绑定时撤掉封面。
                     // 放在 downgrading 等提前 return 之前，弱网/降档路径同样能救回画面。
@@ -907,7 +846,14 @@ class PlayerSession(
                     if (downgrading) return
                     startDanmaku()
                     // 原版时机：当前集真正可播后才启动预载，避免和主播放抢带宽。
-                    if (useDualDecoder) prepareStandby(index + 1) else queueNextEpisode(index)
+                    queueNextEpisode(index)
+                    // 手机端同步预载上一集，让「上一集」也能像下一集一样从已预热的流直接起播；
+                    // TV 端克制，不额外开一路预读。
+                    if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
+                        com.hongguotv.nativeapp.DeviceForm.TV
+                    ) {
+                        queuePreviousEpisode(index)
+                    }
                 }
                 Player.STATE_ENDED -> {
                     val actualIndex = owner.currentMediaItem?.mediaId?.let(episodes::indexOf) ?: -1
@@ -916,7 +862,7 @@ class PlayerSession(
                         return
                     }
                     // 极端情况下播放器报告 ENDED 时 playlist 的下一项仍在队列但未自动推进：
-                    // 直接消费已预载 MediaItem，避免重新取流破坏无感连播。
+                    // 直接消费已预载 MediaItem，避免重新取流打断连播过渡。
                     val nextMediaIndex = owner.currentMediaItemIndex + 1
                     if (library.autoNext && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
                         owner.getMediaItemAt(nextMediaIndex).mediaId == episodes.getOrNull(index + 1)
@@ -944,7 +890,7 @@ class PlayerSession(
 
         /** 单实例 playlist 自动/手动过渡到下一集：状态、弹幕、进度都换到新集。 */
         override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
-            if (released || owner !== player || useDualDecoder) return
+            if (released || owner !== player) return
             PlaybackDiagnostics.event("MEDIA_ITEM_TRANSITION", "reason=$reason mediaId=${mediaItem?.mediaId.orEmpty()}", mapOf("oldIndex" to index))
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
                 reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
@@ -1003,6 +949,7 @@ class PlayerSession(
 
         override fun onPlayerError(playerError: PlaybackException) {
             if (released || owner !== player) return
+            loadControl.endFastStart()
             PlaybackDiagnostics.event("PLAYER_ERROR", "code=${playerError.errorCode} ${playerError.errorCodeName}", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "message" to (playerError.message ?: "").take(500),
@@ -1010,18 +957,20 @@ class PlayerSession(
                 "video" to "${owner.videoFormat?.width ?: 0}x${owner.videoFormat?.height ?: 0}",
             ))
             buffering = false
-            suppressBuffering = false
             playing = false
             val decodeIssue = isDecodeIssue(playerError)
             val sourceIssue = !decodeIssue && isSourceIssue(playerError)
             PlayerLog.error(
                 "onPlayerError code=${playerError.errorCode}(${playerError.errorCodeName})" +
-                    " decode=$decodeIssue source=$sourceIssue standby=${standbyPlayer != null}" +
-                    " blocked=$dualDecoderBlocked soft=$softwareDecoderForced" +
+                    " decode=$decodeIssue source=$sourceIssue soft=$softwareDecoderForced" +
                     " quality=$qualityLabel/${PlaybackQuality.label(effectiveQuality)}" +
                     " at=$position size=${videoWidth}x$videoHeight" +
                     " cause=${playerError.cause?.let { it::class.java.simpleName + ":" + (it.message ?: "") }?.take(200)}",
             )
+            if (decodeIssue) {
+                // 解码器已证明扛不住并发：本次进程内禁掉首页预热池，避免再申请一路 codec 把主画面挤掉。
+                FeedWarmupHolder.noteDecoderFailure()
+            }
             if (!decodeIssue) {
                 // 取流/分段类：签名地址可能在中途失效（过期、CDN 403/416、Range 对不上）。
                 // 原地重开同一条流没用——地址缓存 90 秒内还是同一条死地址，
@@ -1036,8 +985,6 @@ class PlayerSession(
                     position = resumeAt
                     loadingLabel = "播放地址已失效，正在重新获取"
                     PlayerLog.warn("source retry ${sourceRetries}/$MAX_SOURCE_RETRIES at=$resumeAt episode=$index")
-                    // 重新取流前先让出带宽：备用实例正在下载下一集，两条链路一起抢更容易再失败。
-                    clearStandby("重新获取播放地址")
                     invalidateStreamAddress()
                     mainHandler.postDelayed({
                         if (released || recoveryToken != token) return@postDelayed
@@ -1057,42 +1004,6 @@ class PlayerSession(
             }
             errorKind = ERROR_KIND_DECODE
             decodeRetries += 1
-            // 第一优先：把第二解码器让出去，然后用同一条流原地重开。
-            // 电视盒子的 DECODING_FAILED 绝大多数不是这段码流解不了，而是两路硬解抢同一颗 codec，
-            // 系统为腾资源回收了正在播的那一路——证据就是「退出播放页再进来就好了」，
-            // 因为退出时两路实例一起销毁了。这种情况下降清晰度完全无效（实例数没变），
-            // 正确做法是撤掉备用实例，让主画面独占解码器。
-            if (standbyPlayer != null || standbyJob != null) {
-                val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
-                val token = ++recoveryToken
-                switchToPlaylistPreload("主画面解码器被回收，退出双解码器")
-                error = null
-                buffering = true
-                loadingLabel = "正在恢复播放"
-                mainHandler.postDelayed({
-                    if (released || recoveryToken != token) return@postDelayed
-                    retrySameStream(resumeAt)
-                }, DECODER_RELEASE_DELAY_MS)
-                return
-            }
-            // 刚完成一次双播放器交接的几秒内报解码失败：旧实例的 codec 往往还没被系统回收，
-            // 新实例抢不到。原地重开一次就能过，没必要先降清晰度（降了也还是同一个解码器）。
-            if (lastHandoffAt > 0L &&
-                SystemClock.elapsedRealtime() - lastHandoffAt < HANDOFF_RECOVER_WINDOW_MS &&
-                decodeRetries <= 2
-            ) {
-                val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
-                val token = ++recoveryToken
-                dualDecoderBlocked = true
-                error = null
-                buffering = true
-                loadingLabel = "正在恢复播放"
-                mainHandler.postDelayed({
-                    if (released || recoveryToken != token) return@postDelayed
-                    retrySameStream(resumeAt)
-                }, DECODER_RELEASE_DELAY_MS)
-                return
-            }
             // 第二优先：只剩一路还在挂，才考虑降档。
             val next = downgradeFor(playerError)
             if (next != null) {
@@ -1173,47 +1084,34 @@ class PlayerSession(
             }
         }
 
-        /** 接管后首帧出现：先收掉重叠期的旧层，再等 350ms 稳定窗，避免"画面已出却闪一下转圈"。 */
+        /** 首帧真正出画：记录渲染事实，与诊断事件同源。 */
         override fun onRenderedFirstFrame() {
             if (released || owner !== player) return
-            // 首帧真正出画：记录渲染事实，与诊断事件同源；接管换层时同样会回调。
+            // 首帧真正出画：记录渲染事实，与诊断事件同源。
             firstFrameReady = true
+            loadControl.endFastStart()
             PlaybackDiagnostics.event("FIRST_FRAME_RENDERED", "main player rendered first frame", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "video" to "${owner.videoFormat?.width ?: 0}x${owner.videoFormat?.height ?: 0}",
                 "mime" to owner.videoFormat?.sampleMimeType, "codecs" to owner.videoFormat?.codecs,
             ))
-            // 新层真正出画了，旧层可以退场（这是重叠换层的最优退出点，比定时兜底更准）。
-            if (overlapOutView != null) finishOverlapSwap("rendered")
-            if (!handoffInProgress) return
-            val token = handoffToken
-            mainHandler.postDelayed({
-                if (handoffToken == token && handoffInProgress) {
-                    handoffInProgress = false
-                    suppressBuffering = false
-                    buffering = player?.playbackState == Player.STATE_BUFFERING
-                }
-            }, HANDOFF_SETTLE_MS)
         }
     }
 
-    /**
-     * 系统内存吃紧时优先丢弃备用实例，别让第二个解码器把前台播放拖崩。
-     *
-     * 门槛从 RUNNING_LOW(10) 提高到 RUNNING_CRITICAL(15)：电视盒子常年停在 LOW 这一档，
-     * 按 LOW 就清会导致「清 codec → 下一个 READY 又建 → 又清」的循环，
-     * 而 codec 在短时间内反复申请/释放正是驱动最容易崩的操作序列。
-     */
+    /** 系统内存吃紧时第一时间释放首页预热槽，把内存和解码器让给主画面。 */
     private val memoryCallback = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
             PlaybackDiagnostics.event("MEMORY_TRIM", "onTrimMemory level=$level", mapOf("episodeIndex" to index))
-            if (level >= TRIM_MEMORY_RUNNING_CRITICAL_LEVEL) clearStandby("系统内存压力")
+            if (level >= TRIM_MEMORY_RUNNING_CRITICAL_LEVEL) {
+                // 预热槽是纯锦上添花，系统吃紧时第一时间让出解码器与内存给主画面。
+                FeedWarmupHolder.releaseAll()
+            }
         }
 
         @Deprecated("Android 14 and newer use onTrimMemory instead.")
         override fun onLowMemory() {
             PlaybackDiagnostics.event("LOW_MEMORY", "onLowMemory", mapOf("episodeIndex" to index))
-            clearStandby("系统内存不足")
+            FeedWarmupHolder.releaseAll()
         }
 
         override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -1223,10 +1121,10 @@ class PlayerSession(
         PlaybackCoordinator.register(this)
         // 选集抽屉的进度环要显示「之前看过的集」，进入时先从本地读回每集进度。
         reloadEpisodeProgress()
-        PlaybackDiagnostics.beginSession(series.id, currentEpisodeId, index, extras.seamlessPlayback)
+        PlaybackDiagnostics.beginSession(series.id, currentEpisodeId, index, false)
         PlaybackDiagnostics.event("PLAYER_SESSION_INIT", "session initialized", mapOf(
             "episodeCount" to episodes.size, "quality" to library.maxQuality,
-            "autoNext" to library.autoNext, "seamless" to extras.seamlessPlayback,
+            "autoNext" to library.autoNext,
         ))
         if (buildPlayer()) {
             runCatching { context.registerComponentCallbacks(memoryCallback) }
@@ -1325,15 +1223,18 @@ class PlayerSession(
         var created: ExoPlayer? = null
         return try {
             val exo = ExoPlayer.Builder(context)
-                // 主播放器原来没开解码器回退：硬解初始化一失败就直接整集报废，
-                // 而备用播放器是开着的——同一台机器上「连播能播、单独点进去不能播」就是这么来的。
+                // 主播放器原来没开解码器回退：硬解初始化一失败就直接整集报废。
+                .waitForSlowCodecRelease(context)
                 .setRenderersFactory(renderersFactory())
                 .setBandwidthMeter(bandwidthMeter)
+                // 显式分档缓冲：ExoPlayer 默认 50s/50s 会在第一层 feed 起播时激进拉流，
+                // 与首帧预热槽（1s/2.5s）争带宽和内存；主播放档收敛到 15s/30s。
+                .setLoadControl(loadControl)
                 .build()
             created = exo
-            // 与备用实例统一音频属性：所有实例都不各自申请焦点（handleAudioFocus=false），
+            // 统一音频属性：不各自申请焦点（handleAudioFocus=false），
             // 焦点由会话级 AudioFocusRequest 统一持有，切换播放器实例不会丢焦点。
-            // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN，和备用实例不一致。
+            // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN。
             exo.setAudioAttributes(mediaAudioAttributes(), false)
             exo.setHandleAudioBecomingNoisy(true)
             runCatching {
@@ -1350,7 +1251,7 @@ class PlayerSession(
             // 重建播放器（解码恢复/旋转/降档重建）后必须把当前画面层改绑到新实例：
             // 否则画面层仍挂着已释放的旧 ExoPlayer —— 新实例有声音，画面却永远不动/定格封面。
             feedSurfaceView?.let { view -> if (view.player !== exo) view.player = exo }
-            playerViews.getOrNull(activeSlot)?.let { view -> if (view.player !== exo) view.player = exo }
+            playerView?.let { view -> if (view.player !== exo) view.player = exo }
             true
         } catch (problem: Exception) {
             created?.let { runCatching { it.release() } }
@@ -1366,7 +1267,7 @@ class PlayerSession(
 
     /**
      * 把解码器初始化回调挂到当前主播放器，记录实际生效的解码器名字与初始化耗时。
-     * 主播放器会在重建 / 双解码接管时换实例，所以每次换实例都要重新挂。
+     * 主播放器会在重建时换实例，所以每次换实例都要重新挂。
      */
     private fun attachDecoderWatch(exo: ExoPlayer) {
         detachDecoderWatch()
@@ -1402,7 +1303,7 @@ class PlayerSession(
         runCatching { exo.addAnalyticsListener(listener) }
         decoderWatch = exo to listener
         // 画面停滞看门狗：每帧只打一个时间戳，不分配任何对象、不打日志。
-        // 挂在 attachDecoderWatch 里的好处：主播放器重建、双解码接管（attachDecoderWatch(standby)）
+        // 挂在 attachDecoderWatch 里的好处：主播放器重建
         // 都会重新调用本函数，监听器自动跟随当前生效实例，绝不会留在废弃 player 上。
         val frameListener = androidx.media3.exoplayer.video.VideoFrameMetadataListener {
             _, _, _, _ -> lastVideoFrameAtMs = SystemClock.elapsedRealtime()
@@ -1468,14 +1369,14 @@ class PlayerSession(
         if (nonAlignedDowngraded) {
             // 本集已由前移检测降过档：这里只负责阻止重复降档（低档被过滤、仍是风险流时不再重建）。
             // 提示统一由 noticeGreenRiskIfNeeded 在「当前集确立」时按真实 videoFormat 发出，
-            // 这样双播放器接管 / playlist 过渡等不回调 STATE_READY 的路径也能覆盖。
+            // 这样 playlist 过渡等不回调 STATE_READY 的路径也能覆盖。
             return false
         }
         // 本模式只在 1080p 档生效；4K / 720p / 480p 一律不参与判定。
         if (!is1080p) return false
         // 判据：长边能被 8 整除就是安全的。
         if (longSide % 8 == 0) return false
-        if (released || handoffInProgress) return false
+        if (released) return false
         // 只有还能往下降的档才动；已经在 720/480 就没意义（绿屏只发生在 1080p）。
         val current = effectiveQuality
         val next = when (current) {
@@ -1494,7 +1395,6 @@ class PlayerSession(
         qualityOverride = next
         // 不设 autoDowngraded：那是解码器降档的专用锁（downgradeFor 拦截 + 软解判断）。
         // 绿屏降档只动 nonAlignedDowngraded，后续若真遇解码错误仍可正常走降档阶梯，不被锁死。
-        clearStandby("自动降低分辨率")
         queueJob?.cancel()
         discardQueue()
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
@@ -1519,9 +1419,9 @@ class PlayerSession(
 
     /**
      * 降档失败提示：按当前集真实 videoFormat 判断，覆盖所有「集确立」路径——
-     * 主播放器 STATE_READY、单播放器 playlist 过渡、双播放器接管。
+     * 主播放器 STATE_READY、单播放器 playlist 过渡。
      *
-     * 之所以不放在 STATE_READY 兜底里：双播放器接管和 playlist 过渡都是手动补参数、
+     * 之所以不放在 STATE_READY 兜底里：playlist 过渡是手动补参数、
      * 不回调 STATE_READY；而前移检测在非主播放流程不登记标志。改看真实宽高就不依赖这些状态，
      * 只要当前在播的是「1080p 非 8 对齐」风险流，就说明降档没成功（低档全是 BYTEVC2 被过滤）。
      * 只有开关开启时才提示；8 对齐的安全 1080p / 4K / 低清一律不提示。
@@ -1543,13 +1443,9 @@ class PlayerSession(
         val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
         val target = index
         val token = ++recoveryToken
-        clearStandby("重建解码器")
         queueJob?.cancel()
         discardQueue()
         softwareDecoderForced = softwareOnly
-        // 走到这一步说明硬解已经不稳了，本次会话不要再并发第二路解码器，
-        // 否则软解刚接上又会被抢占一次。
-        dualDecoderBlocked = true
         // 先彻底释放：同一颗解码器在旧实例刚 release 时立刻被新实例申请，成功率很低，
         // 尤其是设备本来就在资源紧张状态。这里让系统先回收，再建新实例。
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
@@ -1614,122 +1510,15 @@ class PlayerSession(
         PlayerLog.warn("retrySameStream at=$atMs episode=$target")
     }
 
-    /**
-     * 停用双解码器，退回同实例 playlist 预载。
-     * 切集、连播、画质全都不变，只是少了「下一集首帧已渲染」那点顺滑；
-     * 换来的是主画面不再被系统回收。
-     */
-    private fun switchToPlaylistPreload(reason: String) {
-        if (dualDecoderBlocked && standbyPlayer == null && standbyJob == null) return
-        PlayerLog.warn("双解码器停用：$reason")
-        dualDecoderBlocked = true
-        clearStandby(reason)
-        player?.let(::applyPlaylistPolicy)
-        if (index + 1 < episodes.size) queueNextEpisode(index, force = true)
-    }
+    // ------------------------------------------------------------ 界面挂载
 
     // ------------------------------------------------------------ 界面挂载
 
-    /**
-     * 两层视频 SurfaceView 的显隐只用「物理隔离」：inactive 层整体移出屏幕，
-     * 不靠 alpha、也不靠 z-order——这两类「改属性」的方式都有异步传播窗口，
-     * 会让 standby 首帧偶发闪到前台（alpha 不可靠 / z-order 设置晚于 surface 重建）。
-     *
-     * 用 translationX 把 inactive 层挪到屏幕外：
-     *  - surface 全程存活、首帧照常渲染（ExoPlayer 只认 surface，不管它在不在屏幕内）；
-     *  - 位置在屏幕外，物理上不可能闪到前台，与播放器内部设置无关；
-     *  - translation 是 View 属性，无需 surface 即可同步生效，没有异步时序窗口；
-     *  - 切集时同帧交换两层的 translation，旧层移出、新层移入，画面无缝续上。
-     *
-     * 层级完全交给自然顺序：视频(默认, window 之下) < 弹幕(mediaOverlay) < Compose 控制层。
-     */
-    private fun applyVideoLayerOrder() {
-        for (slot in 0..1) {
-            val pv = playerViews[slot] ?: continue
-            // 重叠期的旧层保持原位：它还在屏上给用户兜着画面，等 finishOverlapSwap 再移出。
-            if (pv === overlapOutView) continue
-            val isActive = slot == activeSlot
-            val targetX = if (isActive) 0f else offScreenX(pv)
-            if (pv.translationX != targetX) pv.translationX = targetX
-        }
-    }
-
-    /**
-     * inactive 层的水平偏移：整层右移接近一个屏宽，只在最左侧留 2px 在屏幕内。
-     *
-     * 原来完全移出（x=20000）时 layer 的可见区域为空，SurfaceFlinger 会回收它已排队的
-     * buffer 来省内存——备用层「渲染过首帧」不代表接管瞬间那一帧还在队列里，于是新层移入后
-     * 还要等解码器重新出一帧（30–100ms）。留 2px 让可见区域非空，buffer 不会被丢弃，
-     * 接管瞬间即有画面。2px 在屏幕最左边缘，正常观看不可察。
-     */
-    private fun offScreenX(view: PlayerView): Float {
-        // 移屏是父坐标系里的水平位移，基准必须是「屏幕宽度」——不能直接取 view.width：
-        // 旋转 90/270° 时 view 布局宽高对调，view.width 变成屏幕高度(较小)，
-        // 用它做基准会把 inactive 层留在屏幕内露馅。rootView/displayMetrics 恒为屏幕宽度。
-        val width = view.rootView.width.takeIf { it > 8 }
-            ?: view.resources.displayMetrics.widthPixels
-        return if (width > 8) width.toFloat() - 2f else 1_920f
-    }
-
-    /**
-     * 结束重叠换层：旧层移出屏幕 → 解绑 → 释放实例 → 关闭旧数据源。
-     *
-     * 顺序不能反：`translationX` 的变更要下一帧才作用到 SurfaceControl 上，而 `player = null`
-     * 与 `release()` 是当场生效的。所以先移出，隔一小段时间再解绑/释放，
-     * 否则「位置还没动、输出面已经断了」又会在屏幕原位露一帧黑。
-     */
-    private fun finishOverlapSwap(trigger: String, scheduleNext: Boolean = true) {
-        val view = overlapOutView
-        val outPlayer = overlapOutPlayer
-        val outRemote = overlapRemote
-        if (view == null && outPlayer == null) return
-        overlapOutView = null
-        overlapOutPlayer = null
-        overlapRemote = null
-        overlapToken += 1
-        // 1) 旧层移出（下一帧生效）。
-        applyVideoLayerOrder()
-        // 2) 位置生效后再解绑输出面。
-        mainHandler.postDelayed({
-            if (view != null) runCatching { view.player = null }
-        }, OVERLAP_UNBIND_DELAY_MS)
-        // 3) 实例本体走统一的延迟释放队列；数据源等实例释放后才真正关闭。
-        if (outPlayer != null) {
-            // 主监听器已在 promoteStandby 中从旧实例移除；旧实例只保留无状态的生命周期释放。
-            retireStandbyInstance(outPlayer)
-        }
-        outRemote?.let(::releaseSoon)
-        lastHandoffAt = SystemClock.elapsedRealtime()
-        PlayerLog.info("overlapSwap out done frame=$trigger")
-        // 交接真正结束（旧实例已进入释放队列）才预渲染再下一集：给 codec 回收与新实例起步留余量。
-        val target = index
-        if (!released && scheduleNext) {
-            mainHandler.postDelayed({
-                if (!released && index == target && player != null && useDualDecoder) {
-                    prepareStandby(target + 1)
-                }
-            }, HANDOFF_WARMUP_MS + 120L)
-        }
-    }
-
-    /** 任何会打断画面的操作（切集/清备用/释放会话）前，先把重叠期收干净。 */
-    private fun settleOverlapNow() {
-        if (overlapOutView != null || overlapOutPlayer != null) finishOverlapSwap("settle")
-    }
-
-    /**
-     * 由播放页在两层 PlayerView 创建后分别调用（slot 0 / 1）。
-     * 每层固定绑定一个播放器：active 层绑主播放器，inactive 层留给备用播放器。
-     * 切集时只切两层的 z-order，不在这里换绑定，避免 surface 重建闪屏。
-     */
-    fun attachPlayerView(view: PlayerView, slot: Int) {
-        if (slot !in 0..1) return
-        PlaybackDiagnostics.event("SURFACE_ATTACH", "slot=$slot view=${view.javaClass.simpleName}", mapOf("episodeIndex" to index))
-        playerViews[slot] = view
-        // 跨 0° 边界旋转后：新 view 已挂载（TextureView/SurfaceView 已切成正确类型），
-        // 此时才重建 player、绑到新 view、取流并 seek 回原进度——先有正确的 view，再建 player。
-        // 只在 active 层的 factory 消费一次，避免双 view 各触发一次重建。
-        if (slot == activeSlot && pendingRotationRebuild != null && player == null) {
+    /** 由播放页在当前 PlayerView 创建后调用，绑定主播放器；旋转重建时同步恢复进度。 */
+    fun attachPlayerView(view: PlayerView) {
+        PlaybackDiagnostics.event("SURFACE_ATTACH", "view=${view.javaClass.simpleName}", mapOf("episodeIndex" to index))
+        playerView = view
+        if (pendingRotationRebuild != null && player == null) {
             val pending = pendingRotationRebuild!!
             pendingRotationRebuild = null
             val (target, resumeAt, wasPlaying) = pending
@@ -1738,49 +1527,32 @@ class PlayerSession(
                 view.player = player
                 prepare(target, resumeAt)
             }
-            // 后续 view.post 的预载补一次照常走，不受影响。
         }
-        if (slot == activeSlot) {
-            if (view.player !== player) view.player = player
-        } else {
-            // inactive 层：若备用播放器已经建好就补绑，否则留空等 prepareStandby。
-            val standby = standbyPlayer
-            if (standby != null && view.player !== standby) view.player = standby
-        }
-        // 显隐只用 translationX 物理移屏，alpha 恒为 1（SurfaceView 的 alpha 不可靠）。
         view.alpha = 1f
-        applyVideoLayerOrder()
-        // 首次 attach 时 view 还没测量，width=0 只能退回兜底偏移；布局完成后再按真实屏宽
-        // 重算一次，确保 inactive 层只留最左 2px 在屏幕内（buffer 不会被 SurfaceFlinger 丢掉）。
-        view.post { if (!released) applyVideoLayerOrder() }
-        // 会话可能先于画面视图创建：视图加入后补一次「下一集」准备。
-        // 双解码器要等 inactive 层挂载，单实例预载不需要，两条路都要补，否则先建会话的情况下
-        // 这一集播完就直接停了、没有预载。
+        view.translationX = 0f
+        if (view.player !== player) view.player = player
+        // 会话可能先于画面视图创建：视图加入后补一次下一集预载。
         view.post {
             if (released || !ready) return@post
-            when {
-                useDualDecoder && standbyIndex == -1 -> prepareStandby(index + 1)
-                !useDualDecoder && queuedIndex == -1 ->
-                    queueNextEpisode(index, force = true)
-            }
+            if (queuedIndex == -1) queueNextEpisode(index, force = true)
         }
     }
 
-    fun detachPlayerView(view: PlayerView, slot: Int) {
-        PlaybackDiagnostics.event("SURFACE_DETACH", "slot=$slot", mapOf("episodeIndex" to index, "matches" to (slot in 0..1 && playerViews[slot] === view)))
-        if (slot in 0..1 && playerViews[slot] === view) playerViews[slot] = null
+    fun detachPlayerView(view: PlayerView) {
+        PlaybackDiagnostics.event("SURFACE_DETACH", "matches=${playerView === view}", mapOf("episodeIndex" to index))
+        if (playerView === view) playerView = null
     }
 
     /**
      * 暗场 feed 的轻量画面绑定（对齐 TV 端「切剧只换内容、不重建 surface」）。
      *
-     * feed 是单画面、无双层预载、无方向键切集，绝不能复用 [attachPlayerView]：
-     * 那套会 post queueNextEpisode/prepareStandby、改 translationX 双层位置，快速滑动时
+     * feed 是单画面、无方向键切集，绝不能复用 [attachPlayerView]：
+     * 那套会 post queueNextEpisode、绑定全屏画面层，快速滑动时
      * 每页 AndroidView 反复 attach 就会堆积一堆预载任务、并和 switchSeries 抢同一个 surface，
      * 正是真人/漫剧/AI 频道「刷两下闪退」的根因（推荐频道池稳定、切剧少所以不复现）。
      *
-     * 这里只做两件事：把当前主播放器绑到 view、同步缩放模式。不注册进 playerViews，
-     * 不动 layer order，不 post 任何预载——切剧由上层 settledPage 事件驱动 switchSeries。
+     * 这里只做两件事：把当前主播放器绑到 view、同步缩放模式。不注册进 playerView，
+     * 不 post 任何预载——切剧由上层 settledPage 事件驱动 switchSeries。
      */
     fun attachFeedSurface(view: PlayerView) {
         if (released) return
@@ -1847,6 +1619,7 @@ class PlayerSession(
             (exo.playbackState == Player.STATE_READY || exo.isPlaying)
         ) {
             firstFrameReady = true
+            loadControl.endFastStart()
             PlaybackDiagnostics.event(
                 "FEED_FIRST_FRAME_FALLBACK",
                 "promote firstFrameReady on READY+videoFormat (onRenderedFirstFrame lost)",
@@ -1869,7 +1642,7 @@ class PlayerSession(
         }
     }
 
-    fun prepare(targetIndex: Int, startMs: Long, allowStandbyWait: Boolean = true) {
+    fun prepare(targetIndex: Int, startMs: Long) {
         if (released) return
         if (targetIndex !in episodes.indices) return
         // 起播优先：压制后台弹幕预热，把 JS runtime 并发让给取流与首帧。
@@ -1877,11 +1650,19 @@ class PlayerSession(
         // 新一轮准备重置首帧状态：递增 generation、归零 ready，保证首帧事件与当前剧/集对应。
         firstFrameGeneration += 1
         firstFrameReady = false
+        // 剧内 5 集批地址预热前移到起播之前（不阻塞本次取流，全部走 JsPriority.BACKGROUND）：
+        // 之前放在 STATE_READY 之后再 delay 350ms，晚于 queueNextEpisode 的第 2 集现场解析，
+        // 导致起播后马上点下一集仍要现跑 resolveMedia。暗场共享会话由 warmImmersiveNeighbors 负责。
+        if (!startupMode || !singleViewMode) {
+            val key = "${series.id}|$targetIndex|${episodes.getOrNull(targetIndex).orEmpty()}"
+            if (key != upcomingWarmKey) {
+                upcomingWarmKey = key
+                onEpisodeReady?.invoke(series.id, episodes, targetIndex)
+            }
+        }
         PlaybackDiagnostics.event("PREPARE_BEGIN", "prepare target=${targetIndex + 1}", mapOf(
             "fromIndex" to index, "targetIndex" to targetIndex, "startMs" to startMs,
-            "allowStandbyWait" to allowStandbyWait, "dual" to useDualDecoder,
             "queuedIndex" to queuedIndex, "queuePreparingIndex" to queuePreparingIndex,
-            "standbyIndex" to standbyIndex,
         ))
         // 任何一次新的准备都让之前挂着的解码恢复、跨季取季任务作废，
         // 避免用户在跨季 IO 期间手动切集后，迟到的下一季结果覆盖当前播放。
@@ -1891,34 +1672,21 @@ class PlayerSession(
         loadGeneration += 1
         loadJob?.cancel()
         loadJob = null
-        // 上一次的「等备用就绪」窗口也一并作废：连按下一集时不能让旧等待把新目标改回去。
-        standbyWaitToken += 1
-        // 上一次重叠换层还没收尾（120ms 内又切集）：先把旧层释放掉，否则连着切会堆实例。
-        settleOverlapNow()
-        // 无感连播：目标正是备用播放器准备好的那一集，且已渲染过首帧，直接接管。
-        if (startMs == 0L && promoteStandby(targetIndex)) return
-        // 关闭开关时：目标正是同一播放器 playlist 里预载好的下一集，直接前进，不重建。
-        if (startMs == 0L && switchToQueued(targetIndex)) return
-        // 备用正在为目标集取流/建实例，只差最后一步：给它一个等待窗口，别在「快好了」时推倒重来。
-        // 立刻 clearStandby 再完整重建，等于重新取一次流（又一次 JS runtime + 一次 codec 申请），
-        // 既慢又更容易崩。
-        if (startMs == 0L && allowStandbyWait && standbyIndex == targetIndex &&
-            (standbyJob?.isActive == true || standbyPlayer != null) && !handoffInProgress
-        ) {
-            val token = standbyWaitToken
-            PlayerLog.info("等备用实例就绪 episode=$targetIndex")
-            mainHandler.postDelayed({
-                if (released || standbyWaitToken != token) return@postDelayed
-                prepare(targetIndex, 0L, allowStandbyWait = false)
-            }, STANDBY_WAIT_MS)
+        // 目标正是同一播放器 playlist 里预载好的下一集，直接前进，不重建。
+        if (startMs == 0L && switchToQueued(targetIndex)) {
+            loadControl.endFastStart()
             return
         }
-        // 接管没成功就别让半成品备用实例继续占着解码器，统一走普通流程。
-        if (standbyIndex != -1) clearStandby("改用普通播放流程")
         switchingTo = -1
+        // 用户抢先点下一集时，+1 的预载往往还在解析/建连中。接管这条在途预载，
+        // 而不是 discardQueue 取消它再现场重解析一遍——后者正是「每集都要解析缓冲」的根因。
+        val inflight = queueInFlight?.takeIf { queuePreparingIndex == targetIndex && it.isActive }
+        if (inflight != null) queueInFlight = null
+        // 首帧优先小缓冲：切剧/手动切集先用 1s/2.5s 抢出第 0 帧，出画后恢复主档。
+        loadControl.beginFastStart()
         val episodeId = episodes[targetIndex]
         // 消费待避让地址：仅当它属于本集时才用，防止切集后把上一集的死地址传给新集。
-        // 走到这里说明不会走上面的 standby/queue 接管捷径，确实要重新取流。
+        // 走到这里说明不会走上面的 playlist 队列接管捷径，确实要重新取流。
         val avoidForThis = pendingAvoidUrl?.takeIf { it.first == episodeKey(episodeId) }?.second
         if (avoidForThis != null) pendingAvoidUrl = null
         if (index != targetIndex) {
@@ -1937,7 +1705,7 @@ class PlayerSession(
         ready = false
         position = startMs.coerceAtLeast(0L)
         duration = 0L
-        loadingLabel = "正在解析第 ${targetIndex + 1} 集"
+        loadingLabel = if (inflight != null) "正在切换第 ${targetIndex + 1} 集" else "正在解析第 ${targetIndex + 1} 集"
         loadJob?.cancel()
         stopDanmaku()
         danmakuLoaded = 0
@@ -1953,7 +1721,14 @@ class PlayerSession(
         // 给正在退出的读取回调留出收尾窗口，避免切集瞬间把旧流强制 close。
         remote?.let(::releaseSoon)
         remote = null
-        discardQueue()
+        if (inflight != null) {
+            // 保留在途预载协程，只清掉已追加进 playlist 的旧引用，避免误取消正在解析的下一集。
+            queuedIndex = -1
+            queuedStream = null
+            queuedAppended = false
+        } else {
+            discardQueue()
+        }
         player?.let(::applyPlaylistPolicy)
         val requestGeneration = loadGeneration
         loadJob = scope.launch {
@@ -1961,7 +1736,14 @@ class PlayerSession(
             val pending = AtomicReference<PreparedStream?>(null)
             try {
                 val result = withContext(Dispatchers.IO) {
-                    runCatching { createPreparedStream(repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis).also(pending::set) }
+                    runCatching {
+                        if (inflight != null) {
+                            PlaybackDiagnostics.event("QUEUE_TAKEOVER", "await inflight next-episode preload", mapOf("targetIndex" to targetIndex))
+                            inflight.await()
+                        } else {
+                            createPreparedStream(repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis)
+                        }.also(pending::set)
+                    }
                 }
                 if (released || loadGeneration != requestGeneration) return@launch
                 result.onSuccess { preparedStream ->
@@ -2003,8 +1785,7 @@ class PlayerSession(
                         invalidateStreamAddress()
                         mainHandler.postDelayed({
                             if (released || loadGeneration != requestGeneration || recoveryToken != token) return@postDelayed
-                            // allowStandbyWait=false：自愈重取不能再等备用实例，否则又绕回解析等待。
-                            prepare(targetIndex, startMs, allowStandbyWait = false)
+                            prepare(targetIndex, startMs)
                         }, SOURCE_RETRY_BASE_MS * sourceRetries)
                     } else {
                         buffering = false
@@ -2062,19 +1843,17 @@ class PlayerSession(
     // ------------------------------------------------------------ 单实例 playlist 预载
 
     /**
-     * 关闭无感连播时的唯一通道：把下一集作为第二个 MediaItem 追加到同一个播放器队列，
-     * 用 PreloadConfiguration 在当前集播放期间预载；播完自动过渡，手动切集直接前进。
-     * 双播放器失败时也降级到这里（force = true 绕过开关判断）。
+     * 把下一集作为第二个 MediaItem 追加到同一个播放器队列，用 PreloadConfiguration
+     * 在当前集播放期间预载；播完自动过渡，手动切集直接前进。
      */
     private fun queueNextEpisode(current: Int, force: Boolean = false) {
         PlaybackDiagnostics.event("QUEUE_REQUEST", "queue next episode", mapOf(
             "currentIndex" to current, "nextIndex" to current + 1, "force" to force,
-            "dual" to useDualDecoder, "queuedIndex" to queuedIndex,
+            "queuedIndex" to queuedIndex,
             "preparingIndex" to queuePreparingIndex, "jobActive" to (queueJob?.isActive == true),
         ))
-        if (useDualDecoder && !force) return
         if (released) return
-        // 单播放器 playlist 预载是双播放器的降级路径，不受「无感连播」开关限制。
+        // 单播放器 playlist 预载是唯一的连播预载路径。
         // 该开关只决定是否启用第二路解码器；单播放器始终提前准备下一集。
         val nextIndex = current + 1
         if (nextIndex > episodes.lastIndex) {
@@ -2088,11 +1867,23 @@ class PlayerSession(
         val targetId = episodes[nextIndex]
         val requestGeneration = ++queueGeneration
         queuePreparingIndex = nextIndex
+        val result = CompletableDeferred<PreparedStream>()
+        queueInFlight = result
         PlaybackDiagnostics.event("QUEUE_START", "fetch next episode", mapOf("targetIndex" to nextIndex, "generation" to requestGeneration))
         queueJob = scope.launch {
             val pending = AtomicReference<PreparedStream?>(null)
             try {
                 val prepared = withContext(Dispatchers.IO) {
+                    // 剧内 5 集批预热正在后台把 +1 完整地址落进 90s 缓存；最多短候 600ms，
+                    // 命中后 createPreparedStream 直接零解析，避免提前发一路 INTERACTIVE
+                    // resolveMedia 抢闸门/现场解析。超时仍走原路径，不影响可用性。
+                    val cacheId = episodeKey(targetId)
+                    val deadline = SystemClock.elapsedRealtime() + QUEUE_CACHE_WAIT_MS
+                    while (isActive && SystemClock.elapsedRealtime() < deadline &&
+                        HongguoJsStreamSource.peek(cacheId, effectiveQuality) == null
+                    ) {
+                        delay(60L)
+                    }
                     runCatching {
                         createPreparedStream(repository.http, targetId, aheadBytes = preloadAheadBytes())
                             .also(pending::set)
@@ -2101,14 +1892,18 @@ class PlayerSession(
                 }
                 if (released || queueGeneration != requestGeneration || prepared == null) {
                     if (queueGeneration == requestGeneration) queuePreparingIndex = -1
+                    result.completeExceptionally(java.io.IOException("下一集预载未完成"))
                     return@launch
                 }
                 queuePreparingIndex = -1
-                if (index != current || (useDualDecoder && !force)) return@launch
+                // 先把流从 finally 的兜底关闭里移出所有权，再交出结果：
+                // 用户抢先点下一集时 prepare 会等待并接管它，绝不能在这里被误关。
+                pending.compareAndSet(prepared, null)
+                result.complete(prepared)
+                if (index != current) return@launch
                 queuedIndex = nextIndex
                 queuedStream = prepared
                 PlaybackDiagnostics.event("QUEUE_READY", "next episode stream prepared", mapOf("targetIndex" to nextIndex, "quality" to prepared.quality, "autoNext" to library.autoNext))
-                pending.compareAndSet(prepared, null)
                 queuedAppended = false
             // 自动连播开启才加入 playlist。关闭自动连播时仅缓存 RemoteVideo，
             // 手动按「下一集」仍可直接复用预载，但播放器不会自己跳集。
@@ -2132,11 +1927,103 @@ class PlayerSession(
         }
     }
 
+    /**
+     * 手机端上一集预载：与下一集不同，它不能追加进单播放器 playlist，
+     * 只把已解析并预热好的 RemoteVideo 缓存起来，点「上一集」时直接接管，零现场解析。
+     */
+    private fun queuePreviousEpisode(current: Int) {
+        if (released || current <= 0) {
+            discardPrevious()
+            return
+        }
+        val prevIndex = current - 1
+        if (previousPrepared != null && previousPreparingIndex == prevIndex) return
+        if (previousPreparingIndex == prevIndex && previousJob?.isActive == true) return
+        discardPrevious()
+        val targetId = episodes[prevIndex]
+        val generation = ++previousGeneration
+        previousPreparingIndex = prevIndex
+        previousJob = scope.launch {
+            val cacheId = episodeKey(targetId)
+            val deadline = SystemClock.elapsedRealtime() + QUEUE_CACHE_WAIT_MS
+            // 让 +1 与当前集先拿资源，再短候上一集地址落缓存。
+            delay(200L)
+            while (isActive && SystemClock.elapsedRealtime() < deadline &&
+                HongguoJsStreamSource.peek(cacheId, effectiveQuality) == null
+            ) {
+                delay(60L)
+            }
+            val prepared = withContext(Dispatchers.IO) {
+                runCatching {
+                    createPreparedStream(repository.http, targetId, aheadBytes = PRELOAD_AHEAD_DEFAULT_BYTES)
+                        .also { it.video.warm() }
+                }.getOrNull()
+            }
+            if (released || previousGeneration != generation || prepared == null) {
+                if (previousGeneration == generation) previousPreparingIndex = -1
+                prepared?.video?.let { runCatching { it.close() } }
+                return@launch
+            }
+            previousPrepared = prepared
+            previousPreparingIndex = -1
+            PlaybackDiagnostics.event("PREVIOUS_READY", "previous episode stream prepared", mapOf(
+                "targetIndex" to prevIndex, "quality" to prepared.quality,
+            ))
+        }
+    }
+
+    private fun discardPrevious() {
+        previousGeneration += 1
+        previousJob?.cancel()
+        previousJob = null
+        previousPreparingIndex = -1
+        previousPrepared?.video?.let(::releaseSoon)
+        previousPrepared = null
+    }
+
+    /** 消费一份已预载好的流并直接 attach；供下一集缓存与上一集缓存共用。 */
+    private fun attachPreparedStream(prepared: PreparedStream, targetIndex: Int): Boolean {
+        val exo = player ?: return false
+        switchingTo = -1
+        saveLeavingEpisode(targetIndex)
+        val previous = remote
+        index = targetIndex
+        error = null
+        errorKind = ""
+        position = 0L
+        duration = 0L
+        buffering = true
+        ready = false
+        resetFrameStall()
+        loadingLabel = "正在切换第 ${targetIndex + 1} 集"
+        loadJob?.cancel()
+        stopDanmaku()
+        danmakuLoaded = 0
+        runCatching { exo.playWhenReady = false }
+        runCatching { exo.stop() }
+        runCatching { exo.clearMediaItems() }
+        discardQueue()
+        remote = prepared.video
+        qualityLabel = prepared.quality
+        nonAlignedDowngraded = prepared.greenDowngraded
+        previous?.let(::releaseSoon)
+        applyPlaylistPolicy(exo)
+        attach(prepared.video, targetIndex, 0L)
+        return true
+    }
+
     /** 目标集已在队列里且就是下一项：直接前进，由 onMediaItemTransition 统一收尾。 */
     private fun switchToQueued(targetIndex: Int): Boolean {
-        if (useDualDecoder) return false
         val exo = player ?: return false
         if (switchingTo == targetIndex && SystemClock.elapsedRealtime() - switchingAt < SWITCH_GUARD_MS) return true
+        // 上一集命中手机端预载缓存：直接接管，不走现场解析。
+        if (targetIndex == index - 1) {
+            val prepared = previousPrepared ?: return false
+            previousPrepared = null
+            previousJob?.cancel()
+            previousJob = null
+            return attachPreparedStream(prepared, targetIndex)
+        }
         if (queuedIndex != targetIndex || queuedStream == null) return false
 
         // autoNext 关闭时只做预解析缓存，不追加 playlist；手动切集直接消费缓存流。
@@ -2145,31 +2032,7 @@ class PlayerSession(
             queuedStream = null
             queuedIndex = -1
             queuedAppended = false
-            switchingTo = -1
-            saveLeavingEpisode(targetIndex)
-            val previous = remote
-            index = targetIndex
-            error = null
-            errorKind = ""
-            position = 0L
-            duration = 0L
-            buffering = true
-            ready = false
-            loadingLabel = "正在切换第 ${targetIndex + 1} 集"
-            loadJob?.cancel()
-            stopDanmaku()
-            danmakuLoaded = 0
-            runCatching { exo.playWhenReady = false }
-            runCatching { exo.stop() }
-            runCatching { exo.clearMediaItems() }
-            discardQueue()
-            remote = prepared.video
-            qualityLabel = prepared.quality
-            nonAlignedDowngraded = prepared.greenDowngraded
-            previous?.let(::releaseSoon)
-            applyPlaylistPolicy(exo)
-            attach(prepared.video, targetIndex, 0L)
-            return true
+            return attachPreparedStream(prepared, targetIndex)
         }
 
         val nextItem = exo.currentMediaItemIndex + 1
@@ -2253,6 +2116,11 @@ class PlayerSession(
         }
         PlaybackDiagnostics.event("EPISODE_TRANSITION_END", "playlist transition applied", mapOf("episodeIndex" to index, "hasQueuedStream" to (queued != null)))
         queueNextEpisode(newIndex)
+        if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
+            com.hongguotv.nativeapp.DeviceForm.TV
+        ) {
+            queuePreviousEpisode(newIndex)
+        }
     }
 
     /** 关闭预载通道：把已追加的下一集从队列里摘掉，再释放它的数据源。 */
@@ -2260,6 +2128,8 @@ class PlayerSession(
         queueGeneration += 1
         queueJob?.cancel()
         queueJob = null
+        queueInFlight?.completeExceptionally(java.io.IOException("预载队列已放弃"))
+        queueInFlight = null
         queuePreparingIndex = -1
         val exo = player
         val targetId = episodes.getOrNull(queuedIndex)
@@ -2275,6 +2145,7 @@ class PlayerSession(
         queuedAppended = false
         queuedStream?.video?.let(::releaseSoon)
         queuedStream = null
+        discardPrevious()
     }
 
     /** 切集后旧数据源可能仍被上一个 MediaItem 的 MediaSource 引用，延后关闭。 */
@@ -2289,12 +2160,11 @@ class PlayerSession(
         }, 800L)
     }
 
-    /** 双解码器可用时收回 playlist 预载；否则给同一实例开预载，切集照旧无缝、且只占一路解码器。 */
+    /** 给同一播放器实例配置 playlist 预载深度。 */
     private fun applyPlaylistPolicy(exo: ExoPlayer) {
         runCatching {
             exo.setPreloadConfiguration(
-                if (useDualDecoder) ExoPlayer.PreloadConfiguration.DEFAULT
-                else ExoPlayer.PreloadConfiguration(PLAYLIST_PRELOAD_US)
+                ExoPlayer.PreloadConfiguration(PLAYLIST_PRELOAD_US)
             )
         }
     }
@@ -2330,504 +2200,9 @@ class PlayerSession(
             .build()
     }
 
-    // ------------------------------------------------------------ 备用播放器
-
-    /**
-     * 心跳补建：该有备用实例却没有时，自动补一个。
-     *
-     * 备用实例会被内存门槛、Trim、建实例失败、错误回调清掉，而原实现只在 STATE_READY 那一刻
-     * 尝试建一次——一旦被清，这一整集都不会再重建，播完就必然走「重新取流」的长黑。
-     * 这里挂在界面 400ms 的心跳上，最多 3 秒就能补回来，`STATE_ENDED` 到达时通常已就绪。
-     */
-    private fun maybeRestoreStandby() {
-        if (released || !useDualDecoder || !ready || handoffInProgress) return
-        if (index + 1 > episodes.lastIndex) return
-        // 正在为目标集准备 / 已经在等它：交给正常的 prepareStandby 流程，不重复建。
-        if (standbyIndex != -1 || standbyPlayer != null || standbyJob?.isActive == true) return
-        // 交接刚结束的一段时间内不补：旧实例 codec 还没回收，新实例还在爬坡。
-        if (lastHandoffAt > 0L && SystemClock.elapsedRealtime() - lastHandoffAt < HANDOFF_WARMUP_MS) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastStandbyAttemptAt < STANDBY_RETRY_BACKOFF_MS) return
-        lastStandbyAttemptAt = now
-        PlayerLog.info("心跳补建备用实例 episode=${index + 1}")
-        prepareStandby(index + 1)
-    }
-
-    /**
-     * 后台准备下一集：独立连接池取流 → 建流 → 第二实例 + 隐藏输出面真正渲染首帧。
-     * 任何一步失败都退回 [queueNextEpisode] 的单实例 playlist 预载，不影响正常播放。
-     */
-    private fun prepareStandby(nextIndex: Int) {
-        if (released) return
-        PlaybackDiagnostics.event("STANDBY_PREPARE_REQUEST", "prepare standby player", mapOf(
-            "targetIndex" to nextIndex, "currentIndex" to index,
-            "standbyIndex" to standbyIndex, "standbyExists" to (standbyPlayer != null),
-            "jvmMaxHeapMB" to (Runtime.getRuntime().maxMemory() / 1048576L),
-        ))
-        // 已经判定不能并发（或用户自己关了开关）：直接走同实例预载。
-        // 用户开关还开着时也要补这一步，否则关了双播放器就真的没有下一集预载了。
-        if (!useDualDecoder) {
-            queueNextEpisode(index, force = true)
-            return
-        }
-        // 没有 inactive 画面层就没有预渲染输出面，等两层 PlayerView 挂载后由 attachPlayerView 再触发。
-        if (inactiveView == null) return
-        // 刚完成一次接管：旧实例的 codec 才释放、新实例还在爬坡。
-        // 这个窗口里再申请第二路解码器，就是把刚接上的画面往火坑里推。
-        if (lastHandoffAt > 0L && SystemClock.elapsedRealtime() - lastHandoffAt < HANDOFF_WARMUP_MS) return
-        if (nextIndex !in episodes.indices) {
-            clearStandby("已经是最后一集")
-            return
-        }
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        if (activityManager == null) {
-            switchToPlaylistPreload("无法读取设备内存信息，不启用双解码器")
-            return
-        }
-        // 接着问设备能不能同时跑两路：maxSupportedInstances 不够就根本不申请，
-        // 否则第二路一申请，系统会回收正在播的那一路（这正是「播到一半无法解码」的成因）。
-        // 必须用真实的视频尺寸去问：短剧是竖屏 720P，拿 1920×1080 去问会落到另一颗解码器上，
-        // 探到的并发数未必属于真正在播的那一颗，误判后系统直接 native abort。
-        val mime = player?.videoFormat?.sampleMimeType
-        if (!DecoderCapacity.canRunTwoDecoders(mime, videoWidth, videoHeight)) {
-            switchToPlaylistPreload(
-                "设备并发解码上限 ${DecoderCapacity.maxInstances(mime, videoWidth, videoHeight)} 路" +
-                    "（${mime ?: "未知编码"} ${videoWidth}x$videoHeight）",
-            )
-            return
-        }
-        if (standbyIndex == nextIndex && (standbyPlayer != null || standbyJob?.isActive == true)) return
-        val availableMb = availableMemoryMb()
-        if (availableMb < STANDBY_MEMORY_FLOOR_MB) {
-            // -1 代表无法读取内存，不是「内存无限充足」；未知状态一律退回单播放器。
-            switchToPlaylistPreload(
-                if (availableMb < 0) "无法读取可用内存，不启用双解码器"
-                else "可用内存不足（${availableMb}MB）",
-            )
-            return
-        }
-        clearStandby("准备新的下一集")
-        val requestGeneration = standbyGeneration
-        standbyIndex = nextIndex
-        lastStandbyAttemptAt = SystemClock.elapsedRealtime()
-        val targetId = episodes[nextIndex]
-        val http = repository.http.newBuilder()
-            .dispatcher(Dispatcher())
-            // 独立连接池：closeClient 会 evictAll()，共享池会把主链路正在用的连接一起清掉。
-            .connectionPool(ConnectionPool())
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            // 比主链路短：备用取流失败要尽快回落到有画面的通道，而不是陪它等 25 秒。
-            .callTimeout(18, TimeUnit.SECONDS)
-            .build()
-        standbyHttp = http
-        standbyJob = scope.launch {
-            // 错开主链路的 JS 取流窗口：主画面 READY 的同一瞬间再起第二个 QuickJS runtime，
-            // 两个 runtime + 两路 codec 同时到峰值，正是概率性闪退的来源。
-            // 备用有一整集的时间可用，晚 1.2 秒完全无感。
-            delay(STANDBY_STAGGER_MS)
-            if (released || !useDualDecoder || standbyIndex != nextIndex ||
-                standbyGeneration != requestGeneration
-            ) return@launch
-            // 错开等待结束、即将真正取流：记下工作段起点，供首帧耗时拆分。
-            standbyWorkStartAt = SystemClock.elapsedRealtime()
-            val pending = AtomicReference<PreparedStream?>(null)
-            try {
-                val prepared = withContext(Dispatchers.IO) {
-                    runCatching {
-                        createPreparedStream(http, targetId, notifyOnFallback = false, aheadBytes = preloadAheadBytes())
-                            .also(pending::set)
-                            .also { it.video.warm() } // 后台预读，接管后连续播放不卡
-                    }.getOrNull()
-                }
-                if (released || !useDualDecoder || standbyIndex != nextIndex ||
-                    standbyGeneration != requestGeneration
-                ) return@launch
-                if (prepared == null) {
-                    clearStandby("下一集资源解析失败")
-                    queueNextEpisode(index, force = true)
-                    return@launch
-                }
-                standbyRemote = prepared.video
-                standbyQuality = prepared.quality
-                standbyGreenDowngraded = prepared.greenDowngraded
-                pending.compareAndSet(prepared, null)
-                buildStandbyPlayer(prepared.video, nextIndex)
-            } finally {
-                pending.getAndSet(null)?.video?.let { runCatching { it.close() } }
-            }
-        }
-    }
-
-    private fun buildStandbyPlayer(video: RemoteVideo, target: Int) {
-        if (released) return
-        val secondary = try {
-            ExoPlayer.Builder(context)
-                .setRenderersFactory(DefaultRenderersFactory(context).setEnableDecoderFallback(true))
-                .setLoadControl(
-                    DefaultLoadControl.Builder()
-                        // 接管后前几秒最容易卡：备用阶段就攒够连续播放的数据，而不是只满足首帧。
-                        // 原来只缓到 6 秒，弱网下接管后几秒就吃干，「黑完接着转圈」往往就是它。
-                        // 15 秒 720P 约 4–6MB，8MB 上限够装，不额外增加内存峰值。
-                        .setBufferDurationsMs(15_000, 30_000, 2_500, 5_000)
-                        .setTargetBufferBytes(STANDBY_BUFFER_BYTES)
-                        // 优先遵守目标缓冲大小，避免 15 秒时间目标压过内存目标。
-                        .setPrioritizeTimeOverSizeThresholds(false)
-                        .build()
-                )
-                .build()
-        } catch (problem: Exception) {
-            // 只处理可恢复的初始化异常；不要吞掉 OutOfMemoryError / ThreadDeath 等 VM 级错误后继续分配。
-            switchToPlaylistPreload("第二播放器创建失败：${problem.message}")
-            return
-        }
-        standbyPlayer = secondary
-        // 从这里到 prepare() 全部在保护内：PlayerView.setPlayer() 内部会 addListener，
-        // setMediaSource()/prepare() 在实例已不可用时抛 IllegalStateException——
-        // 这些异常会直接冒到主线程变成闪退。原来 try 只包住了 build()，恰恰把最危险的几行留在了外面。
-        try {
-            // 所有实例都不各自申请焦点：焦点由会话级 AudioFocusRequest 统一持有，
-            // 实例接管时不重新协商，避免「画面接上了、声音没要回来」。
-            secondary.setAudioAttributes(mediaAudioAttributes(), false)
-            secondary.volume = 0f
-            secondary.playWhenReady = false
-            // 备用实例固定绑定到 inactive 层（物理移出屏幕），在其中渲染首帧。
-            // 这一绑定在整个备用周期内都不再改变；接管时只交换两层位置，不重新 setPlayer。
-            val backView = inactiveView
-            if (backView == null) {
-                // 没有挂载点就预热不了首帧，留着这个实例只会白占解码器。
-                clearStandby("画面容器尚未就绪")
-                return
-            }
-            if (backView.player !== secondary) backView.player = secondary
-            applyVideoLayerOrder()
-            secondary.addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (standbyPlayer !== secondary || standbyIndex != target) return
-                    if (state == Player.STATE_READY) {
-                        // READY 不等于能出画：没有选中视频轨道时直接放弃，别把坏状态交给接管。
-                        if (!secondary.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
-                            // 不能在播放器回调栈内销毁自己：回调返回后 EventDispatcher 还会访问
-                            // renderer / trackSelector，实例已释放就会抛 IllegalStateException。
-                            mainHandler.post {
-                                if (released || standbyPlayer !== secondary || standbyIndex != target) return@post
-                                clearStandby("备用播放器没有可用视频轨道")
-                                queueNextEpisode(index, force = true)
-                            }
-                            return
-                        }
-                        standbyReady = true
-                PlaybackDiagnostics.event("STANDBY_PLAYER_READY", "standby player reached READY", mapOf(
-                    "targetIndex" to target, "quality" to standbyQuality,
-                    "positionMs" to secondary.currentPosition,
-                    "video" to "${secondary.videoFormat?.width ?: 0}x${secondary.videoFormat?.height ?: 0}",
-                    "mime" to secondary.videoFormat?.sampleMimeType,
-                    "codecs" to secondary.videoFormat?.codecs,
-                ))
-                    } else if (state == Player.STATE_IDLE && standbyReady) {
-                        standbyReady = false
-                    }
-                }
-
-                override fun onRenderedFirstFrame() {
-                    if (standbyPlayer === secondary && standbyIndex == target && standbyFirstFrameAt == 0L) {
-                        val now = SystemClock.elapsedRealtime()
-                        standbyFirstFrameAt = now
-                        // 总耗时拆两段定格：错开等待段 + 纯工作段（取流→首帧）。
-                        standbyStaggerCostMs = if (lastStandbyAttemptAt > 0L && standbyWorkStartAt > lastStandbyAttemptAt)
-                            (standbyWorkStartAt - lastStandbyAttemptAt).coerceAtLeast(0L) else 0L
-                        standbyWorkCostMs = if (standbyWorkStartAt > 0L)
-                            (now - standbyWorkStartAt).coerceAtLeast(0L) else 0L
-                    PlaybackDiagnostics.event("STANDBY_FIRST_FRAME", "standby first frame rendered", mapOf(
-                        "targetIndex" to target, "quality" to standbyQuality,
-                        "firstFrameAtElapsedRealtimeMs" to standbyFirstFrameAt,
-                        "staggerCostMs" to standbyStaggerCostMs,
-                        "workCostMs" to standbyWorkCostMs,
-                    ))
-                    }
-                }
-
-                override fun onPlayerError(playerError: PlaybackException) {
-                    if (standbyPlayer !== secondary || standbyIndex != target) return
-                    PlayerLog.error(
-                        "standby onPlayerError ${playerError.errorCode}(${playerError.errorCodeName})" +
-                            " cause=${playerError.cause?.message?.take(160)}",
-                    )
-                    // 第二实例自己就挂：这台设备/这段编码扛不住并发，本次会话不再开第二解码器。
-                    // 必须挪到下一轮消息再销毁，理由同上：不能在错误分发栈内 release 自己。
-                    mainHandler.post {
-                        if (released || standbyPlayer !== secondary || standbyIndex != target) return@post
-                        switchToPlaylistPreload("备用播放器准备失败：${playerError.errorCodeName}")
-                    }
-                }
-            })
-            val id = episodes[target]
-            secondary.setMediaSource(episodeSource(id, video))
-            secondary.prepare()
-        } catch (problem: Exception) {
-            PlayerLog.error("buildStandbyPlayer 失败：${problem::class.java.simpleName}: ${problem.message}")
-            switchToPlaylistPreload("备用播放器初始化失败：${problem.message}")
-        }
-    }
-
-    /**
-     * 接管：六个条件全部满足才换播放器，否则清掉备用实例走普通流程。
-     * 返回 true 表示这次 prepare 已经被接管处理完。
-     */
-    private fun promoteStandby(targetIndex: Int): Boolean {
-        if (!useDualDecoder) return false
-        if (standbyIndex != targetIndex) return false
-        val standby = standbyPlayer ?: return false
-        when {
-            !standbyReady -> {
-                clearStandby("备用播放器未就绪")
-                return false
-            }
-            standbyFirstFrameAt == 0L -> {
-                clearStandby("备用播放器尚未渲染首帧")
-                return false
-            }
-            standby.currentMediaItem?.mediaId != episodes[targetIndex] -> {
-                clearStandby("备用播放器媒体验证失败")
-                return false
-            }
-        }
-        val promotedRemote = standbyRemote ?: return false
-        val old = player
-        val previousRemote = remote
-        // 必须在换播放器前保存旧集进度，不能从还没播放的备用实例读取位置。
-        PlaybackDiagnostics.event("DUAL_HANDOFF_BEGIN", "promote standby player", mapOf(
-            "fromIndex" to index, "toIndex" to targetIndex, "standbyReady" to standbyReady,
-            "standbyFirstFrameAt" to standbyFirstFrameAt, "standbyQuality" to standbyQuality,
-            "mainPositionMs" to (player?.currentPosition ?: -1L),
-        ))
-        saveLeavingEpisode(targetIndex)
-        switchingTo = -1
-        index = targetIndex
-        error = null
-        nonAlignedDowngraded = false
-        ready = false
-        buffering = false
-        suppressBuffering = true
-        handoffInProgress = true
-        handoffToken += 1
-        val token = handoffToken
-        position = 0L
-        duration = 0L
-        loadingLabel = ""
-        loadJob?.cancel()
-        stopDanmaku()
-        danmakuLoaded = 0
-        qualityLabel = standbyQuality
-        nonAlignedDowngraded = standbyGreenDowngraded
-        discardQueue()
-        // 重叠换层：只把新层移入，旧层原地保留（仍绑着旧播放器、仍显示最后一帧）。
-        // 旧层的移出、解绑、释放统一交给 finishOverlapSwap()，等新层真正出画后再做——
-        // 这样无论 surface 位置变更早一帧还是晚一帧，屏幕上都始终有一层画面。
-        val outgoingView = playerView
-        // 在全局 player 引用切换前隔离旧播放器，防止旧集事件误操作新集状态。
-        old?.let { outgoing ->
-            activeMainListener?.let { listener -> runCatching { outgoing.removeListener(listener) } }
-            activeMainListener = null
-            runCatching { outgoing.playWhenReady = false }
-            runCatching { outgoing.volume = 0f }
-        }
-        activeSlot = 1 - activeSlot
-        playerViews[activeSlot]?.let { if (it.translationX != 0f) it.translationX = 0f }
-        // 旧层已暂停并移除主监听器；Surface 保留最后一帧作为新层出画前的兜底。
-        // 状态引用跟着一起换：player 指向刚抬上来的 standby，它本来就绑在现在的 active 层。
-        player = standby
-        val promotedListener = mainListenerFor(standby)
-        activeMainListener = promotedListener
-        remote = promotedRemote
-        standbyPlayer = null
-        standbyRemote = null
-        standbyGeneration += 1
-        standbyReady = false
-        standbyFirstFrameAt = 0L
-        standbyStaggerCostMs = 0L
-        standbyWorkCostMs = 0L
-        standbyWorkStartAt = 0L
-        standbyIndex = -1
-        standbyJob = null
-        // 接管不等于资源退役：新主播放器仍通过 RemoteVideo 使用这个独立 HTTP 客户端。
-        // 将客户端所有权转交给 RemoteVideo，等该流真正退役后再关闭。
-        standbyHttp?.let { remoteClients[promotedRemote] = it }
-        standbyHttp = null
-        standby.addListener(promotedListener)
-        attachDecoderWatch(standby)
-        // 预渲染阶段音量为 0（避免和第二实例抢声音），接管时必须恢复，
-        // 否则下一集只有画面没有声音。
-        standby.volume = 1f
-        standby.playWhenReady = allowAutoPlay()
-        standby.setPlaybackSpeed(speed)
-        // 备用实例接管前已经 READY，不会再回调 STATE_READY：这里手动补齐时长、画面参数与弹幕。
-        runCatching {
-            val promotedDuration = standby.duration.coerceAtLeast(0L)
-            if (promotedDuration > 0L) duration = promotedDuration
-            standby.videoFormat?.let { format ->
-                videoWidth = format.width
-                videoHeight = format.height
-                videoBitrate = format.bitrate
-                videoFrameRate = format.frameRate
-                videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
-                hdrLabel = when (format.colorInfo?.colorTransfer) {
-                    C.COLOR_TRANSFER_ST2084 -> "HDR10"
-                    C.COLOR_TRANSFER_HLG -> "HLG"
-                    else -> "SDR"
-                }
-                videoBitDepth = if (hdrLabel == "SDR") 8 else 10
-                standby.audioFormat?.let { af ->
-                    audioCodec = prettyCodec(af.sampleMimeType, af.codecs)
-                    audioChannels = af.channelCount
-                }
-                // 接管不回调 STATE_READY，兜底检测不到；按真实宽高补一次降档失败提示。
-                noticeGreenRiskIfNeeded(format.width, format.height)
-            }
-        }
-        ready = true
-        startDanmaku()
-        // 隐藏输出面已经渲染过首帧，接管即出画：350ms 稳定窗先恢复提示，1.5 秒再兜底一次。
-        mainHandler.postDelayed({
-            if (handoffToken == token && handoffInProgress) {
-                handoffInProgress = false
-                suppressBuffering = false
-                buffering = player?.playbackState == Player.STATE_BUFFERING
-            }
-        }, HANDOFF_SETTLE_MS)
-        mainHandler.postDelayed({
-            if (handoffToken == token && handoffInProgress) {
-                handoffInProgress = false
-                suppressBuffering = false
-                buffering = player?.playbackState == Player.STATE_BUFFERING
-            }
-        }, HANDOFF_TIMEOUT_MS)
-        // 重叠期开始：旧层还能兜 120ms 画面，新层一旦出帧就立刻收尾。
-        overlapOutView = outgoingView
-        overlapOutPlayer = old
-        overlapRemote = previousRemote
-        overlapToken += 1
-        val swapToken = overlapToken
-        mainHandler.postDelayed({
-            if (overlapToken == swapToken) finishOverlapSwap("timeout")
-        }, OVERLAP_HOLD_MS)
-        PlayerLog.info("promoteStandby -> episode=$targetIndex quality=$standbyQuality")
-        PlaybackDiagnostics.event("DUAL_HANDOFF_END", "standby promoted", mapOf("episodeIndex" to targetIndex, "quality" to standbyQuality))
-        return true
-    }
-
-    /**
-     * 释放备用播放器及其独立网络会话；不触碰正在播放的主实例。
-     *
-     * release() 不再同步执行：这个方法有六个入口（内存门槛、Trim、备用错误回调、切集、
-     * 会话结束、通道切换），其中「备用错误回调」那条位于播放器的事件分发栈内——
-     * 在那里同步 release 自己，回调返回后 EventDispatcher 还会访问 renderer/trackSelector，
-     * 直接 IllegalStateException → 闪退。所以这里立即解绑输出面、清零状态，
-     * 实例本体放到下一轮消息销毁；会话结束（[release]）时统一同步收尾。
-     */
-    private fun clearStandby(reason: String) {
-        // 取消令牌先递增；底层阻塞请求即使稍后返回，也只能关闭自己的结果。
-        standbyGeneration += 1
-        // 重叠换层期间 inactiveView 可能正是仍在屏上的旧层。
-        // clearStandby 只清待接管资源，不能结束/解绑由 finishOverlapSwap 管理的旧画面。
-        val overlapManagedView = overlapOutView
-        // 幂等：没有备用实例就什么都不做，避免重复清状态把刚建好的重叠换层打断。
-        if (standbyPlayer == null && standbyJob == null && standbyRemote == null &&
-            standbyHttp == null && standbyIndex == -1
-        ) {
-            return
-        }
-        PlayerLog.info("clearStandby: $reason")
-        PlaybackDiagnostics.event("STANDBY_CLEAR", reason, mapOf("standbyIndex" to standbyIndex, "standbyReady" to standbyReady, "episodeIndex" to index))
-        standbyJob?.cancel()
-        standbyJob = null
-        val secondary = standbyPlayer
-        standbyPlayer = null
-        // inactive 层不再持有即将释放的备用实例（解绑必须立即做，PlayerView 不能留着死引用）。
-        inactiveView?.let { view ->
-            if (view !== overlapManagedView &&
-                (secondary == null || view.player === secondary || view.player == null)
-            ) {
-                runCatching { view.player = null }
-            }
-            view.alpha = 1f
-        }
-        // 先停止备用播放器并清空 source，再关闭 RemoteVideo / 独立 HTTP 客户端。
-        secondary?.let { exo ->
-            runCatching { exo.playWhenReady = false }
-            runCatching { exo.stop() }
-            runCatching { exo.clearMediaItems() }
-        }
-        applyVideoLayerOrder()
-        val standbyVideo = standbyRemote
-        val standbyClient = standbyHttp
-        standbyRemote = null
-        standbyHttp = null
-        standbyIndex = -1
-        standbyQuality = ""
-        standbyGreenDowngraded = false
-        standbyReady = false
-        standbyFirstFrameAt = 0L
-        standbyStaggerCostMs = 0L
-        standbyWorkCostMs = 0L
-        standbyWorkStartAt = 0L
-        if (secondary != null) {
-            // stop/clear 只是请求停止，不代表 MediaSource/DataSource 已完成释放。
-            // RemoteVideo 与独立 HTTP 客户端必须跟播放器一起延迟退役，不能在这里抢先 close。
-            retireStandbyInstance(secondary, standbyVideo, standbyClient)
-        } else {
-            standbyVideo?.let(::closeRemote)
-            closeClient(standbyClient)
-        }
-    }
-
-    /** 解绑后的资源组延后销毁：先 release ExoPlayer，再关闭其 RemoteVideo 与独立 HTTP 会话。 */
-    private fun retireStandbyInstance(
-        exo: ExoPlayer,
-        video: RemoteVideo? = null,
-        http: OkHttpClient? = null,
-    ) {
-        val retiring = RetiringStandby(exo, video, http)
-        retiringStandby += retiring
-        mainHandler.postDelayed({
-            retiringStandby.remove(retiring)
-            releaseStandbyInstance(retiring, "retire")
-        }, STANDBY_RETIRE_DELAY_MS)
-    }
-
-    /** 真正销毁一个备用资源组；每步都 runCatching，允许对已部分释放的实例重复调用。 */
-    private fun releaseStandbyInstance(retiring: RetiringStandby, reason: String) {
-        val exo = retiring.player
-        runCatching { exo.playWhenReady = false }
-        runCatching { exo.stop() }
-        runCatching { exo.clearMediaItems() }
-        runCatching { exo.release() }
-        retiring.remote?.let(::closeRemote)
-        closeClient(retiring.http)
-        PlayerLog.info("standby released ($reason)")
-    }
-
-    /** 关闭流并关闭该流专属的客户端；主链路共享 repository.http，不会登记在此表。 */
+    /** 关闭流；主链路共享 repository.http，不在此表登记。 */
     private fun closeRemote(video: RemoteVideo) {
         runCatching { video.close() }
-        remoteClients.remove(video)?.let(::closeClient)
-    }
-
-    private fun closeClient(client: OkHttpClient?) {
-        if (client == null) return
-        runCatching { client.dispatcher.cancelAll() }
-        runCatching { client.dispatcher.executorService.shutdown() }
-        runCatching { client.connectionPool.evictAll() }
-        runCatching { client.cache?.close() }
-    }
-
-    private fun availableMemoryMb(): Long {
-        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return -1L
-        val info = ActivityManager.MemoryInfo()
-        return runCatching {
-            manager.getMemoryInfo(info)
-            if (info.lowMemory) 0L else info.availMem / (1024L * 1024L)
-        }.getOrDefault(-1L)
     }
 
     // ---------------------------------------------------------------- 弹幕
@@ -3038,19 +2413,13 @@ class PlayerSession(
         // 守卫 1：只有「确实在播放」才检测。暂停/缓冲/未就绪/出错时无帧是正常的。
         val inNormalPlayback = ready && !buffering && error.isNullOrEmpty() &&
             exo.playbackState == Player.STATE_READY && exo.isPlaying
-        // 守卫 2：双播放器接管窗口内不出帧是正常的（换实例、重叠换层、首帧协商），完全静默。
-        val inHandoff = handoffInProgress ||
-            (lastHandoffAt > 0L && SystemClock.elapsedRealtime() - lastHandoffAt < HANDOFF_RECOVER_WINDOW_MS)
-        // 守卫 3：换实例/重建后 600ms 内不给 renderer 施压（解码器正在初始化）。
-        val recentlyRebuilt = lastHandoffAt > 0L &&
-            SystemClock.elapsedRealtime() - lastHandoffAt < DECODER_RELEASE_DELAY_MS
-        // 守卫 4：片尾区间交给正常的 STATE_ENDED / 预载过渡处理，不在这里 seek，避免抢切集。
+        // 守卫 2：片尾区间交给正常的 STATE_ENDED / 预载过渡处理，不在这里 seek，避免抢切集。
         val nearEnd = duration > 0L && position >= duration - 3_000L
         // 守卫 5：还没收到过任何帧（刚建实例/刚复位），没有判断依据。
         // 注意：守卫命中时只清「连续命中计数」，绝不清 frameStallRecovered / frameStallSeekAtMs。
         // 否则 seek 自愈后的缓冲窗口（!inNormalPlayback）会把「已自愈一次」的标记擦掉，
         // 使第二次命中仍走 seek 而非降级，retrySameStream 在该场景永远不可达（F1）。
-        if (!inNormalPlayback || inHandoff || recentlyRebuilt || nearEnd || lastFrameAt <= 0L) {
+        if (!inNormalPlayback || nearEnd || lastFrameAt <= 0L) {
             if (frameStallHits > 0) frameStallHits = 0
             return
         }
@@ -3102,7 +2471,7 @@ class PlayerSession(
         val exo = player ?: return
         if (released) return
         // 位置与时长是进度条的唯一数据源：最先刷新并独立保护，
-        // 避免 checkFrameStall / save / 备用实例补建等后续步骤抛异常时让 position 停更。
+        // 避免 checkFrameStall / save 等后续步骤抛异常时让 position 停更。
         runCatching {
             position = exo.currentPosition.coerceAtLeast(0L)
             duration = exo.duration.coerceAtLeast(0L)
@@ -3110,10 +2479,8 @@ class PlayerSession(
         checkFrameStall(exo)
         runCatching {
             // Heartbeat 校正实际 MediaItem，修复极端回调时序下画面已切集而进度仍属于旧集。
-            if (!useDualDecoder) {
-                val actualIndex = exo.currentMediaItem?.mediaId?.let(episodes::indexOf) ?: -1
-                if (actualIndex >= 0 && actualIndex != index) applyEpisodeTransition(actualIndex)
-            }
+            val actualIndex = exo.currentMediaItem?.mediaId?.let(episodes::indexOf) ?: -1
+            if (actualIndex >= 0 && actualIndex != index) applyEpisodeTransition(actualIndex)
         }
         networkMbps = runCatching { bandwidthMeter.bitrateEstimate / 1_000_000f }.getOrDefault(0f)
         // STATE_READY 只来一次：若那一刻时长/集号还没就绪，弹幕会整集静默。
@@ -3135,8 +2502,7 @@ class PlayerSession(
                 "networkMbps" to networkMbps, "quality" to qualityLabel,
                 "video" to "${videoWidth}x${videoHeight}", "bitrate" to videoBitrate,
                 "frameRate" to videoFrameRate, "queueIndex" to queuedIndex,
-                "queuePreparingIndex" to queuePreparingIndex, "standbyIndex" to standbyIndex,
-                "dual" to useDualDecoder,
+                "queuePreparingIndex" to queuePreparingIndex,
                 "dmEnabled" to danmakuEnabled, "dmLoader" to (danmakuLoader != null),
                 "dmKey" to danmakuKey, "dmReady" to ready,
                 "dmView" to (danmakuView?.diagnostics() ?: "null"),
@@ -3160,8 +2526,6 @@ class PlayerSession(
             if (policyReached) feedPolicySavedKey = policyKey
             save(completed = false)
         }
-        // 心跳顺带兜住备用实例：被清掉 / 建失败时最多 3 秒补回来，别等到播完才发现没有下一集。
-        maybeRestoreStandby()
         // 调试模式才生成快照：正常观看不参与，避免每 400ms 无谓构建。
         if (library.videoInfoMode == 3) refreshDebugInfo()
     }
@@ -3230,9 +2594,9 @@ class PlayerSession(
             .let { list -> if (list.isEmpty()) "—" else list.joinToString(" · ") { "${it}P" } }
         val sampleCount = runCatching { rv?.preparedSampleCount ?: -1 }.getOrDefault(-1)
         val referer = rv?.info?.referer?.takeIf { it.isNotBlank() }?.removePrefix("https://")?.removePrefix("http://")?.take(22) ?: "内置"
-        // 渲染模式：与 PlayerScreen 的 needsTexture 同构——单实例 + 0° 走 SurfaceView，
-        // 双播放器 或 非 0° 旋转 走 TextureView。放在原「取流档位」位置，直观反映当前画面合成路径。
-        val surfaceMode = if (dualVideoLayers || screenRotation.degree != 0) "TextureView" else "SurfaceView"
+        // 渲染模式：与 PlayerScreen 的 needsTexture 同构——0° 走 SurfaceView，
+        // 非 0° 旋转走 TextureView。放在原「取流档位」位置，直观反映当前画面合成路径。
+        val surfaceMode = if (screenRotation.degree != 0) "TextureView" else "SurfaceView"
         val renderMode = "$surfaceMode · $frameMode"
 
         // 进度是固定短格式，必须完整可见：抽成面板顶部独立横条，不参与多列值区挤压。
@@ -3276,36 +2640,18 @@ class PlayerSession(
             DebugRow("帧模式", frameMode.toString()),
         ), column = 0)
 
-        // 预载取流详情：按当前连播模式取数——
-        //  双播放器走备用实例（standby*），单实例走 playlist 队列（queued*）。
-        // 两种模式都填同一组行，不再出现「只有队列一行」的空面板。
-        val preloadByStandby = useDualDecoder
-        val preloadVideo = if (preloadByStandby) standbyRemote else queuedStream?.video
-        val standbyUrl = if (preloadVideo != null) maskUrl(preloadVideo.info.url) else "—"
-        val standbyQualityLabel = (if (preloadByStandby) standbyQuality else queuedStream?.quality.orEmpty()).ifBlank { "—" }
-        val standbyBuffered = if (preloadByStandby && standbyReady) "${standbyPlayer?.bufferedPercentage ?: 0}%" else "—"
-        // 首帧耗时拆两段显示：纯工作(取流→首帧) + 错开等待，如 500ms+1200ms。
-        // 均在首帧回调时定格，不能再用当前时间回减（会一直涨）。
-        val standbyFirstFrame = if (preloadByStandby && standbyWorkCostMs > 0L)
-            "${standbyWorkCostMs}ms+${standbyStaggerCostMs}ms" else "—"
+        val preloadVideo = queuedStream?.video
+        val preloadQualityLabel = queuedStream?.quality.orEmpty().ifBlank { "—" }
         val preloadStats = runCatching { preloadVideo?.stats() }.getOrNull()
-        val standbyFetched = preloadStats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
-        val standbyStatus = when {
-            preloadByStandby -> when {
-                standbyJob?.isActive == true -> "取流中"
-                standbyPlayer != null && !standbyReady -> "预热中"
-                standbyReady -> "就绪"
-                else -> "—"
-            }
-            else -> when {
-                queueJob?.isActive == true || queuePreparingIndex >= 0 -> "取流中"
-                queuedIndex >= 0 && queuedAppended -> "已入队列"
-                queuedIndex >= 0 -> "已缓存"
-                else -> "—"
-            }
+        val preloadFetched = preloadStats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
+        val preloadStatus = when {
+            queueJob?.isActive == true || queuePreparingIndex >= 0 -> "取流中"
+            queuedIndex >= 0 && queuedAppended -> "已入队列"
+            queuedIndex >= 0 -> "已缓存"
+            else -> "—"
         }
-        val standbyIndexLabel = if (preloadByStandby) standbyIndex
-            else if (queuedIndex >= 0) queuedIndex else queuePreparingIndex
+        val preloadIndexLabel = if (queuedIndex >= 0) queuedIndex else queuePreparingIndex
+        val preloadUrl = if (preloadVideo != null) maskUrl(preloadVideo.info.url) else "—"
         val cacheLine = buildString {
             if (stats != null) {
                 val all = stats.cacheHits + stats.cacheMisses
@@ -3326,18 +2672,14 @@ class PlayerSession(
         ), column = 0)
 
         val seamlessSection = DebugSection("连播", listOf(
-            DebugRow("双播放器", yes(useDualDecoder), if (useDualDecoder) 1 else 0),
-            DebugRow("当前层", if (dualVideoLayers) "第 ${activeSlot + 1} 层" else "单实例"),
-            DebugRow("预载方式", if (preloadByStandby) "备用实例" else "playlist 队列"),
-            DebugRow("预载集", if (standbyIndexLabel >= 0) "第 ${standbyIndexLabel + 1} 集" else "—"),
-            DebugRow("预载状态", standbyStatus,
-                if (standbyStatus == "就绪" || standbyStatus == "已入队列" || standbyStatus == "已缓存") 1
-                else if (standbyStatus == "—") 0 else 2),
-            DebugRow("预载画质", standbyQualityLabel),
-            DebugRow("预载缓冲", standbyBuffered),
-            DebugRow("首帧耗时", standbyFirstFrame),
-            DebugRow("预载字节", standbyFetched),
-            DebugRow("预载地址", standbyUrl),
+            DebugRow("预载方式", "playlist 队列"),
+            DebugRow("预载集", if (preloadIndexLabel >= 0) "第 ${preloadIndexLabel + 1} 集" else "—"),
+            DebugRow("预载状态", preloadStatus,
+                if (preloadStatus == "已入队列" || preloadStatus == "已缓存") 1
+                else if (preloadStatus == "—") 0 else 2),
+            DebugRow("预载画质", preloadQualityLabel),
+            DebugRow("预载字节", preloadFetched),
+            DebugRow("预载地址", preloadUrl),
             DebugRow("队列", if (queuedIndex >= 0) "第 ${queuedIndex + 1} 集" else "—"),
         ), column = 1)
 
@@ -3478,7 +2820,6 @@ class PlayerSession(
     private fun applyWakeMode() {
         val mode = if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE
         runCatching { player?.setWakeMode(mode) }
-        runCatching { standbyPlayer?.setWakeMode(mode) }
     }
 
     /**
@@ -3500,8 +2841,6 @@ class PlayerSession(
             // 暂停即落盘：切后台/息屏时进度不丢；同时上报云端进度。
             save(completed = false, report = true)
         }
-        // 备用播放器本就 playWhenReady=false，这里再兜底一次，避免后台偷偷解码。
-        runCatching { standbyPlayer?.playWhenReady = false }
     }
 
     /** Activity 回到前台（ON_START）：只在切后台前正在播时恢复，尊重用户此前的暂停。 */
@@ -3512,10 +2851,6 @@ class PlayerSession(
         if (shouldResume && player?.isPlaying != true) {
             runCatching { player?.play() }
         }
-        // 后台期间备用实例可能被系统回收：回前台缓一拍再补建，别和刚恢复的主画面抢资源。
-        mainHandler.postDelayed({
-            if (!released && player?.isPlaying == true) maybeRestoreStandby()
-        }, FOREGROUND_RESTORE_DELAY_MS)
     }
 
     fun seekTo(ms: Long) {
@@ -3590,10 +2925,9 @@ class PlayerSession(
                 crossSeasonJob = null
                 return@launch
             }
-            // 换季前先清掉本季的队列与备用实例：discardQueue 依赖旧 episodes 找 mediaId，
+            // 换季前先清掉本季的队列：discardQueue 依赖旧 episodes 找 mediaId，
             // 换数据后它就找不到目标了。completedIndex 复位避免 saveLeavingEpisode 误判。
             discardQueue()
-            clearStandby("跨季切换")
             completedIndex = -1
             position = 0L
             duration = 0L
@@ -3604,7 +2938,7 @@ class PlayerSession(
             // 换季后选集抽屉要显示新一季看过的集：清掉旧季进度并从本地读回。
             reloadEpisodeProgress()
             seasonNotice = "《${next.series.title}》已上线，继续播放"
-            prepare(0, 0L, allowStandbyWait = false)
+            prepare(0, 0L)
             crossSeasonJob = null
         }
     }
@@ -3658,7 +2992,6 @@ class PlayerSession(
                 return@launch
             }
             discardQueue()
-            clearStandby("选季切换")
             completedIndex = -1
             position = 0L
             duration = 0L
@@ -3673,7 +3006,8 @@ class PlayerSession(
             seasonNotice = "已切换到《${detail.series.title}》"
             // 真正切季播放后清掉面板预览态：面板跟随新的播放季。
             clearPanelPreview()
-            prepare(targetIndex.coerceIn(0, detail.episodes.lastIndex), 0L, allowStandbyWait = false)
+            noticeManualSwitch()
+            prepare(targetIndex.coerceIn(0, detail.episodes.lastIndex), 0L)
             crossSeasonJob = null
         }
     }
@@ -3744,9 +3078,8 @@ class PlayerSession(
         // 先用「旧剧」身份落盘当前进度：save() 读 series/episodes/index/position，
         // 若换成新剧数据后再 prepare（内部会 saveLeavingEpisode），旧进度会被记到新剧名下。
         saveLeavingEpisode()
-        // 换剧前清掉本季队列与备用实例：discardQueue 依赖旧 episodes 找 mediaId，换数据后就找不到了。
+        // 换剧前清掉本季队列：discardQueue 依赖旧 episodes 找 mediaId，换数据后就找不到了。
         discardQueue()
-        clearStandby("选剧切换")
         completedIndex = -1
         position = 0L
         duration = 0L
@@ -3786,20 +3119,27 @@ class PlayerSession(
         // 先把 index 归到起播集：这样 prepare 内 saveLeavingEpisode 的守卫
         // (index != targetIndex) 为 false，不会用新剧身份重复保存旧进度。
         index = startIndex
-        // 续播起点用 startMs；allowStandbyWait=false，因为备用层里是别的剧的集，不能接管。
-        prepare(startIndex, startMs, allowStandbyWait = false)
+        // 续播起点用 startMs。
+        prepare(startIndex, startMs)
     }
 
     fun next() {
-        if (index < episodes.lastIndex) { nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index + 1, 0L) }
+        if (index < episodes.lastIndex) {
+            noticeManualSwitch()
+            nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index + 1, 0L)
+        }
     }
 
     fun previous() {
-        if (index > 0) { nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index - 1, 0L) }
+        if (index > 0) {
+            noticeManualSwitch()
+            nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index - 1, 0L)
+        }
     }
 
     fun selectEpisode(target: Int) {
         if (target != index) {
+            noticeManualSwitch()
             // 切走前先把当前集进度记入会话表并落盘，避免心跳还没到就切集导致进度环缺一格。
             if (duration > 0L && position > 0L) {
                 val ratio = (position.toFloat() / duration).coerceIn(0f, 1f)
@@ -3815,20 +3155,14 @@ class PlayerSession(
     fun changeSpeed(value: Float) {
         speed = value
         player?.setPlaybackSpeed(value)
-        standbyPlayer?.setPlaybackSpeed(value)
     }
 
-    /**
-     * 用户点「兼容模式重试」：本次会话停用第二解码器，按当前进度重开。
-     * 不改用户的「无感连播」设置——下次进来仍按他自己的偏好走。
-     */
-    fun retryWithoutDualDecoder() {
+    /** 用户点「兼容模式重试」：清空队列并按当前进度原地重开同一条流。 */
+    fun retryWithCompatibleDecoder() {
         if (released) return
         recoveryToken += 1
-        dualDecoderBlocked = true
         errorKind = ""
-        clearStandby("用户选择兼容模式")
-        player?.let(::applyPlaylistPolicy)
+        discardQueue()
         retrySameStream(position)
     }
 
@@ -3847,7 +3181,6 @@ class PlayerSession(
         errorKind = ""
         buffering = true
         loadingLabel = "正在重新获取播放地址"
-        clearStandby("重新获取播放地址")
         invalidateStreamAddress()
         prepare(index, position)
     }
@@ -3872,7 +3205,6 @@ class PlayerSession(
         nonAlignedDowngraded = false
         failedQualityLabel = ""
         decodeRetries = 0
-        clearStandby("清晰度变更")
         prepare(index, position)
     }
 
@@ -3896,7 +3228,7 @@ class PlayerSession(
         val previous = screenRotation
         // 按用户设置的旋转范围取下一档：横竖 0⇄270，360 四档循环。
         val next = previous.next(library.rotationScope)
-        val rebuild = !dualVideoLayers && VideoRotation.requiresSurfaceRebuild(previous, next)
+        val rebuild = VideoRotation.requiresSurfaceRebuild(previous, next)
         if (rebuild) {
             val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
             val wasPlaying = playing
@@ -3904,14 +3236,12 @@ class PlayerSession(
             // 旋转重建播放器时不停弹幕：时钟闭包读 player?.currentPosition ?: position，
             // 重建期间 player=null 回退到 position（已设为 resumeAt），新 player READY 后
             // 自动读实时值；startDanmaku 因 loader/key 未变会去重 return，保持原绑定。
-            // 先让两层 view 脱离旧 player，再停/清/释放，避免 release 后 surface 回调打到已废弃实例。
+            // 先让 view 脱离旧 player，再停/清/释放，避免 release 后 surface 回调打到已废弃实例。
             // 旧实例由 owner 身份守卫（各回调都检查 owner === player），不会串到新实例。
-            playerViews.forEach { view -> runCatching { view?.player = null } }
+            runCatching { playerView?.player = null }
             activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
             activeMainListener = null
             detachDecoderWatch()
-            clearStandby("画面旋转重建")
-            settleOverlapNow()
             runCatching { player?.stop() }
             runCatching { player?.release() }
             player = null
@@ -3925,10 +3255,8 @@ class PlayerSession(
         screenRotation = next
     }
 
-    /** 旋转变化后由视图层回调，重算两层移屏偏移（90/270° 时 view 宽高对调，偏移基准要跟着变）。 */
-    fun reapplyVideoLayerOrder() {
-        applyVideoLayerOrder()
-    }
+    /** 旋转变化后由视图层回调；单画面模式下无需重算双层位置。 */
+    fun reapplyVideoLayerOrder() = Unit
 
     fun remoteAction(key: com.hongguotv.nativeapp.ui.data.RemoteKey): String = when (key) {
         com.hongguotv.nativeapp.ui.data.RemoteKey.UP -> extras.remoteUpAction
@@ -4001,7 +3329,7 @@ class PlayerSession(
         //  - 未注入策略（第二层自建 session / 用户未设置）：LEGACY，保持原行为——
         //    只记播完的集，划走的半集跳过，避免刷一屏就在「接着看」堆一堆只看开头的新剧。
         //  - 手机与电视端第一层视频流注入策略后按策略判定（全部 / 播完第一集 / 进全屏 / 满 N 秒）。
-        //  - handoff 到第二层全屏后 inVideoFlow=false，跳过策略、按点播行为写（看一半退出也记），
+        //  - 进入第二层全屏后 inVideoFlow=false，跳过策略、按点播行为写（看一半退出也记），
         //    这正是「进入全屏观看」策略想要的效果。
         if (startupMode && inVideoFlow) {
             val policy = feedHistoryPolicyProvider()
@@ -4044,7 +3372,6 @@ class PlayerSession(
         // 压制在途异步起播：切剧/取流完成后也不得再自动出声。
         pauseAfterAsyncReady = true
         runCatching { player?.pause() }
-        runCatching { standbyPlayer?.playWhenReady = false }
     }
 
     fun release() {
@@ -4055,12 +3382,13 @@ class PlayerSession(
             .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
         PlaybackDiagnostics.event("PLAYER_RELEASE_BEGIN", "PlayerSession release", mapOf(
             "episodeIndex" to index, "positionMs" to position, "mediaItemCount" to (player?.mediaItemCount ?: -1),
-            "dual" to useDualDecoder, "standbyExists" to (standbyPlayer != null),
             "caller" to caller,
         ))
         saveLeavingEpisode()
         settleWatchTime() // 结算最后一段真实观看秒数，退出不丢账
         released = true
+        // 尽早取消本会话触发的剧内批预热，避免退出后继续占着 JS 闸门。
+        onRelease?.invoke()
         PlaybackCoordinator.unregister(this)
         // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
         abandonAudioFocus()
@@ -4075,22 +3403,13 @@ class PlayerSession(
         runCatching { player?.volume = 0f }
         runCatching { remote?.close() }
         runCatching { player?.stop() }
-        // 先收重叠换层的旧实例，再清备用实例：两者都可能在延迟队列里。
-        settleOverlapNow()
-        clearStandby("会话结束")
         discardQueue()
-        // 延迟释放队列会被下面的 removeCallbacks 取消，这里同步收尾，防止实例泄漏。
-        retiringStandby.toList().forEach { releaseStandbyInstance(it, "session") }
-        retiringStandby.clear()
-        handoffToken += 1
-        handoffInProgress = false
         mainHandler.removeCallbacksAndMessages(null)
         stopDanmaku()
         danmakuView = null
         runCatching { context.unregisterComponentCallbacks(memoryCallback) }
         loadGeneration += 1
         queueGeneration += 1
-        standbyGeneration += 1
         crossSeasonToken += 1
         crossSeasonJob?.cancel()
         crossSeasonJob = null
@@ -4098,22 +3417,16 @@ class PlayerSession(
         scope.cancel()
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
         activeMainListener = null
-        // 当前视频流上面已经提前关过（为了让阻塞中的读立刻返回），这里剩下的
-        // 主要是重叠换层留下的旧实例，保持「先 release 播放器、再收流」的原顺序即可。
+        // 保持「先 release 播放器、再收流」的顺序，避免数据源在播放器仍读取时被关闭。
         runCatching { player?.release() }
         player = null
         remote?.let(::closeRemote)
         remote = null
         retiredRemotes.toList().forEach(::closeRemote)
         retiredRemotes.clear()
-        remoteClients.values.toList().forEach(::closeClient)
-        remoteClients.clear()
-        // 两层 view 都解绑播放器（view 本身由 Compose 负责销毁）。
-        playerViews.forEach { view ->
-            runCatching { view?.player = null }
-        }
-        playerViews[0] = null
-        playerViews[1] = null
+        // view 解绑播放器（view 本身由 Compose 负责销毁）。
+        runCatching { playerView?.player = null }
+        playerView = null
         PlaybackDiagnostics.event(
             "PLAYER_RELEASE_END",
             "PlayerSession released",
@@ -4125,12 +3438,6 @@ class PlayerSession(
     private companion object {
         /** 片源不报时长时，弹幕窗口按这个跨度铺开（短剧远达不到 45 分钟）。 */
         const val UNKNOWN_DURATION_MS = 45 * 60_000L
-
-        /**
-         * 双播放器硬门槛：可用物理内存低于 300MB 时只用单播放器预解析。
-         * 低于 300MB 时禁用双播放器；达到 300MB 即允许尝试，运行中仍由 [clearStandby] 与 Trim 兜底。
-         */
-        const val STANDBY_MEMORY_FLOOR_MB = 300L
 
         /**
          * 释放解码器后等系统真正归还资源的时间。
@@ -4153,18 +3460,6 @@ class PlayerSession(
         /** 单集内解码类错误的最大自愈次数，超过就如实报错，避免无限重试。 */
         const val MAX_DECODE_RETRIES = 4
 
-        /** 接管后隔多久再预载下一集：给旧实例的 codec 回收和新实例起步留出余量。 */
-        const val HANDOFF_WARMUP_MS = 1_500L
-
-        /** 交接后这段时间内的解码失败，优先按「codec 未回收」处理，直接原地重开。 */
-        const val HANDOFF_RECOVER_WINDOW_MS = 5_000L
-
-        /** 接管后等可见首帧的兜底时限（原实现 3 秒，这里收紧到 1.5 秒）。 */
-        const val HANDOFF_TIMEOUT_MS = 1_500L
-
-        /** 首帧出现后的稳定窗，避免画面刚接上就闪一下缓冲圈。 */
-        const val HANDOFF_SETTLE_MS = 350L
-
         /** playlist 预载深度：15 秒，足够覆盖一集尾巴加切集握手。 */
         const val PLAYLIST_PRELOAD_US = 15_000_000L
 
@@ -4173,6 +3468,10 @@ class PlayerSession(
 
         /** seek 到队列下一项后迟迟没有过渡回调时的兜底时限。 */
         const val SWITCH_FALLBACK_MS = 1_200L
+
+        /** 下一集预载等待剧内批预热把 +1 地址落进缓存的上限；超时直接现场解析。 */
+        /** 下一集预载对 +1 地址缓存的短候上限：预热未命中时不白等太久，尽快起解析。 */
+        const val QUEUE_CACHE_WAIT_MS = 240L
 
         /** 错误归属：界面据此决定给哪个补救按钮。 */
         const val ERROR_KIND_DECODE = "decode"
@@ -4183,12 +3482,6 @@ class PlayerSession(
         const val MAX_SOURCE_RETRIES = 2
         const val SOURCE_RETRY_BASE_MS = 800L
 
-        /** 备用实例取流前的错峰延迟：避开主链路 JS runtime + codec 的同一峰值窗口。 */
-        const val STANDBY_STAGGER_MS = 1_200L
-
-        /** 备用实例的缓冲上限：15 秒 720P 约 4–6MB，8MB 够装且不抬高内存峰值。 */
-        const val STANDBY_BUFFER_BYTES = 8 * 1024 * 1024
-
         /** 预载流后台预读的目标时长（秒）：按当前集码率换算成字节，让切集后首帧到连续播放不断流。 */
         const val PRELOAD_AHEAD_SECONDS = 12L
         /** 预读窗口下限/上限：低码率保底 8MB（原值），高码率封顶 32MB 防内存峰值。 */
@@ -4197,26 +3490,5 @@ class PlayerSession(
         /** 预载流默认预读窗口（码率未知时兜底）。 */
         const val PRELOAD_AHEAD_DEFAULT_BYTES = 8L * 1024 * 1024
 
-        /**
-         * 重叠换层保持时长：新层已出帧就提前收，最长等这么久。
-         * 只影响旧层的退场时间，不影响播放进度；120ms 内即使新层没出帧，
-         * 旧层也仍显示最后一帧，不会出现黑屏。
-         */
-        const val OVERLAP_HOLD_MS = 120L
-
-        /** 备用实例解绑后多久真正 release：避开播放器事件分发栈与合成帧。 */
-        const val STANDBY_RETIRE_DELAY_MS = 200L
-
-        /** 重叠期旧层移出后多久解绑输出面（约 2–3 帧，够 SurfaceControl 提交）。 */
-        const val OVERLAP_UNBIND_DELAY_MS = 48L
-
-        /** 等待「正在准备的备用实例」的窗口：超时才推倒重来，避免把快好的实例扔掉。 */
-        const val STANDBY_WAIT_MS = 700L
-
-        /** 心跳补建备用实例的退避间隔。 */
-        const val STANDBY_RETRY_BACKOFF_MS = 3_000L
-
-        /** 回前台多久后补建备用实例。 */
-        const val FOREGROUND_RESTORE_DELAY_MS = 1_500L
     }
 }

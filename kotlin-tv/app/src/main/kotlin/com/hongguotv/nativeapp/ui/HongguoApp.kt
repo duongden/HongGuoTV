@@ -45,6 +45,7 @@ import com.hongguotv.nativeapp.ui.data.StartupCategory
 import com.hongguotv.nativeapp.ui.nav.CollectionKind
 import com.hongguotv.nativeapp.ui.nav.Route
 import com.hongguotv.nativeapp.ui.nav.Tab
+import com.hongguotv.nativeapp.ui.player.FeedWarmupHolder
 import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.screens.AccountScreen
 import com.hongguotv.nativeapp.ui.screens.ActorRankScreen
@@ -863,6 +864,10 @@ private fun PlayerRoute(
     // 放映刷剧模式：未播完整集不写接着看/历史，切剧按历史进度续播。
     // 锁定进入时的判断，切栏目/翻页时候选池瞬时为空也不改模式（与 PlayerScreen 一致）。
     val startupMode = remember(route.series.id) { route.startupCandidates.isNotEmpty() }
+    // 第一层切剧的 0 帧暖槽池：进程级持有，与手机端共用同一实现，TV 端按 +1/+2 逐级回退。
+    val warmPool = remember(vm) {
+        FeedWarmupHolder.getOrCreate(vm.getApplication(), vm.repository.http, vm.library.maxQuality)
+    }
     val session = remember(route.series.id, route.handoffNonce) {
         PlayerSession(
             context = vm.getApplication(),
@@ -881,6 +886,9 @@ private fun PlayerRoute(
             // 首页视频流记入历史策略：实时读 VM 状态，设置页「视频流记录历史」改完立即生效。
             // 此前 TV 未注入 → 固定走 LEGACY（只记播完的集）；现与手机端第一层口径一致。
             feedHistoryPolicyProvider = { vm.feedHistoryPolicy.value },
+            // 剧内连播 5 集批地址预热：起播稳定后批量预解析后续 4 集，退出播放器即取消。
+            onEpisodeReady = vm::warmUpcomingEpisodes,
+            onRelease = vm::cancelEpisodeWarm,
         )
     }
     // 无人观看三阶段：播放中（含缓冲）持续上报活跃，Activity 据此刷新空闲计时；
@@ -929,6 +937,7 @@ private fun PlayerRoute(
     }
     PlayerScreen(
         session = session,
+        warmPool = warmPool,
         settings = remember { vm.settingsSnapshot() },
         onBack = onBack,
         clock = clock,

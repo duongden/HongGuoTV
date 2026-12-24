@@ -143,8 +143,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var lastPlayerSession: com.hongguotv.nativeapp.ui.player.PlayerSession? = null
     /** 活跃会话是否由第二层主动播放页注册（首页第一层视频流为 false）。 */
     @Volatile private var activePlayerExplicit = false
-    /** 打开 App 前的历史最近一条快照，避免首页第一层视频流写历史后顶掉「在外看的那条」。 */
-    @Volatile private var startupRecentPlayback: com.hongguotv.core.LanModels.Playback? = null
+    /** 播放退出节点触发 LAN 同步的防抖任务（仅在自动同步开启且已连接时存在）。 */
+    private var lanProgressSyncJob: kotlinx.coroutines.Job? = null
     /** 手机端离线缓存管理器（进程单例），供缓存页、下载设置与播放页加入缓存共用。 */
     val downloadManager = MobileDownloadManager.get(app)
     private val prefs = app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
@@ -831,8 +831,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast("本地数据读取失败：$message", NoticeKind.ERROR)
             },
             onReady = {
-                // 本地历史刚加载完、首页视频流尚未起播写历史，此刻快照「在外看过的最近一条」。
-                startupRecentPlayback = library.history().firstOrNull()?.let(::buildRecentPlayback)
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }
                 refreshLibraryState()
                 // 启动页为「推荐放映」时 feed 绝对优先：门控阶段不预加载首页，
@@ -2955,12 +2953,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             override fun recentPlayback(): com.hongguotv.core.LanModels.Playback? {
                 if (!library.isLoaded) return null
-                // 快照的剧若仍在历史里就优先用它（首页 feed 新写的记录不会顶掉它）；
-                // 若已被用户移出历史，再回退到实时历史第一条。
-                val snapshot = startupRecentPlayback
-                if (snapshot != null && snapshot.seriesId.isNotBlank() &&
-                    library.history().any { it.series.id == snapshot.seriesId }
-                ) return snapshot
+                // 视频流转「最近观看」始终取实时历史第一条：播放中每 5 秒落盘、
+                // 暂停/切集/离开即时落盘，不再被开机快照钉死在旧剧旧进度。
                 val p = library.history().firstOrNull() ?: return null
                 if (p.series.id.isBlank()) return null
                 return buildRecentPlayback(p)
@@ -3096,6 +3090,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // "Load the local library before accessing it"；返回 null 让 LanHub 等就绪后补发。
                 if (!library.isLoaded) return null
                 return JSONObject().apply {
+                // 供接收端估算两端系统时钟偏移，避免按 updatedAt 合并时旧记录压掉新记录。
+                put("sentAt", System.currentTimeMillis())
                 val favorites = library.favorites()
                 val history = library.history().map { p ->
                     com.hongguotv.core.BackupProgress(
@@ -3143,7 +3139,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 与 UI 刷新同线程，避免与播放主链路/云同步产生数据结构竞态。
                 val syncWatchStats = com.hongguotv.nativeapp.LanPrefs.syncWatchStats
                 val remoteFav = com.hongguotv.nativeapp.LanSyncCodec.favorites(data)
-                val remoteHist = com.hongguotv.nativeapp.LanSyncCodec.history(data)
+                // 用包内 sentAt 与本机收到时刻估算两端时钟偏移，把远端 updatedAt 归一化到本机时钟；
+                // 小于 5s 的偏差（网络延迟/正常抖动）不校正，避免无谓改写本地历史时间。
+                val rawOffset = if (data.has("sentAt")) {
+                    lanClockOffset(data.optLong("sentAt"), System.currentTimeMillis())
+                } else 0L
+                val clockOffset = if (kotlin.math.abs(rawOffset) >= 5_000L) rawOffset else 0L
+                val remoteHist = alignRemoteHistory(
+                    com.hongguotv.nativeapp.LanSyncCodec.history(data),
+                    clockOffset,
+                )
                 val remoteDays = HashMap<String, Map<String, Long>>()
                 val remoteHours = HashMap<String, Map<String, Map<Int, Long>>>()
                 val remoteTitles = HashMap<String, Triple<String, String, String>>()
@@ -3481,7 +3486,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 播放器退出节点（暂停/切后台/播完/切集/离开）的进度上报入口。
      * 由 PlayerSession 通过回调触发；心跳不调这里，避免每 5 秒起一个 JS Runtime。
      */
-    fun reportPlaybackProgress(progress: BackupProgress) = onSyncProgress(progress)
+    fun reportPlaybackProgress(progress: BackupProgress) {
+        onSyncProgress(progress)
+        // 播放退出节点（暂停/切集/离开/播完）且已连接电视、开着自动同步时，
+        // 防抖补发一次 LAN 同步，不必等 60 秒周期 tick，让对端最近历史尽快跟上。
+        if (com.hongguotv.nativeapp.LanPrefs.autoSync && lan.state.value.connected != null) {
+            lanProgressSyncJob?.cancel()
+            lanProgressSyncJob = viewModelScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(600L)
+                if (isActive) lan.syncNow(manual = false)
+            }
+        }
+    }
 
     /** 同步开启时，播放进度增量上行（先落盘队列，再立即尝试发送）。 */
     private fun onSyncProgress(progress: BackupProgress) {
@@ -4118,6 +4134,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { js.call("preloadVideos", vids) }
     }
 
+    private var episodeWarmJob: kotlinx.coroutines.Job? = null
+
+    /** 退出播放器时取消尚未完成的剧内批预热，避免后台继续占 JS 闸门。 */
+    fun cancelEpisodeWarm() {
+        episodeWarmJob?.cancel()
+        episodeWarmJob = null
+    }
+
+    /**
+     * 剧内连播的 5 集批地址预热（对齐 MyDouyin `playbackBatch.pending`）：
+     * 起流前触发（不阻塞当前集），优先把 +1 完整地址落进 90s `StreamInfo` 缓存，
+     * 再把后续 4 集交给官方 `preloadVideos` 批接口，然后串行铺 +2/+3。
+     * 手机/TV 第二层切集共用这条「缓存命中 → 批 model 预热 → 现场解析」回退链；
+     * TV 克制体现在第一层暖槽与不提前铺剧，切集取流预加载不减配。
+     * 单飞：切集/换剧时取消上一轮，只保留最新一份预热任务。
+     */
+    fun warmUpcomingEpisodes(seriesId: String, episodeIds: List<String>, currentIndex: Int) {
+        if (seriesId.isBlank() || episodeIds.isEmpty()) return
+        val upcoming = upcomingEpisodeIds(episodeIds, currentIndex)
+        if (upcoming.isEmpty()) return
+        episodeWarmJob?.cancel()
+        episodeWarmJob = viewModelScope.launch(Dispatchers.IO) {
+            // 触发点已前移到 prepare() 起流之前，且走 JsPriority.BACKGROUND，
+            // 不抢当前集 INTERACTIVE 闸门；不再额外 delay，让 +1 地址尽早落缓存。
+            // +1 是切第 2 集的关键：优先把完整 StreamInfo 落进 90s 缓存，命中即零解析。
+            prefetchPlayback(seriesId, upcoming.first())
+            if (!isActive) return@launch
+            batchPreloadVideos(upcoming)
+            // 串行逐集：避免把 JsPriority.BACKGROUND 一次排满而拖慢当前集取流。
+            // 手机/TV 第二层切集共用，TV 不再跳过完整地址预热（切集必走取流链路）。
+            for (episodeId in upcoming.drop(1).take(2)) {
+                if (!isActive) return@launch
+                prefetchPlayback(seriesId, episodeId)
+            }
+            // 上一集地址放在最后预热（手机端上切也走预载缓存，不抢 +1/+2/+3 的优先级）。
+            episodeIds.getOrNull(currentIndex - 1)?.let { prevId ->
+                if (isActive) prefetchPlayback(seriesId, prevId)
+            }
+        }
+    }
+
     /**
      * 切剧后滚动预热「附近剧」：批量 model 预热 + 最近两部的**完整播放地址**预取。
      *
@@ -4381,14 +4438,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .filter { it.episodes.firstOrNull().orEmpty().isNotBlank() }
         if (targets.isEmpty()) return
         immersiveWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(220L) // 让当前页先拿到 runtime 与连接
+            kotlinx.coroutines.delay(IMMERSIVE_WARM_DELAY_MS) // 让当前页先拿到 runtime 与连接
             if (!isActive) return@launch
-            // 并行 2 路即可：再多会和前台取流抢同一把 JS 闸门，反而拖慢切剧。
-            targets.take(4).map { series ->
-                async(Dispatchers.IO) {
-                    if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
-                }
-            }.awaitAll()
+            // 分批次：+1 单独先落缓存，其余最多 2 路并发。
+            // 一次并行 4 路 BACKGROUND 会把 JS 闸门排满，连切时前台 INTERACTIVE 取流反被压住。
+            for (batch in immersiveWarmBatches(targets)) {
+                if (!isActive) return@launch
+                batch.map { series ->
+                    async(Dispatchers.IO) {
+                        if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
+                    }
+                }.awaitAll()
+            }
         }
     }
 
@@ -6377,7 +6438,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
         startupTarget = extras.startupTarget,
-        seamlessPlayback = extras.seamlessPlayback,
         autoPictureInPicture = extras.autoPictureInPicture,
         backgroundPlayback = extras.backgroundPlayback,
         portraitHideStatusBar = extras.portraitHideStatusBar,
@@ -6818,11 +6878,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             navLayout.value.shortcuts.firstOrNull { it.id == id }?.label ?: "已移除的应用"
         }
         else -> com.hongguotv.nativeapp.ui.nav.Tab.entries.firstOrNull { it.name == target }?.label ?: "首页"
-    }
-
-    fun setSeamlessPlayback(value: Boolean) {
-        extras.seamlessPlayback = value
-        toast(if (value) "无感连播已开启" else "无感连播已关闭")
     }
 
     fun setAutoPictureInPicture(value: Boolean) {
@@ -8811,6 +8866,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         detailJob?.cancel()
+        lanProgressSyncJob?.cancel()
+        lanProgressSyncJob = null
+        cancelEpisodeWarm()
+        immersiveWarmJob?.cancel()
+        immersiveWarmJob = null
         // ViewModel.onCleared() itself does not cancel viewModelScope; ViewModel.clear()
         // closes its registered scope after this callback returns. Cancel it here first so
         // active JS/OkHttp requests receive cancellation before global gateways are detached.
@@ -8843,6 +8903,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
 /** 分页失败重试上限：网络连续失败三次才判定「到底」，避免一次抖动锁死列表。 */
 private const val MAX_LOAD_MORE_RETRIES = 3
+
+/** 暗场首页切剧后启动相邻地址预热的延迟：够当前页先拿到 JS 闸门，又不拖慢连切。 */
+private const val IMMERSIVE_WARM_DELAY_MS = 80L
+
+/**
+ * 剧内 5 集批预热的后续集合：当前集 + 返回的 4 集 = 5 集批（对齐 MyDouyin playbackBatchSize）。
+ * 当前集已在播放/预载中，这里只取它之后的 [limit] 集；超出范围或负索引都安全收敛。
+ */
+internal fun upcomingEpisodeIds(episodeIds: List<String>, currentIndex: Int, limit: Int = 4): List<String> {
+    val from = (currentIndex + 1).coerceIn(0, episodeIds.size)
+    return episodeIds.drop(from).take(limit.coerceAtLeast(0))
+}
+
+/** 估算对端与本机系统时钟偏移（remoteSentAt - localReceivedAt）；超过一天视为异常，按 0 处理。 */
+internal fun lanClockOffset(remoteSentAt: Long, localReceivedAt: Long): Long {
+    val offset = remoteSentAt - localReceivedAt
+    return if (offset in -86_400_000L..86_400_000L) offset else 0L
+}
+
+/** 把远端历史时间戳归一化到本机时钟，避免两端时钟差让旧记录按 updatedAt 压掉新记录。 */
+internal fun alignRemoteHistory(rows: List<BackupProgress>, clockOffset: Long): List<BackupProgress> {
+    if (clockOffset == 0L) return rows
+    return rows.map { it.copy(updatedAt = (it.updatedAt - clockOffset).coerceAtLeast(0L)) }
+}
+
+/** 暗场首页地址预热调度：+1 单独优先，后续两两成批，最多 2 路并发，给前台取流让出闸门。 */
+internal fun immersiveWarmBatches(targets: List<Series>): List<List<Series>> {
+    val first = targets.take(1)
+    val rest = targets.drop(1).take(3)
+    return buildList {
+        if (first.isNotEmpty()) add(first)
+        var i = 0
+        while (i < rest.size) {
+            add(rest.subList(i, kotlin.math.min(i + 2, rest.size)))
+            i += 2
+        }
+    }
+}
 
 /** 引导页刚装完脚本的宽限期：这期间启动检查直接跳过。 */
 private const val SCRIPT_FRESH_INSTALL_MS = 60_000L

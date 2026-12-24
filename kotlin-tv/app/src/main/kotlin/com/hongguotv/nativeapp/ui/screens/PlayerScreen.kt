@@ -139,7 +139,9 @@ import com.hongguotv.nativeapp.R
 import com.hongguotv.nativeapp.ui.player.PlaybackDebugInfo
 import com.hongguotv.nativeapp.ui.player.DebugSection
 import com.hongguotv.nativeapp.ui.player.DebugRow
+import com.hongguotv.nativeapp.ui.player.FeedWarmupPool
 import com.hongguotv.nativeapp.ui.player.PlayerSession
+import com.hongguotv.nativeapp.ui.player.WarmSlotFrame
 import com.hongguotv.nativeapp.ui.player.formatRate
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
@@ -173,9 +175,10 @@ private const val CATEGORY_FILL_DELAY_MS = 300L
 
 @UnstableApi
 @Composable
-fun PlayerScreen(
+internal fun PlayerScreen(
     session: PlayerSession,
     settings: SettingsSnapshot,
+    warmPool: FeedWarmupPool? = null,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     clock: String = "",
@@ -265,6 +268,43 @@ fun PlayerScreen(
         val playing = activeCandidates.indexOfFirst { it.id == playingId }
         val target = if (playing >= 0) playing else safeStartupIndex
         if (currentStartupIndex != target) currentStartupIndex = target
+    }
+    // 第一层 0 帧暖槽（C 方案）：TV 同样 +1/+2，按硬件并发与运行时成败逐级回退。
+    // 切剧瞬间主会话首帧未出时先保住当前剧已暖好的第 0 帧贴帧，出画后再铺满 +1/+2。
+    LaunchedEffect(safeStartupIndex, introLayer, warmPool, candidateKey) {
+        val pool = warmPool ?: return@LaunchedEffect
+        if (!introLayer || activeCandidates.isEmpty()) {
+            pool.releaseAll()
+            return@LaunchedEffect
+        }
+        fun activateOnce(includeCurrent: Boolean): Boolean = pool.activate(
+            safeStartupIndex,
+            activeCandidates,
+            session.player?.videoFormat?.sampleMimeType,
+            session.videoWidth,
+            session.videoHeight,
+            forward = true,
+            includeCurrent = includeCurrent,
+        )
+        var tries = 0
+        while (isActive && tries < 10) {
+            val includeCurrent = !session.firstFrameReady && pool.slotFor(safeStartupIndex) != null
+            if (activateOnce(includeCurrent)) break
+            delay(200L)
+            tries++
+        }
+        // 首帧出来后释放当前剧暖槽、补齐 +1/+2；地址缓存晚到时最多候约 5 秒。
+        tries = 0
+        while (isActive && tries < 16 && session.firstFrameReady &&
+            (pool.slotFor(safeStartupIndex + 1) == null || pool.slotFor(safeStartupIndex + 2) == null)
+        ) {
+            activateOnce(includeCurrent = false)
+            delay(300L)
+            tries++
+        }
+    }
+    DisposableEffect(warmPool) {
+        onDispose { warmPool?.releaseAll() }
     }
     // 「看过」即去重：第一层里停留过 / 切换过的剧，实时记入 3 天去重窗口。
     // 只写持久化记录（markSeriesSwiped 不动会话池），所以不影响当前滑动与导览序号；
@@ -776,12 +816,11 @@ fun PlayerScreen(
         val rotation = session.screenRotation
         val config = LocalConfiguration.current
         val swapped = rotation.degree % 180 != 0
-        // surface 类型分流：单实例 + 0° 用 SurfaceView（合成更轻、避免 TextureView 的额外一层
-        // 合成开销），双播放器 或 任意非 0° 旋转 用 TextureView（SurfaceView 的 View.rotation
-        // 在部分系统上不可靠，视图旋转必须 TextureView）。
-        // 该布尔值是 AndroidView 的 key：跨边界（0°↔非0°，或开关双播放器）时重建 view，
-        // 让 surface 类型真正切换；非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
-        val needsTexture = session.dualVideoLayers || rotation.degree != 0
+        // surface 类型分流：0° 用 SurfaceView（合成更轻、避免 TextureView 的额外一层合成开销），
+        // 非 0° 旋转用 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。
+        // 该布尔值是 AndroidView 的 key：跨边界（0°↔非0°）时重建 view，让 surface 类型真正切换；
+        // 非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
+        val needsTexture = rotation.degree != 0
         // 横屏 TV：90/270° 时把 view 布局宽高对调（宽=屏高、高=屏宽），旋转后视觉尺寸正好铺满屏幕。
         // 尺寸交给 Compose modifier 控制（fillMaxSize 或交换后的尺寸）——AndroidView 的 measure
         // 会覆盖原生 layoutParams，直接在 update 里 setLayoutParams 不可靠。
@@ -827,7 +866,7 @@ fun PlayerScreen(
                 findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
                     ?.setAspectRatio(9f / 16f)
                 applyRotationToView(this)
-                session.attachPlayerView(this, slot)
+                session.attachPlayerView(this)
                 // 二次校准：view 完成首次 layout 后再设一次角度，
                 // 让 TextureView 的 surface 变换矩阵按旋转后的尺寸重建（修冷启动/外部
                 // 预设旋转「有声音没画面」）。isAttachedToWindow + 失活令牌防止旧 view 干扰。
@@ -860,23 +899,20 @@ fun PlayerScreen(
                     view.requestLayout()
                     session.reapplyVideoLayerOrder()
                 },
-                onRelease = { view -> session.detachPlayerView(view, 0) },
+                onRelease = { view -> session.detachPlayerView(view) },
                 modifier = videoModifier,
             )
-            if (session.dualVideoLayers) {
-                AndroidView(
-                    factory = { ctx -> buildVideoLayer(ctx, 1) },
-                    update = { view ->
-                        view.resizeMode = session.frameResizeMode
-                        applyRotationToView(view)
-                        // 90↔180↔270 旋转 key 不变、走 update：同样要触发 content frame 重排。
-                        view.requestLayout()
-                        session.reapplyVideoLayerOrder()
-                    },
-                    onRelease = { view -> session.detachPlayerView(view, 1) },
-                    modifier = videoModifier,
-                )
-            }
+        }
+        // 第一层 0 帧暖槽：盖在视频层之上、导览层之下，主会话首帧未出时贴出已解好的第 0 帧。
+        val warmSlot = warmPool?.takeIf { introLayer }?.slotFor(safeStartupIndex)
+        if (warmSlot != null) {
+            WarmSlotFrame(
+                slot = warmSlot,
+                visible = warmSlot.ready && !session.firstFrameReady && session.error == null,
+                zoom = session.frameMode == VideoFrameMode.ZOOM ||
+                    session.frameMode == VideoFrameMode.FILL,
+                modifier = Modifier.fillMaxSize(),
+            )
         }
         // 第一层触摸滑动阈值（Composable 上下文里换算成 px，pointerInput lambda 内不能调 d()/LocalDensity）。
         val firstLayerSwipeThresholdPx = with(LocalDensity.current) { d(56).toPx() }
@@ -973,7 +1009,6 @@ fun PlayerScreen(
         // 而 buffered=29/ticks=6/ticker=true 等内部状态全好）——View 脱离窗口后系统永不调
         // onDraw，弹幕彻底消失。纳入同一 key 后每次旋转新建 View 实例并重新 attach，
         // attached 恢复 true，同时触发 attachDanmaku 重新绑定数据。
-        // 双播放器 needsTexture 恒 true、旋转不重建 → 不受影响（原本就正常）。
         //
         // 播控跟随画面旋转开启时，弹幕层套用与视频层相同的尺寸对调（90/270° 时宽高互换）
         // 和视图旋转，使弹幕画布与画面完全重合、文字方向随画面侧躺；关闭时维持全屏横排。
@@ -1102,7 +1137,7 @@ fun PlayerScreen(
                         Spacer(Modifier.height(d(12)))
                         TvButton(
                             "兼容模式重试",
-                            { session.retryWithoutDualDecoder() },
+                            { session.retryWithCompatibleDecoder() },
                             tone = ButtonTone.Quiet,
                             focusRequester = errorLastFocus,
                             upFocus = errorPrimaryFocus,

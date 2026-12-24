@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,10 +76,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.Coil
+import coil.request.ImageRequest
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.ResumePolicy
 import com.hongguotv.core.Series
+import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.nativeapp.CrashReporter
 import com.hongguotv.nativeapp.ui.components.HeatChip
 import com.hongguotv.nativeapp.ui.components.OfficialBadge
@@ -87,9 +91,13 @@ import com.hongguotv.nativeapp.ui.components.heatLabel
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.StartupCategory
+import com.hongguotv.nativeapp.ui.player.FeedWarmupHolder
+import com.hongguotv.nativeapp.ui.player.FeedWarmupPool
 import com.hongguotv.nativeapp.ui.player.PlayerSession
+import com.hongguotv.nativeapp.ui.player.WarmSlotFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -125,6 +133,18 @@ private fun immersiveChannelOf(category: StartupCategory): ImmersiveChannel = wh
 /** 推荐频道首屏取数：guessFeed 个性化会话冷启动偶发未就绪，空结果最多再试这么多次（不含首次）。 */
 internal const val RECOMMEND_LOAD_MAX_ATTEMPTS = 3
 internal const val RECOMMEND_LOAD_RETRY_DELAY_MS = 900L
+
+/** 切到下一部剧后，全屏海报「看一眼」的停留时长；之后暖帧才淡入补位，不拖慢切剧。 */
+internal const val IMMERSIVE_POSTER_HOLD_MS = 150L
+
+/** 当前页停稳后需要预取的封面：往后 1~3 部，去空去重（对齐 MyDouyin `prefetchArtwork`）。 */
+internal fun immersiveCoverPrefetchUrls(items: List<Series>, index: Int): List<String> {
+    if (index !in items.indices) return emptyList()
+    val seen = HashSet<String>()
+    return (index + 1..index + 3)
+        .mapNotNull { items.getOrNull(it)?.cover?.takeIf { url -> url.isNotBlank() } }
+        .filter { seen.add(it) }
+}
 
 /**
  * 推荐频道首屏取数拿到空结果时是否再试一次。
@@ -172,6 +192,16 @@ fun MobileImmersiveHomeScreen(
     onActivateSession: (PlayerSession, Series) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current.applicationContext
+    // 首帧预热池与共享会话同生命周期（进程级持有），路由切换/组合重建不释放解码器。
+    // 池按硬件并发解码数与运行时成败逐级回退（+2 → +1 → 0），不创建多余 ExoPlayer。
+    // 必须等本地库加载完成（state.booted）再读 vm.library.maxQuality：手机端已去掉冷启动
+    // 整页门，首帧组合就会进这里；未加载时 library.state() 会抛
+    // "Load the local library before accessing it" 导致冷启动/重启直接闪退，报告来不及弹。
+    val warmPool = remember(vm, state.booted) {
+        if (!state.booted) null
+        else FeedWarmupHolder.getOrCreate(appContext, vm.repository.http, vm.library.maxQuality)
+    }
     // 频道状态提升到 VM：切底部 tab（剧场/我的）再回来时本 Composable 会被 dispose 再重进，
     // 局部 rememberSaveable 在同一 Activity 内不保留 → 频道退回「推荐」。VM 持有则跨重建稳定。
     val channelCategory by vm.immersiveHomeChannel.collectAsStateWithLifecycle()
@@ -432,9 +462,70 @@ fun MobileImmersiveHomeScreen(
     // 第一层切剧提速：当前页停稳后，后台预热相邻几部首集地址（下 1 → 上 1 → 再往后），
     // 滑过去时 stream() 直接命中 90s 缓存，不再现跑 JS runtime + 签名。
     // key 用当前剧 id：只在停稳切到新剧时预热一次，池 publish 不重启（连滑由 VM 单飞取消旧任务）。
+    // 抬手开始滑动就提前铺下一个目标的地址，别等完全停稳才启动；
+    // 只在当前页已出首帧时触发，避免抢它自己的取流闸门。单飞由 warmImmersiveNeighbors 保证。
+    LaunchedEffect(pagerScrolling) {
+        if (pagerScrolling && settledId != null && items.isNotEmpty() &&
+            sharedSession?.firstFrameReady == true
+        ) {
+            vm.warmImmersiveNeighbors(items, settledPage)
+        }
+    }
     LaunchedEffect(settledId, pagerScrolling) {
         if (pagerScrolling || settledId == null || items.isEmpty()) return@LaunchedEffect
         vm.warmImmersiveNeighbors(items, settledPage)
+        // 封面 +1…+3 预取：暖帧尚未解出或设备不启用预热池时，上滑先看到已缓存的封面而非空白。
+        val loader = runCatching { Coil.imageLoader(appContext) }.getOrNull()
+        if (loader != null) {
+            immersiveCoverPrefetchUrls(items, settledPage).forEach { url ->
+                runCatching { loader.enqueue(ImageRequest.Builder(appContext).data(url).build()) }
+            }
+        }
+    }
+    // 切剧瞬间先完整展示全屏海报，等海报停留窗口过去才允许暖帧淡入；
+    // 这样预热池只负责消除海报之后的主会话空窗，不抢走用户喜欢的那一张海报。
+    var warmOverlayAllowed by remember(channel) { mutableStateOf(false) }
+    LaunchedEffect(settledId, pagerScrolling, channel) {
+        if (pagerScrolling || settledId == null) {
+            warmOverlayAllowed = false
+            return@LaunchedEffect
+        }
+        delay(IMMERSIVE_POSTER_HOLD_MS)
+        if (isActive && !pagerScrolling && vm.immersiveHomeChannel.value == category) {
+            warmOverlayAllowed = true
+        }
+    }
+    // 首帧预热池：只消费 warmImmersiveNeighbors 落进 90s 缓存的 StreamInfo，给 +1 页解出第 0 帧。
+    // 地址缓存晚于停稳事件就绪（220ms 延迟 + 后台取流），所以低频补触发直到 +1 槽建立或超时；
+    // 主播放器尚未出视频轨或硬件不支持并发解码时 activate 直接返回 false，不空转。
+    LaunchedEffect(settledId, pagerScrolling, sharedSession) {
+        val pool = warmPool ?: return@LaunchedEffect
+        val s = sharedSession ?: return@LaunchedEffect
+        if (pagerScrolling || settledId == null || items.isEmpty()) return@LaunchedEffect
+        fun liveItems(): List<Series> = when (category) {
+            StartupCategory.RECOMMEND -> vm.startupCandidates.value
+            StartupCategory.SHORT -> vm.shortPool.value
+            StartupCategory.COMIC -> vm.comicPool.value
+            StartupCategory.AI -> vm.aiPool.value
+        }
+        fun activateOnce(): Boolean {
+            val page = settledPage.coerceIn(0, (liveItems().size - 1).coerceAtLeast(0))
+            return pool.activate(
+                page,
+                liveItems(),
+                s.player?.videoFormat?.sampleMimeType,
+                s.videoWidth,
+                s.videoHeight,
+            )
+        }
+        if (!activateOnce()) return@LaunchedEffect
+        var tries = 0
+        while (isActive && tries < 8 && pool.slotFor(settledPage + 1) == null) {
+            delay(500L)
+            tries++
+            if (pagerScrolling || vm.immersiveHomeChannel.value != category) break
+            if (!activateOnce()) break
+        }
     }
     // 每部剧的本地观看进度：用于「继续播放 · 第 N 集」按钮文案与暖色描边。
     val historyById = remember(state.library.history) {
@@ -479,6 +570,8 @@ fun MobileImmersiveHomeScreen(
                         onToggleFavorite = { vm.toggleFavorite(series) },
                         onOpenComments = onOpenComments,
                         sharedSession = sharedSession,
+                        warmSlot = warmPool?.slotFor(page),
+                        warmOverlayAllowed = warmOverlayAllowed,
                     )
                 }
             }
@@ -585,6 +678,8 @@ private fun ImmersiveSeriesPage(
     onToggleFavorite: () -> Unit,
     onOpenComments: (MobileCommentTarget) -> Unit,
     sharedSession: PlayerSession? = null,
+    warmSlot: FeedWarmupPool.Slot? = null,
+    warmOverlayAllowed: Boolean = false,
 ) {
     // 集数：badge 里的「全 N 集」优先；推荐池 feed 直出全集 vid（badge 常为空），
     // 这时用 episodes.size，供底部「观看完整 · 全 N 集」一行使用。
@@ -624,11 +719,17 @@ private fun ImmersiveSeriesPage(
             point.first + 1
         }
     }
+    // 共享会话当前播的是不是本页的剧：滑动途中停稳事件还没切剧时，会话的 firstFrameReady
+    // 仍属于上一部剧，绝不能拿它判定本页画面已就绪（否则滑到新页会露出旧剧画面或黑底）。
+    val pageSession = sharedSession?.takeIf { it.series.id == series.id }
+    // 本页画面是否已真正出画：封面、暖帧、视频层三者共用这一个事实，杜绝判据错位。
+    // 只能读 pageSession.firstFrameReady（同步 Compose State，switchSeries→prepare 时立即归零）：
+    // 绝不能 OR preview.firstFrame——它是 90ms 异步镜像，切剧瞬间仍留着上一部剧的 true，
+    // 会让新页视频层提前 alpha=1，盖住海报和暖帧，露出共享 TextureView 上上一部剧的定格最后一帧。
+    val pageFrameReady = pageSession != null && pageSession.firstFrameReady
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        // 封面只用于首帧前的打底：与 MobileFeedVideoLayer 的 alpha 判据保持完全一致，
-        // 直接读 session.firstFrameReady（含 surface 重绑/弱网下的兜底置位），
-        // 不再等 preview 的 90ms 镜像，避免「声音在播、视频层已显示但封面仍盖着」的错位。
-        if (!(sharedSession?.firstFrameReady == true || preview.firstFrame)) {
+        // 封面只用于本页首帧前的打底。
+        if (!pageFrameReady) {
             MobileImage(
                 url = series.cover,
                 modifier = Modifier.fillMaxSize(),
@@ -636,9 +737,26 @@ private fun ImmersiveSeriesPage(
                 fallback = series.title,
             )
         }
+        // 首帧预热槽的第 0 帧：海报停留窗口结束后才淡入，盖在封面之上、共享画面层之下。
+        // 主共享会话切到本页后 prepare + 拉首段仍需时间，这段时间由暖帧顶住，避免露出封面转圈；
+        // 主会话出首帧后暖帧 alpha 归零，但 TextureView 仍留在窗口里，回滑时不丢暖帧。
+        if (warmSlot != null) {
+            WarmSlotFrame(
+                slot = warmSlot,
+                visible = warmOverlayAllowed && warmSlot.ready && !pageFrameReady,
+                zoom = sharedSession?.frameMode == VideoFrameMode.ZOOM ||
+                    sharedSession?.frameMode == VideoFrameMode.FILL,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         // 自动试看画面层（共享模式下只有停住页 attach surface，避免相邻页抢占 session 的 slot 0）。
         // 传 previewSettled 而非 previewActive：滑动途中停住页不变，画面层保持 attach 不重建。
-        MobileFeedVideoLayer(preview, Modifier.fillMaxSize(), active = previewSettled)
+        MobileFeedVideoLayer(
+            preview,
+            Modifier.fillMaxSize(),
+            active = previewSettled,
+            frameReady = pageFrameReady,
+        )
         // 上下压暗，保证白字在亮画面上也清晰
         Box(
             Modifier

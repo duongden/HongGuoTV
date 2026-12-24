@@ -101,6 +101,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -112,6 +114,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -148,6 +152,8 @@ fun MobileLanScreen(
     onPickFile: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val lanState by vm.lan.state.collectAsStateWithLifecycle()
     // 进入页面即确保局域网通道已启动并校准连接态：即使前后台切换漏掉了 ON_START，
     // 或页面重建时持有旧快照，也能立刻对齐真实 TCP 会话，避免「已提示连上、页面仍显示未连接」。
@@ -212,6 +218,8 @@ fun MobileLanScreen(
             remoteExpanded = false
             localHint = ""
             manualExpanded = false
+            focusManager.clearFocus()
+            keyboardController?.hide()
             delay(3_600)
             connectedBanner = false
         }
@@ -399,7 +407,13 @@ fun MobileLanScreen(
                         onPinChange = { pinInput = it.filter { c -> c.isDigit() }.take(6) },
                         onConnect = { tryConnectSelected(it) },
                         onIpChange = { ipInput = it.take(64) },
-                        onManualToggle = { manualExpanded = !manualExpanded },
+                        onManualToggle = {
+                            manualExpanded = !manualExpanded
+                            // 先清掉配对码焦点：展开后由 IP 输入框接管，收起时直接收键盘，
+                            // 都不允许下方 6 格的自绘光标继续闪。
+                            focusManager.clearFocus()
+                            if (!manualExpanded) keyboardController?.hide()
+                        },
                         onManualConnect = { tryConnectManual() },
                     )
                 }
@@ -974,6 +988,14 @@ private fun LanPairingDeck(
     onManualConnect: () -> Unit,
 ) {
     val cleanPin = pinInput.filter { it.isDigit() }.take(6).takeIf { it.length == 6 }
+    val ipFocusRequester = remember { FocusRequester() }
+    // 展开手动输入后把焦点直接交给 IP 行，而不是留在上方配对码格子。
+    LaunchedEffect(manualExpanded) {
+        if (manualExpanded) {
+            delay(100)
+            runCatching { ipFocusRequester.requestFocus() }
+        }
+    }
     LanSectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.Tv, contentDescription = null, tint = MobileColors.Accent, modifier = Modifier.size(19.dp))
@@ -1195,7 +1217,7 @@ private fun LanPairingDeck(
                     OutlinedTextField(
                         value = ipInput,
                         onValueChange = onIpChange,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(ipFocusRequester),
                         label = { Text("电视 IP 或 IP:端口", fontSize = 12.sp) },
                         placeholder = { Text("如 192.168.1.8", fontSize = 12.sp) },
                         singleLine = true,
@@ -1266,6 +1288,10 @@ private fun LanPairKeyPanel(
     compact: Boolean = false,
 ) {
     val ready = cleanPin != null || trusted
+    // 自绘光标只在配对码输入框真正拿到焦点时才呼吸；点 IP 行或收起手动输入后立即熄灭，
+    // 避免「光标还在配对码第一位闪、键盘却是别的输入框」的错位。
+    val focusInteraction = remember { MutableInteractionSource() }
+    val pinFocused by focusInteraction.collectIsFocusedAsState()
     val motion = rememberInfiniteTransition(label = "lanPairKey")
     val caretAlpha by motion.animateFloat(
         initialValue = 0.92f,
@@ -1297,9 +1323,9 @@ private fun LanPairKeyPanel(
                 repeat(6) { i ->
                     LanPinSlot(
                         char = pin.getOrNull(i),
-                        current = i == pin.length.coerceAtMost(5),
-                        caretAlpha = caretAlpha,
-                        glowAlpha = slotGlow,
+                        current = pinFocused && i == pin.length.coerceAtMost(5),
+                        caretAlpha = if (pinFocused) caretAlpha else 0f,
+                        glowAlpha = if (pinFocused) slotGlow else 0f,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1312,6 +1338,7 @@ private fun LanPairKeyPanel(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
                 cursorBrush = SolidColor(Color.Transparent),
+                interactionSource = focusInteraction,
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -1393,48 +1420,31 @@ private fun LanCapabilityStrip() {
         }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            CapabilityBadge(Icons.Rounded.CastConnected, "视频流转", 2500, Modifier.weight(1f))
-            CapabilityBadge(Icons.Rounded.PlayArrow, "副屏播控", 2900, Modifier.weight(1f))
-            CapabilityBadge(Icons.Rounded.CloudSync, "数据同步", 3300, Modifier.weight(1f))
-            CapabilityBadge(Icons.Rounded.FolderOpen, "传送文件", 3700, Modifier.weight(1f))
+            CapabilityBadge(Icons.Rounded.CastConnected, "视频流转", Modifier.weight(1f))
+            CapabilityBadge(Icons.Rounded.PlayArrow, "副屏播控", Modifier.weight(1f))
+            CapabilityBadge(Icons.Rounded.CloudSync, "数据同步", Modifier.weight(1f))
+            CapabilityBadge(Icons.Rounded.FolderOpen, "传送文件", Modifier.weight(1f))
         }
     }
 }
 
+/** 连接前：沿用原「已连接说明 chip」的透明底灰字样式，明确不可点。 */
 @Composable
 private fun RowScope.CapabilityBadge(
     icon: ImageVector,
     title: String,
-    floatDuration: Int,
     modifier: Modifier = Modifier,
 ) {
-    val motion = rememberInfiniteTransition(label = "lanCapabilityFloat")
-    val dy by motion.animateFloat(
-        initialValue = 0f,
-        targetValue = -3f,
-        animationSpec = infiniteRepeatable(tween(floatDuration, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "lanCapabilityDy",
-    )
     Column(
         modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(MobileColors.CanvasDeep)
-            .border(0.8.dp, MobileColors.Line, RoundedCornerShape(14.dp))
-            .padding(vertical = 11.dp, horizontal = 4.dp),
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Transparent)
+            .padding(vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            Modifier
-                .size(32.dp)
-                .graphicsLayer { translationY = dy }
-                .clip(RoundedCornerShape(10.dp))
-                .background(MobileColors.SoftAccent),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = null, tint = MobileColors.Accent, modifier = Modifier.size(17.dp))
-        }
-        Spacer(Modifier.height(7.dp))
-        Text(title, color = MobileColors.Ink, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Icon(icon, contentDescription = null, tint = MobileColors.Muted, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(title, color = MobileColors.Muted, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -1895,6 +1905,7 @@ private fun LanSendButton(enabled: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** 已连接后的 4 个功能入口：沿用原「连接前卡片徽章」的实体卡片样式，明确可点。 */
 @Composable
 private fun LanActionChip(
     icon: ImageVector,
@@ -1905,24 +1916,37 @@ private fun LanActionChip(
 ) {
     Column(
         modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (active) MobileColors.SoftAccent else Color.Transparent)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (active) MobileColors.SoftAccent else MobileColors.CanvasDeep)
+            .border(
+                0.8.dp,
+                if (active) MobileColors.AccentBorder else MobileColors.Line,
+                RoundedCornerShape(14.dp),
+            )
             .clickable(onClick = onClick)
-            .padding(vertical = 7.dp),
+            .padding(vertical = 11.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(
-            icon,
-            contentDescription = null,
-            tint = if (active) MobileColors.Accent else MobileColors.Muted,
-            modifier = Modifier.size(17.dp),
-        )
-        Spacer(Modifier.height(3.dp))
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (active) MobileColors.Accent else MobileColors.SoftAccent),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (active) MobileColors.AccentText else MobileColors.Accent,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        Spacer(Modifier.height(7.dp))
         Text(
             label,
-            color = if (active) MobileColors.AccentText else MobileColors.Muted,
-            fontSize = 10.5.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            color = if (active) MobileColors.AccentText else MobileColors.Ink,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
     }

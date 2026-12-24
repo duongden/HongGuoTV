@@ -724,14 +724,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     }
     item {
         SettingRow(
-            title = "无感连播",
-            description = "开启：第二个播放器预渲染下一集首帧，切换即出画；关闭：同一播放器预载下一集。部分电视盒子同时开两路硬解会中断播放，遇到可关闭此项",
-            toggle = snapshot.seamlessPlayback,
-            onToggle = { vm.setSeamlessPlayback(it) },
-        )
-    }
-    item {
-        SettingRow(
             title = "自动连播",
             description = "一集结束后自动播放下一集",
             toggle = snapshot.autoNext,

@@ -112,6 +112,7 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.ScriptSetupState
 import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
 import com.hongguotv.nativeapp.ui.player.FeedPlaybackHolder
+import com.hongguotv.nativeapp.ui.player.FeedWarmupHolder
 import com.hongguotv.nativeapp.ui.player.PlayerSession
 import com.hongguotv.nativeapp.ui.data.MergedFile
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
@@ -209,6 +210,7 @@ fun MobileApp(vm: AppViewModel) {
                     // 选择「电视」或在电视设备上选择「自动」：重建 Activity，进入大屏遥控器界面。
                     // 切换界面形态时主动释放手机端首页共享会话，避免它的解码器/声音残留到 TV 界面。
                     FeedPlaybackHolder.release()
+                    FeedWarmupHolder.release()
                     activity?.recreate()
                 } else {
                     vm.toast(
@@ -323,13 +325,19 @@ private fun MobileAppContent(
     DisposableEffect(Unit) {
         onDispose {
             // 仅在 Activity 真正结束时释放；配置重建/组合重组保留同一个会话。
-            if (hostActivity?.isFinishing == true) FeedPlaybackHolder.release()
+            if (hostActivity?.isFinishing == true) {
+                FeedPlaybackHolder.release()
+                FeedWarmupHolder.release()
+            }
             vm.setActivePlayer(null)
         }
     }
     // 离开沉浸主题（切到暖色/卡片）才释放共享会话，避免后台残留解码器与声音。
     LaunchedEffect(themeStyle) {
-        if (themeStyle != MobileThemeStyle.IMMERSIVE) FeedPlaybackHolder.release()
+        if (themeStyle != MobileThemeStyle.IMMERSIVE) {
+            FeedPlaybackHolder.release()
+            FeedWarmupHolder.release()
+        }
     }
     // 局域网：非播放页（首页沉浸 feed）时把共享播放器登记为活跃会话，任意场景都能视频流转/同步进度。
     // 第二层播放页由 MobilePlayerScreen 自己登记，这里不插手，避免两层互相覆盖；
@@ -338,6 +346,11 @@ private fun MobileAppContent(
         if (route !is MobileRoute.Player) {
             sharedPlayer?.takeIf { !it.isReleased }?.let { vm.setActivePlayer(it) }
         }
+    }
+    // 离开首页路由时释放预热槽：第二层播放页会自己开主解码器，
+    // 若首页预热槽仍占着 1~2 路 codec，会直接挤掉正在播的画面。
+    LaunchedEffect(route) {
+        if (route != MobileRoute.Main) FeedWarmupHolder.releaseAll()
     }
     // 停住页切剧：由 feed 的 LaunchedEffect 驱动（series.episodes 自带，零 detail 请求）。
     fun activateFeedSeries(session: PlayerSession, series: Series) {
@@ -820,6 +833,9 @@ private fun MobileAppContent(
                                                 // 首页视频流历史策略：实时读 VM 状态，用户改设置立即生效；
                                                 // TV 端自建 session 不传此参数 → LEGACY 原行为不变。
                                                 feedHistoryPolicyProvider = { vm.feedHistoryPolicy.value },
+                                                // 暗场 feed 不叠加剧内批预热（startupMode && singleViewMode），
+                                                // 切剧地址由 warmImmersiveNeighbors 负责，避免抢 JS 闸门。
+                                                onEpisodeReady = vm::warmUpcomingEpisodes,
                                             ).also { it.play() }
                                         }
                                     }

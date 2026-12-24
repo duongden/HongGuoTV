@@ -227,7 +227,9 @@ fun MobileAdbScreen(onBack: () -> Unit) {
             val notice = localError.ifBlank { status.message }
             if (notice.isNotBlank() && !status.transferring && !status.installing) {
                 Spacer(Modifier.height(12.dp))
-                AdbNotice(text = notice, isError = localError.isNotBlank() || status.message.contains("失败") || status.message.contains("拦截"))
+                val isError = localError.isNotBlank() || listOf("失败", "拦截", "拒绝", "超时", "找不到", "中断", "未授权", "授权未")
+                    .any { status.message.contains(it) }
+                AdbNotice(text = notice, isError = isError)
             }
             Spacer(Modifier.height(24.dp))
         }

@@ -108,6 +108,18 @@ class HongguoJsStreamSource(
         fun clearCache() = cache.clear()
 
         /**
+         * 只读命中 90 秒地址缓存，未命中返回 null，**绝不触发脚本解析**。
+         *
+         * 供暗场首页首帧预热池使用：预热只允许消费 `warmImmersiveNeighbors` 已经解析好的
+         * StreamInfo，不能自己开一路 JS runtime 去抢当前页交互取流的闸门。缓存未命中时
+         * 静默跳过，等下一次停稳再试。
+         */
+        fun peek(id: String, maxQuality: Int): StreamInfo? {
+            val entry = cache["$id|$maxQuality"] ?: return null
+            return entry.info.takeIf { System.currentTimeMillis() - entry.at < CACHE_TTL_MS }
+        }
+
+        /**
          * 让某一集的地址缓存立即失效。
          *
          * 播放到一半出现「分段不可用 / HTTP 403 / 416」时，90 秒的缓存会让「重新取流」拿到
