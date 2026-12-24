@@ -133,6 +133,38 @@ object LanProtocol {
     /** 首选局域网 IPv4：优先非虚拟网卡（通常 Wi-Fi），给服务绑定与广播用。 */
     fun primaryLanAddress(): Inet4Address? = localLanAddresses().firstOrNull()
 
+    /** 按前缀长度判断两个 IPv4 是否在同一子网；拿不到掩码时按常见 /24 比较。 */
+    fun sameSubnet(local: Inet4Address, target: Inet4Address, prefixLength: Int? = null): Boolean {
+        if (local.address.size != 4 || target.address.size != 4) return false
+        val prefix = (prefixLength ?: 24).coerceIn(0, 32)
+        val a = local.address.map { it.toInt() and 0xFF }
+        val b = target.address.map { it.toInt() and 0xFF }
+        val fullBytes = prefix / 8
+        for (i in 0 until fullBytes) if (a[i] != b[i]) return false
+        val remain = prefix % 8
+        if (remain > 0) {
+            val mask = (0xFF shl (8 - remain)) and 0xFF
+            if ((a[fullBytes] and mask) != (b[fullBytes] and mask)) return false
+        }
+        return true
+    }
+
+    /**
+     * 目标 IPv4 是否与本机任一局域网网卡同子网。
+     * 用于换 Wi-Fi 后拦住「拿记忆电视旧 IP 直连」的无意义 TCP 超时与错误提示。
+     */
+    fun isTargetInLocalSubnet(targetText: String): Boolean {
+        val target = parseLanIpv4(targetText) ?: return false
+        for (local in localLanAddresses()) {
+            val prefix = runCatching {
+                NetworkInterface.getByInetAddress(local)?.interfaceAddresses
+                    ?.firstOrNull { it.address == local }?.networkPrefixLength?.toInt()
+            }.getOrNull()
+            if (sameSubnet(local, target, prefix)) return true
+        }
+        return false
+    }
+
     /** 由本机 IPv4 推算子网定向广播地址；失败时回退受限广播 255.255.255.255。 */
     fun subnetBroadcast(address: Inet4Address): Inet4Address? {
         val ni = runCatching { NetworkInterface.getByInetAddress(address) }.getOrNull() ?: return null

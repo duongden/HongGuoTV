@@ -627,9 +627,12 @@ fun PlayerScreen(
             withFrameNanos { }
         }
     }
+    // 400ms 位置心跳：单次异常绝不能终止循环，否则 session.position 冻结在旧值，
+    // 进度条的显示时钟被 ceiling(pos+800ms) 钉死，而 ExoPlayer 仍在正常播；
+    // 直到暂停时 togglePlay→save() 读一次实时位置，进度条才「跳到实际位置」后又冻住。
     LaunchedEffect(Unit) {
         while (true) {
-            session.refreshPosition()
+            runCatching { session.refreshPosition() }
             delay(400)
         }
     }
@@ -3297,6 +3300,8 @@ private fun rememberSmoothProgress(
     LaunchedEffect(Unit) {
         var displayMs = -1L
         var lastDur = 0L
+        var lastPos = -1L
+        var posStallMs = 0L
         var lastFrameNanos = System.nanoTime()
         while (true) {
             val now = System.nanoTime()
@@ -3306,6 +3311,8 @@ private fun rememberSmoothProgress(
             if (dur <= 0L) {
                 displayMs = -1L
                 lastDur = 0L
+                lastPos = -1L
+                posStallMs = 0L
                 shown.value = 0f
             } else {
                 // 首次、时长变化或大幅跳变（seek/切集/跨端同步）才重新锚定真实位置
@@ -3313,10 +3320,15 @@ private fun rememberSmoothProgress(
                     displayMs = pos
                     lastDur = dur
                 }
-                // 最多领先真实 position 800ms：缓冲/暂停时冻结，不空跑
-                val ceiling = (pos + 800L).coerceAtMost(dur)
+                // 心跳正常时（400ms 一拍）posStallMs 不会超过 400ms，显示最多领先 800ms；
+                // 心跳偶发漏拍/短时停超时，允许显示再按帧间隔走一小段（最多领先 5s），
+                // 避免被冻结的 pos+800ms 钉死成「视频在播、进度条不动」，也不至于空跑到片尾。
+                posStallMs = if (pos == lastPos) posStallMs + dt else 0L
+                lastPos = pos
+                val normalCeiling = (pos + 800L).coerceAtMost(dur)
+                val ceiling = if (advance && posStallMs > 1_000L) (pos + 5_000L).coerceAtMost(dur) else normalCeiling
                 displayMs = if (advance) (displayMs + dt).coerceAtMost(ceiling)
-                else displayMs.coerceAtMost(ceiling)
+                else displayMs.coerceAtMost(normalCeiling)
                 shown.value = (displayMs.toFloat() / dur).coerceIn(0f, 1f)
             }
             withFrameNanos { }

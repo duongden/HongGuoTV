@@ -217,24 +217,28 @@ internal class MobileFeedPreview(
         if (mirrorJob?.isActive == true) return
         mirrorJob = scope.launch(Dispatchers.Main.immediate) {
             while (isActive && !released) {
-                if (!s.isReleased) {
-                    // feed 里没有播放页那条 350ms 的 refreshPosition ticker；这里主动同步
-                    // ExoPlayer 的实时位置/时长到 session.position/duration。否则共享模式下
-                    // position 永远停在起播点：进度条不动、进播放页也接不上第一层进度。
-                    s.refreshPosition()
-                    // 心跳兜底：首帧事件丢失 / surface 换绑漏发时，主动把画面层从封面切到视频。
-                    s.ensureFeedFirstFrameVisible()
-                    // 仅在引用真正变化时赋值，避免每 90ms 触发 MobileFeedVideoLayer 重组。
-                    if (player !== s.player) player = s.player
-                    firstFrame = s.firstFrameReady
-                    paused = !(s.playing || s.buffering) && s.player != null
-                    failed = s.error != null
-                    videoWidth = s.videoWidth
-                    videoHeight = s.videoHeight
-                    positionMs = s.position
-                    durationMs = s.duration
-                    val eid = s.currentEpisodeId
-                    if (eid.isNotBlank() && s.series.id == series.id) episodeId = eid
+                // 单次镜像异常不能终止 90ms 循环，否则共享播放模式下 positionMs 冻结，
+                // 首页按钮进度条不动，进播放页也接不上第一层进度。
+                runCatching {
+                    if (!s.isReleased) {
+                        // feed 里没有播放页那条 350ms 的 refreshPosition ticker；这里主动同步
+                        // ExoPlayer 的实时位置/时长到 session.position/duration。否则共享模式下
+                        // position 永远停在起播点：进度条不动、进播放页也接不上第一层进度。
+                        s.refreshPosition()
+                        // 心跳兜底：首帧事件丢失 / surface 换绑漏发时，主动把画面层从封面切到视频。
+                        s.ensureFeedFirstFrameVisible()
+                        // 仅在引用真正变化时赋值，避免每 90ms 触发 MobileFeedVideoLayer 重组。
+                        if (player !== s.player) player = s.player
+                        firstFrame = s.firstFrameReady
+                        paused = !(s.playing || s.buffering) && s.player != null
+                        failed = s.error != null
+                        videoWidth = s.videoWidth
+                        videoHeight = s.videoHeight
+                        positionMs = s.position
+                        durationMs = s.duration
+                        val eid = s.currentEpisodeId
+                        if (eid.isNotBlank() && s.series.id == series.id) episodeId = eid
+                    }
                 }
                 delay(90L)
             }

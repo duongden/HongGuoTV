@@ -3101,6 +3101,12 @@ class PlayerSession(
     fun refreshPosition() {
         val exo = player ?: return
         if (released) return
+        // 位置与时长是进度条的唯一数据源：最先刷新并独立保护，
+        // 避免 checkFrameStall / save / 备用实例补建等后续步骤抛异常时让 position 停更。
+        runCatching {
+            position = exo.currentPosition.coerceAtLeast(0L)
+            duration = exo.duration.coerceAtLeast(0L)
+        }
         checkFrameStall(exo)
         runCatching {
             // Heartbeat 校正实际 MediaItem，修复极端回调时序下画面已切集而进度仍属于旧集。
@@ -3108,8 +3114,6 @@ class PlayerSession(
                 val actualIndex = exo.currentMediaItem?.mediaId?.let(episodes::indexOf) ?: -1
                 if (actualIndex >= 0 && actualIndex != index) applyEpisodeTransition(actualIndex)
             }
-            position = exo.currentPosition.coerceAtLeast(0L)
-            duration = exo.duration.coerceAtLeast(0L)
         }
         networkMbps = runCatching { bandwidthMeter.bitrateEstimate / 1_000_000f }.getOrDefault(0f)
         // STATE_READY 只来一次：若那一刻时长/集号还没就绪，弹幕会整集静默。
@@ -4030,7 +4034,8 @@ class PlayerSession(
             episodeCount = episodes.size,
         )
         runCatching { library.save(progress) }
-        if (report) onProgressReport?.invoke(progress)
+        // 云端/跨端上报不可打断播放心跳或用户按暂停（togglePlay → save）这条关键路径。
+        if (report) runCatching { onProgressReport?.invoke(progress) }
     }
 
     /** 被其它播放源抢占（新全屏会话/新共享会话起播）：立即静音暂停，不落盘不覆盖设置。 */

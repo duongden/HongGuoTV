@@ -178,6 +178,13 @@ fun MobileLanScreen(
     var ipInput by remember { mutableStateOf("") }
     var selectedDeviceId by remember { mutableStateOf<String?>(null) }
     var localHint by remember { mutableStateOf("") }
+    // 输入校验/手动直连的即时提示只做短时反馈，避免离开原 Wi-Fi 后旧提示一直挂在页面下方。
+    LaunchedEffect(localHint) {
+        if (localHint.isNotBlank()) {
+            delay(5_000)
+            localHint = ""
+        }
+    }
     var manualExpanded by remember { mutableStateOf(false) }
     var switchExpanded by remember { mutableStateOf(false) }
     var remoteExpanded by remember { mutableStateOf(false) }
@@ -1947,6 +1954,8 @@ private fun LanGlassProgressCapsule(
     LaunchedEffect(Unit) {
         var displayMs = -1L
         var lastDur = 0L
+        var lastPos = -1L
+        var posStallMs = 0L
         var lastFrameNanos = System.nanoTime()
         while (true) {
             val now = System.nanoTime()
@@ -1956,6 +1965,8 @@ private fun LanGlassProgressCapsule(
             if (dur <= 0L) {
                 displayMs = -1L
                 lastDur = 0L
+                lastPos = -1L
+                posStallMs = 0L
                 shownMs.value = 0L
             } else if (settleTargetMs >= 0L) {
                 // 心跳已追到目标附近或接管超时，交还正常线性外推
@@ -1965,6 +1976,8 @@ private fun LanGlassProgressCapsule(
                     settleTargetMs = -1L
                     displayMs = pos
                     lastDur = dur
+                    lastPos = pos
+                    posStallMs = 0L
                 } else {
                     displayMs = settleTargetMs
                     shownMs.value = displayMs.coerceIn(0L, dur)
@@ -1978,10 +1991,18 @@ private fun LanGlassProgressCapsule(
                     displayMs = pos
                     lastDur = dur
                 }
-                // 心跳 1.5s 一拍，显示最多领先真实位置 1.6s；电视缓冲停住时自动冻结不空跑
-                val ceiling = (pos + 1_600L).coerceAtMost(dur)
+                // 心跳正常时（1.5s 一拍）posStallMs 不超过 1.5s，显示最多领先 1.6s；
+                // 心跳偶发漏拍/调度停顿时（STATE_REQUEST 兜底要 4.5s 才触发），
+                // 允许继续按帧外推最多领先 5s，避免电视还在播而手机连接面板进度条被钉死；
+                // 暂停/缓冲/拖动仍严格冻结。
+                posStallMs = if (pos == lastPos) posStallMs + dt else 0L
+                lastPos = pos
+                val normalCeiling = (pos + 1_600L).coerceAtMost(dur)
+                val ceiling = if (isPlaying && !draggingNow.value && posStallMs > 1_500L)
+                    (pos + 5_000L).coerceAtMost(dur)
+                else normalCeiling
                 displayMs = if (isPlaying && !draggingNow.value) (displayMs + dt).coerceAtMost(ceiling)
-                else displayMs.coerceAtMost(ceiling)
+                else displayMs.coerceAtMost(normalCeiling)
                 shownMs.value = displayMs.coerceIn(0L, dur)
             }
             withFrameNanos { }

@@ -133,6 +133,8 @@ class LanHub private constructor(private val app: Context) {
     /** 同步发送失败后的静默重试任务，避免首包撞上握手窗口就长期挂「发送失败」。 */
     @Volatile private var syncRetryRunnable: Runnable? = null
     private var syncRetryAttempts = 0
+    /** 配对/连接状态提示的自动收起任务：换 Wi-Fi 或连接失败后不能让提示条永久挂在页面下方。 */
+    @Volatile private var clearPairMessageRunnable: Runnable? = null
     /** 手机端发出视频流转后在等的电视回执；收到 ACK 或超时才结算，杜绝「假成功」。 */
     private var pendingHandoff: PendingHandoff? = null
     private data class PendingHandoff(
@@ -179,7 +181,11 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-24-v10"
+        private const val APP_LAN_VERSION = "lan-2026-12-24-v12"
+        /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
+        private const val LAN_CONNECT_FAILED_TEXT = "连不上这台电视，请确认电视已打开「互联」"
+        /** 目标 IP 与本机当前 Wi-Fi 不同子网时的明确提示，不再发起无意义的 TCP 连接。 */
+        private const val LAN_DIFFERENT_SUBNET_TEXT = "手机与电视不在同一 Wi-Fi，请先切换到电视所在网络后再连接"
         private const val REPORT_INTERVAL_MS = 1_500L
         private const val RECONNECT_INTERVAL_MS = 1_500L
         /** 手机切后台时的心跳容忍窗口；配合前台保活服务，避免短暂调度抖动被误判掉线。 */
@@ -292,6 +298,7 @@ class LanHub private constructor(private val app: Context) {
             n.setPongTimeoutMs(if (backgroundIdle) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
             node = n
             discovery = d
+            cancelPairMessageTask()
             update {
                 it.copy(
                     available = true,
@@ -299,6 +306,7 @@ class LanHub private constructor(private val app: Context) {
                     message = if (role == LanProtocol.Role.TV) "打开了投播与互动通道" else "正在寻找同一 Wi-Fi 下的电视…",
                     pin = if (role == LanProtocol.Role.TV) n.issuePin() else "",
                     connected = null,
+                    pairMessage = "",
                     devices = d.devices().filter { it.role != role },
                 )
             }
@@ -313,7 +321,7 @@ class LanHub private constructor(private val app: Context) {
             started = false
             runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
             multicastLock = null
-            update { it.copy(available = false, message = "局域网通道启动失败：${e.message ?: "未知错误"}") }
+            update { it.copy(available = false, message = "局域网通道启动失败，请确认已连接 Wi-Fi") }
             logLan("start failed: ${e.message}")
         }
     }
@@ -461,15 +469,25 @@ class LanHub private constructor(private val app: Context) {
     fun connect(device: LanProtocol.Device, pin: String? = null) {
         // 页面已经打开但通道因前后台切换被停掉时，点连接必须自愈重启，不能静默 return。
         if (!started) start()
+        // 换 Wi-Fi 后旧电视 IP 与本机不在同一子网：直接给出明确原因，不发起 2.5s 超时的 TCP 连接，
+        // 更不把底层 socket 异常或其他误导性「连接失败」文案显示到页面底部。
+        if (role == LanProtocol.Role.PHONE && !LanProtocol.isTargetInLocalSubnet(device.address)) {
+            update { it.copy(pairingWith = null) }
+            showPairMessage(LAN_DIFFERENT_SUBNET_TEXT, 6_000L)
+            logLan("connect aborted: different subnet target=${device.address} self=${stateFlow.value.selfAddress}")
+            return
+        }
         if (node == null) {
-            update { it.copy(pairMessage = stateFlow.value.message.ifBlank { "局域网通道尚未就绪，请重试" }, pairingWith = null) }
+            update { it.copy(pairingWith = null) }
+            showPairMessage(stateFlow.value.message.ifBlank { "局域网通道尚未就绪，请重试" }, 6_000L)
             logLan("connect aborted: node=null started=$started")
             return
         }
         val cleanPin = pin?.filter { it.isDigit() }?.take(6)?.takeIf { it.length == 6 }
         val token = findTrusted(device)?.token
         logLan("connect request id=${device.id} addr=${device.address}:${device.tcpPort} pin=${cleanPin != null} token=${!token.isNullOrBlank()} cur=${stateFlow.value.connected?.id ?: "null"}")
-        update { it.copy(pairMessage = "正在连接 ${device.name}…", pairingWith = device) }
+        update { it.copy(pairingWith = device) }
+        showPairMessage("正在连接 ${device.name}…", 20_000L)
         scheduleConnect(device, pin = cleanPin, token = token)
     }
 
@@ -517,10 +535,15 @@ class LanHub private constructor(private val app: Context) {
                 logLan("connect result ok=$ok target=${device.id}@${device.address}:${device.tcpPort}")
                 if (!ok) {
                     main.post {
-                        update { st ->
-                            if (st.pairMessage.startsWith("正在连接")) {
-                                st.copy(pairMessage = "连接失败，请确认电视已打开互动通道且配对码正确", pairingWith = null)
-                            } else st.copy(pairingWith = null)
+                        // 只处理当前仍在等待的手动目标：连续点两台电视时，先失败的那一路
+                        // 不能清掉后一路的 pairingWith，也不能抢占它的「正在连接」提示。
+                        val manual = stateFlow.value.pairingWith
+                        val isCurrentManual = manual != null &&
+                            (manual.id == device.id || manual.address == device.address)
+                        if (isCurrentManual) {
+                            val wasConnecting = stateFlow.value.pairMessage.startsWith("正在连接")
+                            update { it.copy(pairingWith = null) }
+                            if (wasConnecting) showPairMessage(LAN_CONNECT_FAILED_TEXT, 6_000L)
                         }
                     }
                 }
@@ -629,8 +652,14 @@ class LanHub private constructor(private val app: Context) {
         if (pb?.playing == true) return
         // 用户已在第二层播放页主动看某部剧时让位给「自动流转在看视频」，避免两个开关推不同内容。
         if (hooks?.explicitPlayback() != null) return
-        val recent = hooks?.recentPlayback() ?: return
-        if (recent.seriesId.isBlank()) return
+        val rawRecent = hooks?.recentPlayback() ?: return
+        if (rawRecent.seriesId.isBlank()) return
+        // 开机/冷启动优先取 startupRecentPlayback 快照，其 positionMs 固定在打开 App 那一刻；
+        // 若自动同步或电视心跳已把同剧同集推到更新位置，取较大值，避免自动流转把电视拉回旧进度。
+        val remote = stateFlow.value.remotePlayback
+        val recent = if (remote != null && remote.seriesId == rawRecent.seriesId &&
+            remote.episodeIndex == rawRecent.episodeIndex
+        ) rawRecent.copy(positionMs = maxOf(rawRecent.positionMs, remote.positionMs)) else rawRecent
         val key = autoFlowRecentKey(peer.id, recent.seriesId, recent.episodeIndex, recent.positionMs)
         val baseKey = autoFlowRecentBaseKey(peer.id, recent.seriesId, recent.episodeIndex)
         val (lastKey, lastAt) = parseAutoFlowRecentKey(lastAutoFlowRecentKey)
@@ -714,6 +743,24 @@ class LanHub private constructor(private val app: Context) {
      * 手机切后台断联、回前台自动重连属于同一台电视的同一次观看，
      * 若清空去重键会把电视正在播的进度反复拉回手机历史里的旧位置。
      */
+    private fun cancelPairMessageTask() {
+        clearPairMessageRunnable?.let { main.removeCallbacks(it) }
+        clearPairMessageRunnable = null
+    }
+
+    /** 设置配对/连接提示，并在 TTL 到点后自动收起（仅收起同一条文案，避免误清新提示）。 */
+    private fun showPairMessage(text: String, ttlMs: Long = 0L) {
+        cancelPairMessageTask()
+        update { it.copy(pairMessage = text) }
+        if (text.isBlank() || ttlMs <= 0L) return
+        val task = Runnable {
+            clearPairMessageRunnable = null
+            update { st -> if (st.pairMessage == text) st.copy(pairMessage = "") else st }
+        }
+        clearPairMessageRunnable = task
+        main.postDelayed(task, ttlMs)
+    }
+
     private fun clearTransientPeerState() {
         pendingHandoff?.let { main.removeCallbacks(it.ackRunnable) }
         pendingHandoff = null
@@ -722,10 +769,12 @@ class LanHub private constructor(private val app: Context) {
         syncRetryRunnable?.let { main.removeCallbacks(it) }
         syncRetryRunnable = null
         syncRetryAttempts = 0
+        cancelPairMessageTask()
         update { st ->
             var next = st
             if (st.transferStatus.isNotBlank()) next = next.copy(transferStatus = "")
             if (st.syncStatus == SYNC_SEND_FAILED) next = next.copy(syncStatus = "")
+            if (st.pairMessage.isNotBlank()) next = next.copy(pairMessage = "")
             next
         }
         cancelAutoFlowRecentFallback()
@@ -1244,7 +1293,8 @@ class LanHub private constructor(private val app: Context) {
                 if (role == LanProtocol.Role.TV) {
                     // 身份凭证由 onPairBound 绑定并持久化（trustedTokens）；trusted id 集合仅留作兼容记录。
                     prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
-                    update { it.copy(pairMessage = "已与 ${peer.name} 配对", pin = "") }
+                    update { it.copy(pin = "") }
+                    showPairMessage("已与 ${peer.name} 配对", 4_000L)
                 } else {
                     val entry = TrustedTv(peer.id, peer.name, peer.address, peer.tcpPort, info, info, System.currentTimeMillis())
                     trustedTvs = (trustedTvs.filter { it.id != peer.id && !(it.address == peer.address && it.port == peer.tcpPort) } + entry)
@@ -1256,7 +1306,6 @@ class LanHub private constructor(private val app: Context) {
                     val latest = recentTv()
                     update {
                         it.copy(
-                            pairMessage = "已与 ${peer.name} 配对",
                             pairingWith = null,
                             trustedDevices = trustedTvs,
                             pairedTvId = latest?.id.orEmpty(),
@@ -1264,11 +1313,27 @@ class LanHub private constructor(private val app: Context) {
                             pairedTvPort = latest?.port ?: 0,
                         )
                     }
+                    showPairMessage("已与 ${peer.name} 配对", 4_000L)
                 }
                 // 配对成功只落盘身份；connected 与「已连接」提示统一由 onStateChanged(true)
                 // 设置/发出——同一次原子状态更新，绝不允许出现「提示已连接、页面未连接」。
             } else {
-                update { it.copy(pairMessage = info.ifBlank { "配对失败" }, pairingWith = null) }
+                // 手机端后台自动重连（pairingWith 为空）或已被新点击取代的旧目标失败不弹提示；
+                // 只有「用户主动点连接且仍是当前目标」时才给反馈，避免换 Wi-Fi 后底部错误条反复闪烁。
+                val manual = stateFlow.value.pairingWith
+                val isCurrentManual = manual != null && peer != null &&
+                    (manual.id == peer.id || manual.address == peer.address)
+                if (isCurrentManual) update { it.copy(pairingWith = null) }
+                if (role != LanProtocol.Role.PHONE || isCurrentManual) {
+                    // 中文业务错误（配对码错误、电视拒绝等）原样展示；
+                    // 底层 socket 异常（如 failed to connect to /192.168.1.3 ... after 2500ms）
+                    // 只写日志、不直接透传 UI，统一用稳定中文文案，避免提示条随端口/耗时来回变。
+                    val raw = info.ifBlank { "配对失败" }
+                    val friendly = if (raw.any { it.code in 0x4E00..0x9FFF }) raw else LAN_CONNECT_FAILED_TEXT
+                    if (friendly != LAN_CONNECT_FAILED_TEXT || stateFlow.value.pairMessage != LAN_CONNECT_FAILED_TEXT) {
+                        showPairMessage(friendly, 6_000L)
+                    }
+                }
             }
         }
     }
@@ -1284,6 +1349,7 @@ class LanHub private constructor(private val app: Context) {
                 currentPeer = peer
                 syncTransferLocks()
                 val wasConnected = !switched
+                cancelPairMessageTask()
                 update { st ->
                     st.copy(
                         connected = peer,
@@ -1328,6 +1394,7 @@ class LanHub private constructor(private val app: Context) {
                 if (alive != null) {
                     currentPeer = alive
                     syncTransferLocks()
+                    cancelPairMessageTask()
                     update { it.copy(connected = alive, pairMessage = "") }
                     return@post
                 }
@@ -1532,6 +1599,8 @@ class LanHub private constructor(private val app: Context) {
         if (now - lastFallbackReconnectAt < FALLBACK_RECONNECT_INTERVAL_MS) return emptyList()
         val recent = recentTv() ?: return emptyList()
         if (LanProtocol.parseLanIpv4(recent.address) == null) return emptyList()
+        // 换 Wi-Fi 后记忆电视的旧 IP 与本机不同网段：直接跳过，不再每 3s 徒劳 TCP 连接 2.5s。
+        if (!LanProtocol.isTargetInLocalSubnet(recent.address)) return emptyList()
         lastFallbackReconnectAt = now
         val ports = linkedSetOf<Int>().apply {
             recent.port.takeIf { it in 1..65535 }?.let { add(it) }
@@ -1550,7 +1619,10 @@ class LanHub private constructor(private val app: Context) {
 
     /** 自动重连统一入口：实时读取发现表，避免用过期快照导致「必须点扫描才连上」。 */
     private fun tryAutoReconnectNow(snapshot: List<LanProtocol.Device>? = null) {
-        if (!started || role != LanProtocol.Role.PHONE || currentPeer != null || !LanPrefs.autoConnect) return
+        // 用户主动点连接/直连期间不并发自动重连，避免另一路的失败回调误清 pairingWith 或误弹提示。
+        if (!started || role != LanProtocol.Role.PHONE || currentPeer != null ||
+            stateFlow.value.pairingWith != null || !LanPrefs.autoConnect
+        ) return
         val live = (snapshot ?: discovery?.devices().orEmpty()).filter { it.role != role }
         if (live.isNotEmpty() && live != stateFlow.value.devices) {
             update { it.copy(devices = live) }

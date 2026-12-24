@@ -286,7 +286,7 @@ fun MobilePlayerScreen(
     }
     LaunchedEffect(Unit) {
         while (true) {
-            session.refreshPosition()
+            runCatching { session.refreshPosition() }
             delay(350)
         }
     }

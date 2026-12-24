@@ -2884,8 +2884,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             episodeIndex = session.index,
             episodeCount = session.episodes.size,
             episodeLabel = "第${session.index + 1}集",
-            positionMs = session.position,
-            durationMs = session.duration,
+            // 视频流转与 PLAY_STATE 上报取播放器实时位置，不依赖 UI 层 400ms 心跳缓存：
+            // 心跳偶发延迟/异常时也不会把旧进度推给电视或拉回手机历史。
+            positionMs = runCatching { session.player?.currentPosition }
+                .getOrNull()?.coerceAtLeast(0L)?.takeIf { it > 0L } ?: session.position,
+            durationMs = runCatching { session.player?.duration }
+                .getOrNull()?.coerceAtLeast(0L)?.takeIf { it > 0L } ?: session.duration,
             playing = session.playing,
             episodes = session.episodes,
             senderName = local.deviceName,

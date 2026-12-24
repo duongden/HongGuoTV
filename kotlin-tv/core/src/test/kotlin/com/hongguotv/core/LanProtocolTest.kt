@@ -76,6 +76,31 @@ class LanProtocolTest {
         assertNull(LanProtocol.parseLanIpv4("::1"))
     }
 
+    @Test fun sameSubnetChecks() {
+        val phone = LanProtocol.parseLanIpv4("192.168.1.10")!!
+        val tv = LanProtocol.parseLanIpv4("192.168.1.3")!!
+        val other = LanProtocol.parseLanIpv4("10.88.62.250")!!
+        assertTrue(LanProtocol.sameSubnet(phone, tv, 24))
+        assertTrue(LanProtocol.sameSubnet(phone, tv, null))
+        assertFalse(LanProtocol.sameSubnet(other, tv, 24))
+        assertFalse(LanProtocol.sameSubnet(other, tv, 8))
+        assertFalse(LanProtocol.sameSubnet(other, tv, 16))
+        assertTrue(LanProtocol.sameSubnet(other, LanProtocol.parseLanIpv4("10.88.62.7")!!, 24))
+        assertFalse(LanProtocol.sameSubnet(other, LanProtocol.parseLanIpv4("10.88.63.7")!!, 24))
+        assertTrue(LanProtocol.sameSubnet(other, LanProtocol.parseLanIpv4("10.89.1.7")!!, 8))
+        assertTrue(LanProtocol.sameSubnet(
+            LanProtocol.parseLanIpv4("192.168.1.10")!!,
+            LanProtocol.parseLanIpv4("192.168.2.3")!!, 16))
+        assertTrue(LanProtocol.sameSubnet(
+            LanProtocol.parseLanIpv4("192.168.1.10")!!,
+            LanProtocol.parseLanIpv4("192.168.2.3")!!, 22))
+        assertFalse(LanProtocol.sameSubnet(
+            LanProtocol.parseLanIpv4("192.168.1.10")!!,
+            LanProtocol.parseLanIpv4("192.168.4.3")!!, 22))
+        assertFalse(LanProtocol.isTargetInLocalSubnet("8.8.8.8"))
+        assertFalse(LanProtocol.isTargetInLocalSubnet("example.com"))
+    }
+
     @Test fun deviceJsonRoundTrip() {
         val device = LanProtocol.Device("dev-1", "客厅电视", LanProtocol.Role.TV, 9899, "192.168.1.5", 42L)
         val parsed = LanProtocol.Device.fromJson(JSONObject(device.toJson().toString()), "192.168.1.5", 42L)
