@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "b961d9b7060f5418c99c925ef50cd200effb0f1d",
-  "versionCode": 159,
-  "versionName": "0.0.159",
+  "sourceCommit": "ac555f7e9be392c130173a99a553458466336b68",
+  "versionCode": 161,
+  "versionName": "0.0.161",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.159",
+  "tag": "hongguotv-bate-v0.0.161",
   "apk": {
-    "name": "HongguoTV-0.0.159.apk",
-    "size": 7301108,
-    "sha256": "312ef1755ab9bf3554b95be000055c002d7bec62b965017b1e5b9926074560b9",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.159/HongguoTV-0.0.159.apk"
+    "name": "HongguoTV-0.0.161.apk",
+    "size": 8095326,
+    "sha256": "be13399c396fe205e2f75720902a905be26489fcb194944da23e6f4a683daa55",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.161/HongguoTV-0.0.161.apk"
   },
-  "notes": "【播放与播放器】\n- 手机端缓存合并/识别页/三列布局/底栏50dp/切tab缓冲修复等优化\n- 修复手机端从视频流进第二层自动连播切集后重建回旧集及双播放器混音\n【片源与数据管理】\n- 修复登录后我的页点不动、收藏剧种分类全归真人剧，并改删除角标为管理模式"
+  "notes": "【播放与播放器】\n- 统一视频流转与文件传送体验，接入 ADB 直连与后台保活\n- 新增手机端观看统计页与CSV导出，完善feed对齐及播放体验\n【网络与接口】\n- 修复 ADB 两阶段扫描与启动、同步竞态崩溃及前台服务超时\n【片源与数据管理】\n- 新增局域网互动、弹幕缓存与同名ASS、观看统计导出及界面模式修复\n【其他功能与问题修复】\n- 修复前台保活服务 stopping 竞态导致的 DidNotStartInTime 崩溃\n- 加固局域网状态机与后台保活，修复进度条冻结及 ADB 扫描与启动\n- 加固局域网双向认证与通信加密，修复后台保活及 ADB 扫描误报\n- 完善局域网互联、一起看主控与跨端体验并优化 TV 互联页\n- 清理两处 Kotlin 编译警告（冗余判空与多余 !!）\n- 加固局域网配对认证与文件传输完整性、观看统计并发及弹幕缓存原子性\n- 修复局域网发现/直连与手机端冷启动及返回首页体验"
 }
